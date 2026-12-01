@@ -154,7 +154,7 @@ CONVERT_ERROR_CLASSES = frozenset({
     "DELTA_TRUNCATED_TRANSACTION_LOG/DELTA_TXN_LOG_FAILED_INTEGRITY",
     "DELTA_STATE_RECOVER_ERRORS",
     "UNKNOWN",
-})
+}) | frozenset(_cv.IN_PLACE_ERROR_HANDLERS)
 
 BLOCKER_TOKENS = frozenset(
     set(_loc.DRY_RUN_OWNED_BLOCKERS)
@@ -178,7 +178,7 @@ OP_KINDS = _constants(_ex, "OP_") | _constants(_ex, "RESTORE_")
 # recorded with StageRun.trip just before the matching raise).
 LOCAL_GATES = frozenset({
     "RUNTIME", "PLAN_DRIFT", "STREAMING_LEAK", "PRE_CONVERT_ACTIONS", "MAX_TABLES",
-    "OWNING_WORKSPACE", "STREAMING_PLAN_UNAVAILABLE",
+    "OWNING_WORKSPACE", "STREAMING_PLAN_UNAVAILABLE", "IN_PLACE_INELIGIBLE", "RESUME_MODE_MISMATCH",
 })
 GATE_KINDS = frozenset(_ge.ALL_GATE_KINDS) | LOCAL_GATES
 ACTION_KINDS = frozenset(_ac.ALL_KINDS)
@@ -216,6 +216,8 @@ EXTRA_VOCAB: dict[str, frozenset] = {
     "front_door": frozenset(_pv.FRONT_DOORS),
     "coverage": frozenset({"all", "most", "some", "none"}),
     "convert_rights": frozenset(_pv.CONVERT_RIGHTS),
+    # 03_dry_run / 04_convert `migration_mode` (COPY | IN_PLACE).
+    "migration_mode": frozenset(_el.ALL_MODES),
 }
 BOOL_FLAGS = frozenset({
     "app_bound", "confirm_convert", "confirm_grants", "discovery_error", "enable_po",

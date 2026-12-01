@@ -353,8 +353,95 @@ def runtime_supports_truncate_uniform(
     return bool(is_serverless) or version_ge(version, MIN_DBR_TRUNCATE_UNIFORM)
 
 
-def build_convert_command(full_name: str, uniform_iceberg_enabled: bool) -> str:
-    """The exact command the convert job WOULD run (no execution here)."""
+# --------------------------------------------------------------------------- #
+# Migration mode: COPY (default, ``SET MANAGED``) vs IN_PLACE (``SET MANAGED IN PLACE``).
+# --------------------------------------------------------------------------- #
+# IN_PLACE converts without copying data: the table's existing path becomes its managed path
+# (a Catalog Commits v2 upgrade, seconds, size-independent). It is an explicit opt-in (Private
+# Preview / Beta), chosen per convert run; COPY is the default and its behavior is unchanged.
+MODE_COPY = "COPY"
+MODE_IN_PLACE = "IN_PLACE"
+ALL_MODES = (MODE_COPY, MODE_IN_PLACE)
+
+# In-place eligibility blockers (copy-path blockers still apply on top of these).
+BLOCKER_IN_PLACE_UNIFORM = "uniform_iceberg_blocks_in_place"
+BLOCKER_IN_PLACE_NON_DELTA = "non_delta_format"
+BLOCKER_IN_PLACE_NOT_ENABLED = "in_place_preview_not_enabled"
+
+IN_PLACE_DOWNTIME_ESTIMATE = "seconds (size-independent; no data is copied)"
+IN_PLACE_PREVIEW_NOTE = (
+    "SET MANAGED IN PLACE is in Private Preview / Beta: the workspace must be enrolled "
+    "(deploy variable in_place_enabled=true)."
+)
+IN_PLACE_LOCATION_NOTE = (
+    "The table keeps its current storage path: the external location and storage credential "
+    "that govern it must stay configured after conversion."
+)
+IN_PLACE_SHALLOW_CLONE_CAUTION = (
+    "External shallow clones of this table are not detected ahead of time; if any exist the "
+    "convert fails with DELTA_ALTER_TABLE_SET_MANAGED_IN_PLACE_EXTERNAL_SHALLOW_CLONE and the "
+    "table can still use COPY."
+)
+
+
+def normalize_mode(value: Optional[str]) -> str:
+    """Blank/None -> COPY; ``COPY``/``IN_PLACE`` (case/space/hyphen-insensitive); else raise."""
+    if value is None or not str(value).strip():
+        return MODE_COPY
+    v = str(value).strip().upper().replace("-", "_").replace(" ", "_")
+    if v not in ALL_MODES:
+        raise ValueError(
+            f"migration_mode must be one of {', '.join(ALL_MODES)} (got {value!r})"
+        )
+    return v
+
+
+def is_in_place(value: Optional[str]) -> bool:
+    """True when a recorded/requested mode is IN_PLACE. Unknown/blank reads as COPY."""
+    try:
+        return normalize_mode(value) == MODE_IN_PLACE
+    except ValueError:
+        return False
+
+
+def assess_in_place_eligibility(
+    *,
+    data_source_format: Optional[str],
+    uniform_iceberg_enabled: bool,
+    in_place_feature_enabled: bool,
+) -> tuple[bool, list[str]]:
+    """``(eligible, blockers)`` for ``SET MANAGED IN PLACE``.
+
+    Pure. Blockers, in a stable order: ``non_delta_format`` (format known and not Delta),
+    ``uniform_iceberg_blocks_in_place`` (no IN PLACE + TRUNCATE UNIFORM HISTORY form exists),
+    ``in_place_preview_not_enabled`` (the operator has not declared the workspace enrolled).
+    External shallow clones are not detected here; the runtime error class covers them.
+    """
+    blockers: list[str] = []
+    fmt = (data_source_format or "").strip().lower()
+    if fmt and fmt != "delta":
+        blockers.append(BLOCKER_IN_PLACE_NON_DELTA)
+    if uniform_iceberg_enabled:
+        blockers.append(BLOCKER_IN_PLACE_UNIFORM)
+    if not in_place_feature_enabled:
+        blockers.append(BLOCKER_IN_PLACE_NOT_ENABLED)
+    return (not blockers, blockers)
+
+
+def build_convert_command(
+    full_name: str, uniform_iceberg_enabled: bool, migration_mode: str = MODE_COPY
+) -> str:
+    """The exact command the convert job WOULD run (no execution here).
+
+    COPY (default) is unchanged. IN_PLACE has no TRUNCATE UNIFORM HISTORY form, so a UniForm
+    table must be refused before this is called (``assess_in_place_eligibility``).
+    """
+    if normalize_mode(migration_mode) == MODE_IN_PLACE:
+        if uniform_iceberg_enabled:
+            raise ValueError(
+                f"{full_name}: UniForm/Iceberg tables cannot use SET MANAGED IN PLACE"
+            )
+        return f"ALTER TABLE {full_name} SET MANAGED IN PLACE;"
     if uniform_iceberg_enabled:
         return f"ALTER TABLE {full_name} SET MANAGED TRUNCATE UNIFORM HISTORY;"
     return f"ALTER TABLE {full_name} SET MANAGED;"

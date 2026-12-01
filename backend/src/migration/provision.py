@@ -1494,7 +1494,7 @@ _AUDIT_TYPES = dict(_au.AUDIT_COLUMNS)
 
 def audit_insert_sql(catalog: str, schema: str, rows: Sequence[Mapping[str, Any]]) -> str:
     """One INSERT for audit rows built with ``audit.build_audit_row``."""
-    cols = list(_au.AUDIT_COLUMN_NAMES)
+    cols = [c for c in _au.AUDIT_COLUMN_NAMES if c not in _au.CONVERT_ONLY_AUDIT_COLUMNS]
     vals = []
     for r in rows:
         parts = []
@@ -1513,13 +1513,15 @@ def install_audit_row(line: Mapping[str, Any], *, action: str, phase: str, door:
                       operator: Optional[str], now, added: Optional[bool] = None,
                       prior_held: Optional[bool] = None, error: Optional[str] = None,
                       grantor: Optional[str] = None, statement: Optional[str] = None) -> dict:
-    return _au.build_audit_row(
+    row = _au.build_audit_row(
         full_name=line.get("securable"), action=action, phase=phase, operator=operator,
         sql_command=statement or line.get("statement"),
         error_class=("INSTALL_GRANT_FAILED" if error else None), error_message=error,
         detail=audit_detail(line, door=door, pid=pid, added=added, prior_held=prior_held, grantor=grantor),
         start_time=now, end_time=now, created_at=now, wave_id=line.get("wave_id"),
     )
+    # Install rows never carry a migration mode; keep their shape (and the app mirror) unchanged.
+    return {k: v for k, v in row.items() if k not in _au.CONVERT_ONLY_AUDIT_COLUMNS}
 
 
 SCOPE_COLUMNS: Tuple[Tuple[str, str], ...] = (

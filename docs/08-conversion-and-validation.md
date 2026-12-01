@@ -74,6 +74,80 @@ The per-table state path is `DRY_RUN_OK -> CONVERTING -> CONVERTED` (or `BLOCKED
 A table already found `MANAGED` is reconciled straight to `CONVERTED` via the audit log without
 re-running `SET MANAGED`.
 
+## Two migration modes: copy and in place
+
+`job_04_convert` (and `job_11_bulk_convert`) takes a `migration_mode` parameter that picks the
+command for every wave it converts:
+
+- **`COPY` (default).** The existing path: `ALTER TABLE ... SET MANAGED` (or `... SET MANAGED
+  TRUNCATE UNIFORM HISTORY` for UniForm tables) copies the data into the managed location.
+  Nothing about this path changes.
+- **`IN_PLACE` (opt-in, Private Preview / Beta).** `ALTER TABLE ... SET MANAGED IN PLACE`
+  converts without copying data. The table's current path becomes its managed path, and Unity
+  Catalog takes over commit coordination (a Catalog Commits v2 upgrade). It takes seconds,
+  whatever the table size.
+
+The tool never picks `IN_PLACE` for you. You choose it for a run, and it applies to the whole
+wave (waves stay atomic).
+
+| | `COPY` (`SET MANAGED`) | `IN_PLACE` (`SET MANAGED IN PLACE`) |
+|---|---|---|
+| Runtime | DBR 17.3 LTS+ or Serverless | Same |
+| Table format | Delta | Delta |
+| Data copy | Full copy to the managed location | None |
+| Downtime | Minutes, grows with size | Seconds, size-independent |
+| Path after convert | New managed path | Unchanged |
+| Managed location required | Yes (Check 12, fail-closed) | No |
+| External location and credential | Can be retired after cleanup | **Must stay configured** |
+| UniForm / Iceberg reads | Supported (`TRUNCATE UNIFORM HISTORY`) | Not supported: use `COPY` |
+| Pause OPTIMIZE / VACUUM, stop writers | Required | Required |
+| Restart streams after convert | Required | Required |
+| Rollback | `UNSET MANAGED` within 14 days | `UNSET MANAGED` within 14 days (no copy-back) |
+| Cleanup at day 14 | VACUUM if PO is off | No VACUUM; closed out as `CLEANED` |
+
+**Prerequisites for `IN_PLACE`.**
+
+- The workspace is enrolled in the preview, and the bundle is deployed with
+  `in_place_enabled=true`. This is a deploy variable, not a run-now parameter.
+- Every table in the wave is Delta and has no UniForm / Iceberg reads.
+- No external shallow clones. These are not detected ahead of time. If one exists, the convert
+  fails with `DELTA_ALTER_TABLE_SET_MANAGED_IN_PLACE_EXTERNAL_SHALLOW_CLONE` and the table can
+  still use `COPY`.
+- Every gate that applies to `COPY` still applies: path-based access, compaction, VACUUM and
+  writer activity, streams stopped, convert permission and workspace ownership. Only the
+  managed-location gate is skipped.
+
+**How to run it.**
+
+1. Preview the wave: `databricks bundle run job_03_dry_run -t <target> --params
+   schema_filter=<schema>,migration_mode=IN_PLACE`. Check 9 prints the `SET MANAGED IN PLACE`
+   command, Check 10 the size-independent estimate, and Check 16 any in-place blocker.
+2. Convert: `databricks bundle run job_04_convert -t <target> --params
+   target_schema=<catalog.schema>,confirm_compaction_paused=true,migration_mode=IN_PLACE`.
+
+`04_convert` refuses the whole wave before any change if the preview flag is off or any table is
+not in-place eligible. It also refuses when an interrupted (`CONVERTING`) table started with the
+other mode, because `SET MANAGED` resumes only by re-running the same command.
+
+**What gets recorded.** The mode is stamped on `table_manifest.migration_mode` and on every
+convert `audit_log` row, along with the pre-convert path (`audit_log.pre_convert_location`).
+Validate, rollback and cleanup branch on that recorded mode. In-place-specific convert errors
+are classified like the others:
+
+| Error class | Meaning | Disposition |
+|---|---|---|
+| `DELTA_ALTER_TABLE_SET_MANAGED_IN_PLACE_NOT_ENABLED` | Workspace not enrolled | Terminal: enroll or use `COPY` |
+| `DELTA_ALTER_TABLE_SET_MANAGED_IN_PLACE_UNSUPPORTED` | Table has an unsupported feature | Terminal: use `COPY` |
+| `DELTA_ALTER_TABLE_SET_MANAGED_IN_PLACE_EXTERNAL_SHALLOW_CLONE` | External shallow clones exist | Terminal: remove them or use `COPY` |
+| `DELTA_ALTER_TABLE_SET_MANAGED_IN_PLACE_COPY_IN_PROGRESS` | A copy-based `SET MANAGED` is running | Wait, then retry |
+
+**Still open for in-place.** These are confirmed with the product team before anything is
+relaxed:
+
+- Path-based access still holds an in-place table, exactly as for `COPY`.
+- Delta Sharing recipients still get the re-share action.
+- There is no proactive shallow-clone detection.
+
 ## Advisory cluster sizing
 
 Per Databricks guidance, size the convert compute to the table being copied. The planner maps
@@ -98,7 +172,9 @@ sizing treats unknown-size members conservatively (top band), never as 0 bytes.
 ## Validate (`05_validate`)
 
 `backend/notebooks/05_validate.py` (`job_05_validate`) selects `CONVERTED` tables, runs the
-post-conversion checks, writes `validation_results`, and advances a full pass to `VALIDATED`. A
+post-conversion checks, writes `validation_results`, and advances a full pass to `VALIDATED`.
+For a table converted `IN_PLACE` it adds check 9, `location_unchanged`: the live path must
+equal the path recorded before the convert (FAIL if it changed, WARN if it was not recorded). A
 failed check leaves the row at `CONVERTED` and records the failure; it does not roll back. It
 is read-only with respect to table data.
 

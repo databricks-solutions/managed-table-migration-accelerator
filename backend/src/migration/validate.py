@@ -156,6 +156,25 @@ def compat_status(
     return WARN, "Compatibility Mode enabled but no version yet; run REFRESH TABLE ... SYNC UNIFORM"
 
 
+def location_unchanged_status(
+    migration_mode: Optional[str], pre_location: Optional[str], post_location: Optional[str]
+) -> Optional[tuple[str, str]]:
+    """IN_PLACE only: the storage path must be unchanged. ``None`` for COPY (check not emitted).
+
+    An unknown pre-convert path (a convert audit row without ``pre_convert_location``) is a
+    WARN, never a false PASS.
+    """
+    from . import convert as _cv
+
+    if not _elig.is_in_place(migration_mode):
+        return None
+    if _cv.normalize_location(pre_location) is None:
+        return WARN, "Converted in place, but the pre-convert location was not recorded"
+    if _cv.verify_location_unchanged(pre_location, post_location):
+        return PASS, f"Converted in place; location unchanged ({post_location})"
+    return FAIL, f"Converted in place but location changed: {pre_location} -> {post_location}"
+
+
 def finalize_validation(results: list[dict]) -> tuple[str, bool]:
     """Return (state, validation_failed). Any FAIL keeps the table at CONVERTED."""
     failed = any(r.get("status") == FAIL for r in results)
@@ -172,9 +191,9 @@ def current_detail(spark, full_name_bt: str) -> dict:
     try:
         d = spark.sql(f"DESCRIBE DETAIL {full_name_bt}").collect()[0].asDict()
         return {"num_files": d.get("numFiles"), "size_bytes": d.get("sizeInBytes"),
-                "properties": d.get("properties") or {}}
+                "properties": d.get("properties") or {}, "location": d.get("location")}
     except Exception:
-        return {"num_files": None, "size_bytes": None, "properties": {}}
+        return {"num_files": None, "size_bytes": None, "properties": {}, "location": None}
 
 
 def verify_managed(spark, full_name_bt: str) -> bool:

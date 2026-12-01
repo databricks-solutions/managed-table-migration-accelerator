@@ -37,6 +37,9 @@ resources:
         # fanned-out notebook's current_user().
         - name: operator
           default: ""
+        # COPY (default) | IN_PLACE for every wave in the batch (see job_04_convert).
+        - name: migration_mode
+          default: "COPY"
       tasks:
         - task_key: select_batch
           notebook_task:
@@ -87,6 +90,8 @@ resources:
                   parallelism: ${var.parallelism}
                   allow_restart: "false"
                   operator: "{{job.parameters.operator}}"
+                  migration_mode: "{{job.parameters.migration_mode}}"
+                  in_place_enabled: ${var.in_place_enabled}
         - task_key: recompute_next_step
           depends_on:
             - task_key: convert_batch

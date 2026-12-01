@@ -183,9 +183,17 @@ except Exception as ex_led:  # noqa: BLE001
 
 now = _now()
 to_vacuum, skipped = [], []
+to_close_in_place = []  # converted IN PLACE: no old location to VACUUM; CLEANED after day 14
 for r in candidates:
     d = r.asDict()
     age = cl.cleanup_age_status(end_by_table.get(d["full_name"]), now=now)
+    _ip = cl.in_place_cleanup_decision(d.get("migration_mode"), age)
+    if _ip is not None:
+        if _ip["close"]:
+            to_close_in_place.append((d, age, _ip))
+        else:
+            skipped.append((d, "age", _ip["reason"]))
+        continue
     if not age["eligible"]:
         skipped.append((d, "age", age["reason"]))
         continue
@@ -208,7 +216,7 @@ if len(to_vacuum) > MAX_TABLES:
     to_vacuum = to_vacuum[:MAX_TABLES]
 
 print(f"Eligible to VACUUM: {len(to_vacuum)} (cap={MAX_TABLES}{' — CAPPED' if capped else ''})   "
-      f"Skipped: {len(skipped)}")
+      f"Skipped: {len(skipped)}   In-place close-out (no VACUUM): {len(to_close_in_place)}")
 from collections import Counter
 for code, n in Counter(reason for _d, reason, _msg in skipped).most_common():
     print(f"  skip[{code}]: {n}")
@@ -294,12 +302,26 @@ for res in results:
             detail=res["decision"]["code"], start_time=res["start"], end_time=res["end"], created_at=_now(),
         ))
 
+# Converted IN PLACE and past the rollback window: nothing to VACUUM (the data never moved).
+# Close out as CLEANED so grant hand-back and wave counts behave exactly as for COPY.
+for d, age, ip in to_close_in_place:
+    cleaned_states.append({"full_name": d["full_name"], "state": audit.STATE_CLEANED, "updated_at": _now()})
+    final_audit.append(audit.build_audit_row(
+        full_name=d["full_name"], action=audit.ACTION_CLEANUP, phase=audit.PHASE_SUCCESS,
+        from_state=audit.STATE_VALIDATED, to_state=audit.STATE_CLEANED, operator=OPERATOR,
+        runtime_version=RAW_VERSION, sql_command=None,
+        detail=f"{ip['code']}: {ip['reason']} | days_elapsed={age['days_elapsed']}",
+        start_time=_now(), end_time=_now(), created_at=_now(),
+        migration_mode=elig.MODE_IN_PLACE,
+    ))
+
 if cleaned_states:
     mf.merge_manifest_columns(spark, MANIFEST_CATALOG, MANIFEST_SCHEMA, cleaned_states, ["state", "updated_at"])
 audit.append_audit_rows(spark, MANIFEST_CATALOG, MANIFEST_SCHEMA, final_audit)
 
-cleaned = sum(1 for r in results if r["ok"])
-print(f"CLEANED: {cleaned}   FAILED (kept VALIDATED): {len(results) - cleaned}   "
+_vacuumed = sum(1 for r in results if r["ok"])
+cleaned = _vacuumed + len(to_close_in_place)
+print(f"CLEANED: {cleaned}   FAILED (kept VALIDATED): {len(results) - _vacuumed}   "
       f"Skipped: {len(skipped)}")
 print(f"Estimated space reclaimed this run: {cl.humanize_bytes(total_freed)}")
 
@@ -528,7 +550,7 @@ print(f"RESTORE: eligible-leased={len(_leased)}  restored={len(restored_keys)}  
 
 TM.finish(  # usage telemetry (opt-out: telemetry_enabled=false) — before the fail-loud raise
     (tm.OUTCOME_FAILED if (CONFIRM_EXECUTE and (unverified or inprogress_action_keys))
-     else tm.OUTCOME_OK if (results or revoked_keys or restored_keys) else tm.OUTCOME_NOOP),
+     else tm.OUTCOME_OK if (results or to_close_in_place or revoked_keys or restored_keys) else tm.OUTCOME_NOOP),
     mode=tm.MODE_EXECUTE if CONFIRM_EXECUTE else tm.MODE_DRY_RUN,
     selector="none",
     counts={"targets": tm.size(to_vacuum), "skipped": tm.size(skipped),

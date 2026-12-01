@@ -8,6 +8,30 @@ release may change job parameters or control-table columns; every such change is
 
 ## [Unreleased]
 
+### Added
+
+- **Opt-in `SET MANAGED IN PLACE` migration mode (Private Preview / Beta).** `job_04_convert`,
+  `job_11_bulk_convert` and `job_03_dry_run` take a new `migration_mode` parameter: `COPY`
+  (default, today's `SET MANAGED`, unchanged) or `IN_PLACE` (`ALTER TABLE ... SET MANAGED IN
+  PLACE`, no data copy, path unchanged, seconds whatever the size).
+  - `IN_PLACE` needs the new deploy variable `in_place_enabled=true` and refuses the whole wave
+    before any change if a table is not Delta or has UniForm/Iceberg reads.
+  - It skips only the managed-location gate; every other gate applies.
+  - The dry run adds Check 16, `in_place_eligibility`.
+  - Validate checks that the path did not change, rollback is the same `UNSET MANAGED`, and
+    cleanup closes in-place tables as `CLEANED` after day 14 without a VACUUM.
+  - The four `DELTA_ALTER_TABLE_SET_MANAGED_IN_PLACE_*` errors are classified.
+
+### Changed
+
+- **New job parameter and columns (contract change).** These come with the in-place mode:
+  - Job parameter `migration_mode` on `job_03_dry_run`, `job_04_convert` and
+    `job_11_bulk_convert` (default `COPY`).
+  - Deploy-fixed `in_place_enabled` (default `"false"`).
+  - Columns `table_manifest.migration_mode`, `audit_log.migration_mode` and
+    `audit_log.pre_convert_location`, added automatically on existing tables. See
+    `backend/docs/contracts/jobs.md` and `control-tables.md`.
+
 ### Fixed
 
 - **A deleted job no longer blocks a convert.** Lineage keeps a write record for about 90 days

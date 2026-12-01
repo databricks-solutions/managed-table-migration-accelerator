@@ -73,6 +73,19 @@ cluster/serverless with the proper runtime.
 7. **Compatibility Mode** is a separate feature that applies to MANAGED tables *after*
    conversion (read-only for external clients). External tables do not support it.
 8. **Delta Sharing (D2D)** recipients are not auto-updated — re-share tables after conversion.
+9. **In-place conversion (opt-in, Private Preview / Beta):** `ALTER TABLE <cat>.<sch>.<tbl> SET
+   MANAGED IN PLACE;` converts WITHOUT copying data. The existing storage path becomes the managed
+   path (a Catalog Commits v2 upgrade, metadata only, seconds whatever the size). Rollback is the
+   same `UNSET MANAGED` (a CCv2 downgrade, near-instant), within the same 14 days.
+   - There is no `IN PLACE` + `TRUNCATE UNIFORM HISTORY` form: UniForm/Iceberg tables use COPY.
+   - The path is unchanged, so the external location and credential must stay configured. There
+     is no cross-region copy and no old location to VACUUM.
+   - Every copy prerequisite still applies: pause OPTIMIZE/VACUUM, no concurrent `SET MANAGED`,
+     restart streams after convert. External shallow clones block it.
+   - Error classes: `DELTA_ALTER_TABLE_SET_MANAGED_IN_PLACE_{NOT_ENABLED,UNSUPPORTED,
+     EXTERNAL_SHALLOW_CLONE,COPY_IN_PROGRESS}`.
+   - **COPY is the default. Never auto-select IN_PLACE**: the operator picks it per convert run
+     (`migration_mode`), and it needs the deploy-fixed `in_place_enabled=true`.
 
 Authoritative doc: <https://learn.microsoft.com/en-us/azure/databricks/tables/convert-external-managed>
 
@@ -487,6 +500,23 @@ the finish steps through the shared `FinishStepCta` with `batch_id`). Batches co
   (`DRY_RUN_OK` + `CONVERTING`); a fully-migrated scope is an idempotent no-op. A selector that
   matches **no** wave (typo) fails; multi-`wave_ids` via CLI is not possible (comma is the
   `--params` delimiter) — set `wave_ids` from the Jobs UI or run once per wave.
+- **Migration mode is chosen per convert run, recorded, then trusted** (`eligibility.MODE_*`,
+  `convert.wave_in_place_refusals` / `resume_mode_conflicts`). `job_04_convert` /
+  `job_11_bulk_convert` take `migration_mode=COPY|IN_PLACE` (default `COPY`; the COPY path,
+  commands and gates are byte-identical to before). `IN_PLACE` refuses the whole wave before any
+  mutation unless `var.in_place_enabled` is true and every remaining table passes
+  `assess_in_place_eligibility`. A `CONVERTING` table resumes only with the mode on its STARTED
+  audit row. `04` stamps `table_manifest.migration_mode` and `audit_log.migration_mode` /
+  `pre_convert_location`. Downstream stages branch on that **recorded** mode, never on a passed
+  parameter:
+  - `05` adds check 9, `location_unchanged`.
+  - `06` uses the in-place checklist and clears the column.
+  - `07` closes IN_PLACE tables `CLEANED` after day 14 without VACUUM
+    (`cleanup.in_place_cleanup_decision`).
+
+  `IN_PLACE` skips only the managed-location gate and the TRUNCATE UNIFORM runtime check. Every
+  other gate, path-based access included, still applies. The install door's audit INSERT leaves
+  out `audit.CONVERT_ONLY_AUDIT_COLUMNS`, so its SQL and the app mirror are unchanged.
 - **Managed-location is a fail-closed hard gate** (`locations.effective_managed_location`, hierarchy
   schema → catalog → metastore): `NOT_CONFIGURED` (every scope resolved and absent) blocks with
   `no_managed_location`; `UNRESOLVED` (a lookup errored — could not prove a location exists) blocks

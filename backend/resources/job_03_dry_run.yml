@@ -24,6 +24,9 @@ resources:
         # This workspace's numeric id so Check 13 can PREDICT the convert ownership guard.
         - name: current_workspace_id
           default: ${var.workspace_id}
+        # Preview the checks + command for this convert mode: COPY (default) | IN_PLACE.
+        - name: migration_mode
+          default: "COPY"
       tasks:
         - task_key: dry_run
           notebook_task:
@@ -38,6 +41,8 @@ resources:
               size_band_filter: "{{job.parameters.size_band_filter}}"
               recent_optimize_minutes: "{{job.parameters.recent_optimize_minutes}}"
               current_workspace_id: "{{job.parameters.current_workspace_id}}"
+              migration_mode: "{{job.parameters.migration_mode}}"
+              in_place_enabled: ${var.in_place_enabled}
         # Refresh the recommendation after the dry run moves a wave to READY, so
         # migration_next_actions does not stay on "prep" (the MCP mtm_dry_run path runs this job
         # directly; job_10_campaign runs the notebook and has its own conductor task).

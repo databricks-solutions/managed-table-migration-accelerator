@@ -81,6 +81,43 @@ def assert_past_window(
 
 
 # --------------------------------------------------------------------------- #
+# SET MANAGED IN PLACE — no old location to reclaim.
+# --------------------------------------------------------------------------- #
+
+IN_PLACE_NO_VACUUM = "in_place_no_vacuum"   # CLEANUP audit detail for an in-place close-out
+
+
+def in_place_cleanup_decision(migration_mode: Optional[str], age_status: dict) -> Optional[dict]:
+    """Cleanup decision for a table converted IN PLACE; ``None`` for COPY (existing path).
+
+    An in-place convert moved no data, so there is no old external-location copy to VACUUM.
+    The table is still held until the 14-day rollback window has passed (same age guard), then
+    closed out as ``CLEANED`` with no VACUUM so grant hand-back and wave counts work as for COPY.
+    Returns ``{close: bool, vacuum: False, code, reason}``.
+    """
+    from .eligibility import is_in_place
+
+    if not is_in_place(migration_mode):
+        return None
+    if not age_status.get("eligible"):
+        return {
+            "close": False,
+            "vacuum": False,
+            "code": IN_PLACE_NO_VACUUM,
+            "reason": "Converted in place; inside the rollback window. " + str(age_status.get("reason") or ""),
+        }
+    return {
+        "close": True,
+        "vacuum": False,
+        "code": IN_PLACE_NO_VACUUM,
+        "reason": (
+            "Converted in place: the data never moved, so there is no old location to VACUUM. "
+            "Past the rollback window; closing out as CLEANED."
+        ),
+    }
+
+
+# --------------------------------------------------------------------------- #
 # PO-aware decision — should this table be VACUUMed at all?
 # --------------------------------------------------------------------------- #
 

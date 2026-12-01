@@ -147,6 +147,10 @@ MANIFEST_COLUMNS: tuple[tuple[str, str], ...] = (
     # was not known ON ("operator declined PO"); false when a PO-pass run stamped it or the table was
     # read as already PO-on. job_06_rollback clears it to NULL. Auto-evolve: also in _DEFERRED_DEFAULTS.
     ("optimize_po_declined", "BOOLEAN"),
+    # Migration mode the table was CONVERTED with (job_04_convert `migration_mode`): COPY |
+    # IN_PLACE. Written by 04 on a successful convert; cleared by 06 on rollback. NULL = not
+    # converted yet (or converted before this column existed) and reads as COPY.
+    ("migration_mode", "STRING"),
     ("validation_failed", "BOOLEAN"),
     # Resumable history-scan marker (set by the profiler's streaming pass).
     ("history_scanned_at", "TIMESTAMP"),
@@ -247,6 +251,7 @@ _DEFERRED_DEFAULTS = {
         "po_enabled": None,
         "optimize_run_at": None,
         "optimize_po_declined": None,
+        "migration_mode": None,
     "validation_failed": None,
     "history_scanned_at": None,
     "reconcile_probed_at": None,

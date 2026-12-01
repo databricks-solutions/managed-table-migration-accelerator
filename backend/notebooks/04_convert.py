@@ -4,8 +4,12 @@
 # MAGIC
 # MAGIC Converts tables that are `ELIGIBLE` **and** `DRY_RUN_OK`. This is the only notebook
 # MAGIC that mutates tables. It must run from a Databricks job on a cluster pinned to a single
-# MAGIC DBR 17.2+ version (or Serverless) — **never change DBR between retries** (causes
+# MAGIC DBR 17.3+ version (or Serverless) — **never change DBR between retries** (causes
 # MAGIC `VERSIONED_CLONE_INTERNAL_ERROR`).
+# MAGIC
+# MAGIC `migration_mode` picks the command for the whole wave: `COPY` (default, `SET MANAGED`,
+# MAGIC data copied to the managed location) or the opt-in `IN_PLACE` (`SET MANAGED IN PLACE`,
+# MAGIC no data copy, path unchanged; Private Preview, needs `in_place_enabled=true`).
 # MAGIC
 # MAGIC Guarantees: re-asserts pre-flight before each convert, `SET MANAGED` is resumable,
 # MAGIC verifies `Type==MANAGED`, and writes a full audit trail. **Never** VACUUMs or UNSETs.
@@ -64,6 +68,10 @@ dbutils.widgets.text("writer_schedule_safety_margin_min", "15",
                      "Safety margin (min) added to est downtime for the writer-schedule verdict")
 dbutils.widgets.dropdown("recheck_writer_schedule_live", "false", ["true", "false"],
     "Re-read each attributed writer job's schedule from the Jobs API at convert time (bounded; advisory)")
+# Migration mode for the WHOLE wave (opt-in IN_PLACE; COPY = today's SET MANAGED, unchanged).
+dbutils.widgets.text("migration_mode", "COPY", "COPY (SET MANAGED) | IN_PLACE (SET MANAGED IN PLACE)")
+dbutils.widgets.dropdown("in_place_enabled", "false", ["true", "false"],
+    "Workspace is enrolled in the SET MANAGED IN PLACE preview (deploy variable)")
 
 MANIFEST_CATALOG = dbutils.widgets.get("manifest_catalog").strip()
 MANIFEST_SCHEMA = dbutils.widgets.get("manifest_schema").strip()
@@ -90,6 +98,7 @@ REQUIRE_OWNING_WORKSPACE = dbutils.widgets.get("require_owning_workspace") == "t
 CURRENT_WORKSPACE_ID_PARAM = dbutils.widgets.get("current_workspace_id").strip()
 WRITER_SCHEDULE_SAFETY_MARGIN_MIN = float(dbutils.widgets.get("writer_schedule_safety_margin_min") or 15)
 RECHECK_LIVE = dbutils.widgets.get("recheck_writer_schedule_live") == "true"
+IN_PLACE_ENABLED = dbutils.widgets.get("in_place_enabled") == "true"
 
 if not PLAN_RUN_ID or not WAVE_ID:
     raise ValueError("plan_run_id and wave_id are REQUIRED — run job_04_convert via the selector, "
@@ -160,9 +169,16 @@ import uc_ext2managed  # noqa: F401,E402  product marker (opt-out: telemetry_ena
 from migration import telemetry as tm  # noqa: E402
 TM = tm.start("04_convert", dbutils)  # usage telemetry: closed vocabulary only, never raises
 
+MIGRATION_MODE = elig.normalize_mode(dbutils.widgets.get("migration_mode"))  # raises on a typo
+IS_IN_PLACE = MIGRATION_MODE == elig.MODE_IN_PLACE
+print(f"migration_mode={MIGRATION_MODE}" + (
+    f" (in_place_enabled={IN_PLACE_ENABLED}). {elig.IN_PLACE_PREVIEW_NOTE}" if IS_IN_PLACE else ""))
+
 manifest_fqn = mf.manifest_fqn(MANIFEST_CATALOG, MANIFEST_SCHEMA)
 streaming_plan_fqn = st.streaming_plan_fqn(MANIFEST_CATALOG, MANIFEST_SCHEMA)
 audit_fqn = audit.ensure_audit_table(spark, MANIFEST_CATALOG, MANIFEST_SCHEMA)
+# The convert stamps table_manifest.migration_mode: add the column if this manifest predates it.
+mf.reconcile_manifest_columns(spark, MANIFEST_CATALOG, MANIFEST_SCHEMA)
 # Ensure the append-only gate-evaluation table exists (best-effort: telemetry must
 # never abort a convert). Its writes below are also failure-isolated via try_append.
 try:
@@ -231,7 +247,7 @@ print(f"runtime raw={RAW_VERSION} parsed={RUNTIME_VERSION} serverless={IS_SERVER
 if not elig.runtime_supports_set_managed(RUNTIME_VERSION, IS_SERVERLESS):
     TM.trip("RUNTIME")  # usage telemetry: name the refusing gate
     raise RuntimeError(
-        f"Runtime gate FAILED: SET MANAGED requires DBR 17.0+ or Serverless. Detected {RAW_VERSION}."
+        f"Runtime gate FAILED: SET MANAGED requires DBR 17.3+ or Serverless. Detected {RAW_VERSION}."
     )
 SUPPORTS_TRUNCATE_UNIFORM = elig.runtime_supports_truncate_uniform(RUNTIME_VERSION, IS_SERVERLESS)
 print(f"SET MANAGED ok; TRUNCATE UNIFORM HISTORY supported: {SUPPORTS_TRUNCATE_UNIFORM}")
@@ -494,6 +510,34 @@ if len(targets) > MAX_TABLES:
 print(f"Wave {WAVE_ID} [{WAVE_BUCKET}] plan={PLAN_RUN_ID}: {len(targets)} remaining table(s) "
       f"(cap={MAX_TABLES}); recommended_cores={WAVE_RECOMMENDED_CORES}.")
 
+# Migration-mode gates (before any mutation). IN_PLACE: every remaining table must be in-place
+# eligible (waves are atomic — refuse the whole wave rather than convert part of it). Both modes:
+# a CONVERTING table resumes with the SAME mode its interrupted run started with.
+if IS_IN_PLACE:
+    _ip_refusals = cv.wave_in_place_refusals([r.asDict() for r in targets], IN_PLACE_ENABLED)
+    if _ip_refusals:
+        TM.trip("IN_PLACE_INELIGIBLE")  # usage telemetry: name the refusing gate
+        raise RuntimeError(cv.in_place_wave_refusal_message(_ip_refusals))
+    print(f"IN_PLACE: estimated downtime per table: {elig.IN_PLACE_DOWNTIME_ESTIMATE}. "
+          f"{elig.IN_PLACE_LOCATION_NOTE}")
+_converting = [r["full_name"] for r in targets if r["state"] == elig.STATE_CONVERTING]
+if _converting:
+    _started_modes = {}
+    try:
+        _last = (spark.table(audit_fqn)
+                 .where((F.col("action") == audit.ACTION_CONVERT) & (F.col("phase") == audit.PHASE_STARTED)
+                        & F.col("full_name").isin(_converting))
+                 .select("full_name", "migration_mode", "created_at").collect())
+        # Oldest first so the latest STARTED row wins (NULL created_at sorts first, never compared).
+        for _r in sorted(_last, key=lambda x: (x["created_at"] is not None, x["created_at"] or 0)):
+            _started_modes[_r["full_name"]] = _r["migration_mode"]
+    except Exception as err:  # noqa: BLE001
+        raise RuntimeError(f"{audit_fqn} unreadable: cannot prove the resume mode of CONVERTING tables ({err})")
+    _mode_conflicts = cv.resume_mode_conflicts(MIGRATION_MODE, _converting, _started_modes)
+    if _mode_conflicts:
+        TM.trip("RESUME_MODE_MISMATCH")  # usage telemetry: name the refusing gate
+        raise RuntimeError(cv.resume_mode_conflict_message(MIGRATION_MODE, _mode_conflicts))
+
 # Convert permission — the hard gate (parity with the compaction/stream gates above). SET MANAGED
 # runs AS this job's identity (RUN_AS), which needs USE CATALOG + USE SCHEMA, ownership or MANAGE,
 # and SELECT + MODIFY unless it owns the table. Re-read LIVE for every remaining target (a stored
@@ -711,6 +755,7 @@ def _audit(**kw):
     """build_audit_row pre-filled with this run's plan/wave/compute context."""
     base = dict(
         action=audit.ACTION_CONVERT, operator=OPERATOR, runtime_version=RAW_VERSION,
+        migration_mode=MIGRATION_MODE,
         plan_run_id=PLAN_RUN_ID, wave_id=WAVE_ID, actual_cores=ACTUAL_CORES,
         recommended_cores=WAVE_RECOMMENDED_CORES, cluster_size_status=CLUSTER_SIZE_STATUS,
     )
@@ -792,6 +837,9 @@ for r in targets:
         recent_compaction=_activity["compaction"],
         recent_write=_activity["write"],
         recent_vacuum=_activity["vacuum"],
+        migration_mode=MIGRATION_MODE,
+        in_place_feature_enabled=IN_PLACE_ENABLED,
+        data_source_format=d.get("data_source_format"),
     )
 
     if gate["disposition"] == cv.DISPOSITION_ALREADY_MANAGED:
@@ -799,7 +847,11 @@ for r in targets:
         # band). Walk the legal state machine (from_state -> CONVERTING -> CONVERTED) via
         # audit rows without executing SET MANAGED, so the transition stays valid and the
         # reconciliation is fully auditable.
-        reconciled_states.append({"full_name": full_name, "state": elig.STATE_CONVERTED, "updated_at": _now()})
+        # An interrupted run of ours (CONVERTING) finished with the resume-checked mode; a table
+        # made MANAGED out of band (DRY_RUN_OK) has no known mode (NULL).
+        _rec_mode = MIGRATION_MODE if from_state == elig.STATE_CONVERTING else None
+        reconciled_states.append({"full_name": full_name, "state": elig.STATE_CONVERTED,
+                                  "migration_mode": _rec_mode, "updated_at": _now()})
         started_audit.append(_audit(
             full_name=full_name, phase=audit.PHASE_STARTED,
             from_state=from_state, to_state=elig.STATE_CONVERTING,
@@ -826,13 +878,15 @@ for r in targets:
         continue
 
     snap = cv.snapshot_pre_convert(spark, full_name_bt)
-    command = cv.build_convert_command(full_name_bt, uniform)
+    command = cv.build_convert_command(full_name_bt, uniform, MIGRATION_MODE)
+    pre_location = cv.read_live_location(spark, full_name_bt)
     work.append({"row": d, "full_name_bt": full_name_bt, "command": command,
-                 "snapshot": snap, "from_state": from_state})
+                 "snapshot": snap, "from_state": from_state, "pre_location": pre_location})
     started_audit.append(_audit(
         full_name=full_name, phase=audit.PHASE_STARTED, from_state=from_state, to_state=elig.STATE_CONVERTING,
         sql_command=command, pre_convert_version=snap["version"], pre_convert_num_files=snap["num_files"],
         pre_convert_size_bytes=snap["size_bytes"], start_time=_now(), created_at=_now(),
+        pre_convert_location=pre_location,
     ))
 
 # Persist STARTED/SKIPPED/RECONCILED audit + flip states.
@@ -842,7 +896,7 @@ if skipped_state:
                               ["state", "blockers", "updated_at"])
 if reconciled_states:
     mf.merge_manifest_columns(spark, MANIFEST_CATALOG, MANIFEST_SCHEMA, reconciled_states,
-                              ["state", "updated_at"])
+                              ["state", "migration_mode", "updated_at"])
 if work:
     mf.merge_manifest_columns(
         spark, MANIFEST_CATALOG, MANIFEST_SCHEMA,
@@ -870,7 +924,7 @@ def _convert_one(item) -> dict:
         cv.execute_set_managed(spark, command)
         if cv.verify_managed(spark, full_name_bt):
             return {"full_name": full_name, "row": d, "ok": True, "command": command,
-                    "start": start, "end": _now()}
+                    "pre_location": item.get("pre_location"), "start": start, "end": _now()}
         return {"full_name": full_name, "row": d, "ok": False, "command": command,
                 "error_class": "VERIFICATION_FAILED",
                 "guidance": "DESCRIBE EXTENDED Type != MANAGED after SET MANAGED.",
@@ -912,11 +966,13 @@ for res in results:
     d = res["row"]
     full_name = res["full_name"]
     if res["ok"]:
-        success_states.append({"full_name": full_name, "state": elig.STATE_CONVERTED, "updated_at": _now()})
+        success_states.append({"full_name": full_name, "state": elig.STATE_CONVERTED,
+                               "migration_mode": MIGRATION_MODE, "updated_at": _now()})
         final_audit.append(_audit(
             full_name=full_name, phase=audit.PHASE_SUCCESS,
             from_state=elig.STATE_CONVERTING, to_state=elig.STATE_CONVERTED,
             sql_command=res["command"], start_time=res["start"], end_time=res["end"], created_at=_now(),
+            pre_convert_location=res.get("pre_location"),
         ))
         checklists[full_name] = cv.post_conversion_checklist(
             full_name=full_name,
@@ -945,7 +1001,7 @@ for res in results:
 audit.append_audit_rows(spark, MANIFEST_CATALOG, MANIFEST_SCHEMA, final_audit)
 if success_states:
     mf.merge_manifest_columns(spark, MANIFEST_CATALOG, MANIFEST_SCHEMA, success_states,
-                              ["state", "updated_at"])
+                              ["state", "migration_mode", "updated_at"])
 if failed_states:
     mf.merge_manifest_columns(spark, MANIFEST_CATALOG, MANIFEST_SCHEMA, failed_states,
                               ["state", "blockers", "updated_at"])
@@ -1071,7 +1127,7 @@ TM.finish(  # usage telemetry (opt-out: telemetry_enabled=false) — before the 
         "wsv": _wsv_counts,
     },
     extra={"bucket": WAVE_BUCKET, "streaming": WAVE_BUCKET == lin.BUCKET_STREAMING,
-           "truncate_uniform": bool(SUPPORTS_TRUNCATE_UNIFORM)},
+           "truncate_uniform": bool(SUPPORTS_TRUNCATE_UNIFORM), "migration_mode": MIGRATION_MODE},
 )
 
 if failed:

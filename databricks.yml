@@ -60,6 +60,13 @@ variables:
   mcp_tier:
     description: Genie Code MCP tier — v1 (reads + non-mutating stages) or v2 (gated conversions).
     default: v2
+  in_place_enabled:
+    description: >-
+      SET MANAGED IN PLACE preview flag. "true" only once this workspace is enrolled in the
+      Private Preview / Beta; it lets job_03_dry_run / job_04_convert / job_11_bulk_convert run
+      with migration_mode=IN_PLACE (no data copy, path unchanged). "false" (default) refuses an
+      IN_PLACE run before any table changes. COPY (the default mode) ignores it.
+    default: "false"
   telemetry_enabled:
     description: >-
       Usage telemetry (opt-out). "true" stamps the toolkit's own closed-vocabulary signals

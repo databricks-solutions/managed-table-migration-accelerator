@@ -229,6 +229,12 @@ for r in targets:
         last_refreshed,
     )))
 
+    # 9. IN_PLACE only: the storage path is unchanged (COPY: not emitted, output unchanged).
+    _loc_status = vd.location_unchanged_status(
+        d.get("migration_mode"), snap.get("pre_convert_location"), cur.get("location"))
+    if _loc_status is not None:
+        results.append((9, "location_unchanged", *_loc_status))
+
     new_state, validation_failed = vd.finalize_validation(
         [{"status": s} for (_, _, s, _) in results]
     )

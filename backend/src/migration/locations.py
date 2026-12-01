@@ -219,6 +219,10 @@ DRY_RUN_OWNED_BLOCKERS: frozenset[str] = frozenset({
     # provenance (or a resolved federation signal) clears them on the next clean run.
     "unknown_owning_workspace",
     "foreign_workspace",
+    # In-place eligibility (Check 16, migration_mode=IN_PLACE only): a later COPY dry run
+    # clears them. eligibility.BLOCKER_IN_PLACE_UNIFORM / BLOCKER_IN_PLACE_NOT_ENABLED.
+    "uniform_iceberg_blocks_in_place",
+    "in_place_preview_not_enabled",
 })
 
 

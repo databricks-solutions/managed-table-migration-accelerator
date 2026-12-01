@@ -160,8 +160,16 @@ AUDIT_COLUMNS: tuple[tuple[str, str], ...] = (
     # from the job's {{job.id}} / {{job.run_id}}. NULL for events off a job / historic rows.
     ("job_id", "STRING"),
     ("job_run_id", "STRING"),
+    # Migration mode the action ran with (COPY | IN_PLACE; NULL = a historic/non-convert row,
+    # read as COPY) and the pre-convert storage path (IN_PLACE validation proves it unchanged).
+    ("migration_mode", "STRING"),
+    ("pre_convert_location", "STRING"),
 )
 AUDIT_COLUMN_NAMES: tuple[str, ...] = tuple(c for c, _ in AUDIT_COLUMNS)
+# Columns only convert/rollback/cleanup rows carry. Writers that never set them (the install
+# door's explicit-column INSERT, mirrored by the app) leave them out, so their SQL is unchanged
+# and still works against an audit table that has not been evolved yet.
+CONVERT_ONLY_AUDIT_COLUMNS: tuple[str, ...] = ("migration_mode", "pre_convert_location")
 
 # Ambient Jobs run provenance for the current notebook run. A thin edge sets this ONCE
 # (set_run_context) after reading its job_id/job_run_id widgets; build_audit_row then stamps
@@ -220,6 +228,8 @@ def build_audit_row(
     cluster_size_status: Optional[str] = None,
     job_id: Optional[str] = None,
     job_run_id: Optional[str] = None,
+    migration_mode: Optional[str] = None,
+    pre_convert_location: Optional[str] = None,
 ) -> dict:
     row = {
         "audit_id": audit_id or new_audit_id(),
@@ -248,6 +258,8 @@ def build_audit_row(
         # Explicit arg wins; else fall back to the ambient run context.
         "job_id": job_id if job_id is not None else _RUN_CONTEXT["job_id"],
         "job_run_id": job_run_id if job_run_id is not None else _RUN_CONTEXT["job_run_id"],
+        "migration_mode": migration_mode,
+        "pre_convert_location": pre_convert_location,
     }
     return {name: row.get(name) for name in AUDIT_COLUMN_NAMES}
 

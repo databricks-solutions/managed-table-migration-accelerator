@@ -5,7 +5,9 @@
 # `convert_waves` for_each then runs 04_convert.py once PER WAVE (concurrency 1). A wave is
 # atomic: the converter accepts the whole remaining wave or fails before mutating anything.
 # There is NO implicit "convert all" — a selector is required. Serverless runtime satisfies
-# SET MANAGED (17.0+) / TRUNCATE UNIFORM HISTORY (17.2+); no DBR pin needed.
+# SET MANAGED / TRUNCATE UNIFORM HISTORY (17.3+); no DBR pin needed.
+# migration_mode picks the command for every selected wave: COPY (default, SET MANAGED, unchanged)
+# or the opt-in IN_PLACE (SET MANAGED IN PLACE, no data copy; needs var.in_place_enabled=true).
 resources:
   jobs:
     job_04_convert:
@@ -57,6 +59,9 @@ resources:
           default: "false"
         - name: operator
           default: ""
+        # COPY (default) | IN_PLACE. IN_PLACE is refused unless var.in_place_enabled is "true".
+        - name: migration_mode
+          default: "COPY"
       tasks:
         - task_key: select_waves
           notebook_task:
@@ -105,6 +110,9 @@ resources:
                   parallelism: ${var.parallelism}
                   allow_restart: "false"
                   operator: "{{job.parameters.operator}}"
+                  migration_mode: "{{job.parameters.migration_mode}}"
+                  # Preview enrollment is deploy-fixed (never a run-now override).
+                  in_place_enabled: ${var.in_place_enabled}
         # Auto-refresh the recommendation. The conductor is READ-ONLY, so re-running it after a
         # mutating convert leaves migration_next_actions current (VALIDATE / RESUME / next wave)
         # instead of stale on "convert" — the staleness that made a fully-migrated wave still

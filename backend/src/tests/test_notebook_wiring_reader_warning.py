@@ -32,7 +32,7 @@ def test_convert_prints_the_warning_and_rechecks_iceberg_reads_live():
     loop = src[src.index("for r in targets:\n    d = r.asDict()"):]
     live = loop.index("cv.resolve_uniform(")
     assert "cv.read_live_properties(spark, full_name_bt)" in loop[live:live + 200]
-    assert live < loop.index("cv.reassert_gating(") < loop.index("cv.build_convert_command(full_name_bt, uniform)")
+    assert live < loop.index("cv.reassert_gating(") < loop.index("cv.build_convert_command(full_name_bt, uniform, MIGRATION_MODE)")
     assert 'uniform = bool(d.get("uniform_iceberg_enabled"))' not in loop
 
 

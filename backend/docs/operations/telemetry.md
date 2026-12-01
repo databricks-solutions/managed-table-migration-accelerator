@@ -48,6 +48,7 @@ Every ping carries the product token `uc-ext2managed/<version>` (the SDK adds it
 | `e2m.f.<flag>` | `true`/`false` for `streaming`, `truncate_uniform`, `enable_po`, `force_vacuum`, `restore_prior_state`, `location_supplied` (never the location), `open_apis`, `genie`, `warehouse_set`, `app_bound`, `confirm_convert`, `discovery_error`, `confirm_grants`, `installer_group` (whether one is set, never its name) |
 | `e2m.bucket` · `e2m.finish_action` · `e2m.step` · `e2m.cockpit_action` | wave bucket (`lineage.ALL_BUCKETS`) · `run`/`defer`/`reopen` · conductor / bulk step kinds · `show`/`advance` |
 | `e2m.install_action` · `e2m.front_door` · `e2m.coverage` · `e2m.convert_rights` | installer action (`provision.ACTIONS`) · `notebook`/`cli`/`app` · coverage band `all`/`most`/`some`/`none` (never a count or a name) · `all_at_once`/`per_wave` |
+| `e2m.migration_mode` | `03_dry_run` / `04_convert` mode: `COPY` or `IN_PLACE` (`eligibility.ALL_MODES`) |
 
 ### Pain points
 
@@ -56,7 +57,7 @@ Every ping carries the product token `uc-ext2managed/<version>` (the SDK adds it
 | `e2m.blk.<token>` | Blocker tokens: `locations.DRY_RUN_OWNED_BLOCKERS`, the `BLOCKER_*` constants in `eligibility` / `external_writes` / `reconcile` / `path_access` / `convert`, the literal recency blockers (`recent_vacuum_activity`, `recent_compaction_activity`, `recent_write_activity`, `non_delta_format`) and the failure markers (`VERIFICATION_FAILED`, `ROLLBACK_FAILED`, …) |
 | `e2m.err.<CLASS>` | The **structured** Databricks error class of a failed convert (`getCondition()` / `getErrorClass()` / `error_code`, e.g. `DELTA_ALTER_TABLE_SET_MANAGED_FAILED.FILE_VALIDATION_FAILED`) or `classify_convert_error`'s class. Never parsed from, and never accompanied by, the message. |
 | `e2m.chk.<n>.<FAIL\|WARN>` | Dry-run check number and status |
-| `e2m.gate.<kind>` | The convert gate that refused: `gate_eval.ALL_GATE_KINDS` plus `RUNTIME`, `PLAN_DRIFT`, `STREAMING_LEAK`, `PRE_CONVERT_ACTIONS`, `MAX_TABLES`, `OWNING_WORKSPACE`, `STREAMING_PLAN_UNAVAILABLE` |
+| `e2m.gate.<kind>` | The convert gate that refused: `gate_eval.ALL_GATE_KINDS` plus `RUNTIME`, `PLAN_DRIFT`, `STREAMING_LEAK`, `PRE_CONVERT_ACTIONS`, `MAX_TABLES`, `OWNING_WORKSPACE`, `STREAMING_PLAN_UNAVAILABLE`, `IN_PLACE_INELIGIBLE`, `RESUME_MODE_MISMATCH` |
 | `e2m.op.<kind>` | Failed freeze / restore op kinds (`executor.OP_*`, `RESTORE_*`) |
 | `e2m.exc` | The Python exception class name when a stage dies before reporting (e.g. `RuntimeError`) |
 | `e2m.rdr.<state>` · `e2m.wsv.<verdict>` · `e2m.auth.<status>` | External-reader readiness · writer-schedule verdict · convert-permission verdict |

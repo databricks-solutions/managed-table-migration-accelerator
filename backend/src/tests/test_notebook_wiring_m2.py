@@ -36,9 +36,10 @@ def test_08c_reads_the_current_stamp_with_the_converted_tables():
 def test_06_rollback_clears_optimize_run_at_on_rolled_back_tables():
     src = _read("06_rollback.py")
     assert ('ok_states.append({"full_name": full_name, "state": audit.STATE_ROLLED_BACK, '
-            '"optimize_run_at": None, "optimize_po_declined": None, "updated_at": _now()})') in src
+            '"optimize_run_at": None, "optimize_po_declined": None, "migration_mode": None, '
+            '"updated_at": _now()})') in src
     assert ('mf.merge_manifest_columns(spark, MANIFEST_CATALOG, MANIFEST_SCHEMA, ok_states, '
-            '["state", "optimize_run_at", "optimize_po_declined", "updated_at"])') in src
+            '["state", "optimize_run_at", "optimize_po_declined", "migration_mode", "updated_at"])') in src
 
 
 _RECONCILE = "mf.reconcile_manifest_columns(spark, MANIFEST_CATALOG, MANIFEST_SCHEMA)"

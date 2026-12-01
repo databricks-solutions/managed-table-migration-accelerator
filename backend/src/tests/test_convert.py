@@ -391,7 +391,9 @@ def test_audit_ambient_run_context_is_stamped_and_overridable():
 
 
 def test_audit_ddl_and_column_names_include_job_provenance():
-    assert audit.AUDIT_COLUMN_NAMES[-2:] == ("job_id", "job_run_id")
+    names = audit.AUDIT_COLUMN_NAMES
+    i = names.index("job_id")
+    assert names[i:i + 2] == ("job_id", "job_run_id")
     ddl = audit.create_audit_table_sql("main", "migration")
     assert "job_id STRING" in ddl and "job_run_id STRING" in ddl
 

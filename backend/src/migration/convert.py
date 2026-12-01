@@ -43,6 +43,31 @@ DISPOSITION_BLOCKED = "BLOCKED"                  # a hard gate failed; do NOT co
 BLOCKER_UNEXPECTED_TABLE_TYPE = "unexpected_table_type"
 
 
+# Error classes specific to ``SET MANAGED IN PLACE`` -> (operator guidance, disposition).
+IN_PLACE_ERROR_HANDLERS = {
+    "DELTA_ALTER_TABLE_SET_MANAGED_IN_PLACE_NOT_ENABLED": (
+        "The SET MANAGED IN PLACE feature is not enabled for this workspace. Enroll via the "
+        "Private Preview form or switch to COPY mode (migration_mode=COPY).",
+        DISPOSITION_TERMINAL,
+    ),
+    "DELTA_ALTER_TABLE_SET_MANAGED_IN_PLACE_UNSUPPORTED": (
+        "This table is not eligible for in-place conversion. Check for unsupported features "
+        "and switch to COPY mode (migration_mode=COPY).",
+        DISPOSITION_TERMINAL,
+    ),
+    "DELTA_ALTER_TABLE_SET_MANAGED_IN_PLACE_EXTERNAL_SHALLOW_CLONE": (
+        "This table has external shallow clones that block in-place conversion. Remove the "
+        "shallow clones first or switch to COPY mode (migration_mode=COPY).",
+        DISPOSITION_TERMINAL,
+    ),
+    "DELTA_ALTER_TABLE_SET_MANAGED_IN_PLACE_COPY_IN_PROGRESS": (
+        "A copy-based SET MANAGED is already running on this table. Wait for it to complete "
+        "or cancel it before retrying in-place.",
+        DISPOSITION_RETRY_AFTER_CHECK,
+    ),
+}
+
+
 def classify_convert_error(message: Optional[str]) -> dict:
     """Map a SET MANAGED exception to {error_class, guidance, disposition}.
 
@@ -51,6 +76,12 @@ def classify_convert_error(message: Optional[str]) -> dict:
     """
     msg = message or ""
     u = msg.upper()
+
+    # SET MANAGED IN PLACE error classes: matched first so a generic SET_MANAGED substring
+    # never shadows them.
+    for error_class, (guidance, disposition) in IN_PLACE_ERROR_HANDLERS.items():
+        if error_class in u:
+            return {"error_class": error_class, "guidance": guidance, "disposition": disposition}
 
     if "DELTA_ALTER_TABLE_SET_MANAGED_INTERNAL_ERROR" in u:
         return {
@@ -231,8 +262,13 @@ def post_rollback_checklist(
     is_delta_shared: bool = False,
     streaming_rows: Optional[Iterable[dict]] = None,
     restored_stream_targets: Optional[Iterable] = None,
+    migration_mode: Optional[str] = None,
 ) -> list[str]:
     """Actions required after UNSET MANAGED (mirror of the post-conversion steps).
+
+    ``migration_mode`` is the mode the table was converted with (recorded by 04). IN_PLACE
+    rollback is a Catalog Commits v2 downgrade: no managed copy exists, so nothing is
+    abandoned; COPY (or blank) keeps the original wording.
 
     ``restored_stream_targets`` are the stream ``job_or_pipeline_id``s that the rollback
     restore pass already restarted from checkpoint and verified (RB-M1) — those are reported
@@ -266,6 +302,13 @@ def post_rollback_checklist(
         for cmd in _elig.build_reshare_commands(full_name):
             items.append("Delta Sharing re-share: " + cmd)
 
+    if _elig.is_in_place(migration_mode):
+        items.append(
+            "Converted IN PLACE: rollback was a Catalog Commits v2 downgrade. The data never "
+            "moved, so there is no abandoned managed location; the table is EXTERNAL again at "
+            "the same path. Commits made while managed are time-travelable by VERSION."
+        )
+        return items
     items.append(
         f"Expected: ~{ROLLBACK_ABANDONED_CLEANUP_DAYS} days after rollback, Databricks "
         "auto-deletes data in the now-abandoned managed location. The table reads from the "
@@ -295,6 +338,93 @@ def resolve_uniform(snapshot_uniform, live_properties: Optional[dict]) -> tuple[
 
 
 # --------------------------------------------------------------------------- #
+# SET MANAGED IN PLACE helpers (pure)
+# --------------------------------------------------------------------------- #
+
+def normalize_location(location: Optional[str]) -> Optional[str]:
+    """Normalize a storage path for equality: trim, drop trailing ``/``, lowercase the scheme."""
+    if location is None:
+        return None
+    loc = str(location).strip()
+    if not loc:
+        return None
+    loc = loc.rstrip("/")
+    if "://" in loc:
+        scheme, rest = loc.split("://", 1)
+        loc = scheme.lower() + "://" + rest
+    return loc
+
+
+def verify_location_unchanged(pre_location: Optional[str], post_location: Optional[str]) -> bool:
+    """IN_PLACE keeps the table's path. True only when both are known and equal."""
+    pre, post = normalize_location(pre_location), normalize_location(post_location)
+    return pre is not None and post is not None and pre == post
+
+
+def wave_in_place_refusals(rows: Iterable[dict], feature_enabled: bool) -> list[tuple[str, list[str]]]:
+    """Tables of a wave that cannot convert IN PLACE, as ``[(full_name, blockers)]``. Pure.
+
+    Waves are atomic, so ``04_convert`` fails the whole wave before any mutation when this is
+    non-empty. ``rows`` carry ``full_name``, ``data_source_format``, ``uniform_iceberg_enabled``.
+    """
+    out: list[tuple[str, list[str]]] = []
+    for r in rows or []:
+        ok, blockers = _elig.assess_in_place_eligibility(
+            data_source_format=r.get("data_source_format"),
+            uniform_iceberg_enabled=bool(r.get("uniform_iceberg_enabled")),
+            in_place_feature_enabled=feature_enabled,
+        )
+        if not ok:
+            out.append((r.get("full_name"), blockers))
+    return out
+
+
+def resume_mode_conflicts(
+    requested_mode: str, converting: Iterable[str], started_modes: dict
+) -> list[tuple[str, str]]:
+    """CONVERTING tables whose interrupted run used a different mode, as ``[(full_name, mode)]``.
+
+    ``SET MANAGED`` resumes by re-running the SAME command, so a resume must keep the mode the
+    STARTED audit row recorded. A NULL recorded mode (a row written before modes existed) is COPY.
+    A table with no STARTED row is not a conflict (nothing to resume from). Pure.
+    """
+    want = _elig.normalize_mode(requested_mode)
+    out: list[tuple[str, str]] = []
+    for fn in converting or []:
+        if fn not in (started_modes or {}):
+            continue
+        try:
+            had = _elig.normalize_mode(started_modes[fn])
+        except ValueError:
+            had = str(started_modes[fn])
+        if had != want:
+            out.append((fn, had))
+    return out
+
+
+def resume_mode_conflict_message(requested_mode: str, conflicts: list[tuple[str, str]]) -> str:
+    lines = [
+        f"migration_mode={_elig.normalize_mode(requested_mode)} refused: {len(conflicts)} "
+        "interrupted (CONVERTING) table(s) started with a different mode. A resume must re-run "
+        "the SAME command; re-run this wave with the original mode:"
+    ]
+    for fn, had in conflicts:
+        lines.append(f"  - {fn}: started as {had}")
+    return "\n".join(lines)
+
+
+def in_place_wave_refusal_message(refusals: list[tuple[str, list[str]]]) -> str:
+    lines = [
+        f"migration_mode=IN_PLACE refused: {len(refusals)} table(s) in this wave cannot convert "
+        "in place. Waves are atomic, so nothing was converted. Re-run with migration_mode=COPY "
+        "or fix the reasons below:"
+    ]
+    for fn, blockers in refusals:
+        lines.append(f"  - {fn}: {', '.join(blockers)}")
+    return "\n".join(lines)
+
+
+# --------------------------------------------------------------------------- #
 # Spark edges (thin) — the only place that mutates a table.
 # --------------------------------------------------------------------------- #
 
@@ -308,6 +438,17 @@ def read_live_properties(spark, full_name_bt: str) -> Optional[dict]:
         return None
     props = rows[0].asDict().get("properties")
     return dict(props) if props is not None else {}
+
+
+def read_live_location(spark, full_name_bt: str) -> Optional[str]:
+    """Live storage location from ``DESCRIBE DETAIL`` (``None`` when unreadable). Read-only."""
+    try:
+        rows = spark.sql(f"DESCRIBE DETAIL {full_name_bt}").collect()
+    except Exception:
+        return None
+    if not rows:
+        return None
+    return rows[0].asDict().get("location")
 
 
 def snapshot_pre_convert(spark, full_name_bt: str) -> dict:
@@ -340,8 +481,16 @@ def reassert_gating(
     recent_write: bool = False,
     recent_vacuum: bool = False,
     path_redirect_held: bool = False,
+    migration_mode: str = _elig.MODE_COPY,
+    in_place_feature_enabled: bool = False,
+    data_source_format: Optional[str] = None,
 ) -> dict:
     """Re-run the gating pre-flight checks immediately before converting.
+
+    ``migration_mode=IN_PLACE`` (opt-in) skips the two copy-only gates (the managed-location
+    check, because the data stays at its path, and the TRUNCATE UNIFORM runtime check) and adds
+    the in-place eligibility blockers (``eligibility.assess_in_place_eligibility``). Every other
+    gate is identical. COPY (the default) is unchanged.
 
     Reuses eligibility's check primitives. Returns
     ``{"disposition": READY|ALREADY_MANAGED|BLOCKED, "blockers": [...]}``.
@@ -382,8 +531,20 @@ def reassert_gating(
     if norm_type and norm_type != "EXTERNAL":
         return {"disposition": DISPOSITION_BLOCKED, "blockers": [BLOCKER_UNEXPECTED_TABLE_TYPE]}
 
+    in_place = _elig.normalize_mode(migration_mode) == _elig.MODE_IN_PLACE
     results = []
-    if uniform_iceberg_enabled and not supports_truncate_uniform:
+    if in_place:
+        _ok, ip_blockers = _elig.assess_in_place_eligibility(
+            data_source_format=data_source_format,
+            uniform_iceberg_enabled=uniform_iceberg_enabled,
+            in_place_feature_enabled=in_place_feature_enabled,
+        )
+        for b in ip_blockers:
+            results.append(_elig.check_result(
+                16, "in_place_eligibility", _elig.CHECK_FAIL,
+                f"not eligible for SET MANAGED IN PLACE: {b}", blocker=b,
+            ))
+    if uniform_iceberg_enabled and not supports_truncate_uniform and not in_place:
         results.append(_elig.check_result(
             1, "runtime_truncate_uniform", _elig.CHECK_FAIL,
             f"UniForm table needs DBR {_elig.MIN_DBR_TRUNCATE_UNIFORM[0]}."
@@ -407,7 +568,9 @@ def reassert_gating(
             "Databricks path consumer without a valid redirect opt-in",
             blocker=_pa.BLOCKER_REDIRECT_CHECK,
         ))
-    if managed_location_status == _loc.ML_NOT_CONFIGURED:
+    if in_place:
+        pass  # the data stays at its path: the managed-location gate is copy-only
+    elif managed_location_status == _loc.ML_NOT_CONFIGURED:
         results.append(_elig.check_result(
             12, "managed_location_configured", _elig.CHECK_FAIL,
             "no managed location on the schema, catalog, or metastore",

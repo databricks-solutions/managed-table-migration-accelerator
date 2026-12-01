@@ -113,7 +113,7 @@ Within this document, `<object>[*]` means every column listed here. This keeps p
 read/write declarations concise without leaving "all columns" undefined.
 
 - `table_manifest[*]`:
-  `catalog,schema,table_name,full_name,table_type,table_owner,data_source_format,storage_location,storage_sub_directory,table_size_bytes,num_files,created,last_altered,uniform_iceberg_enabled,min_reader_version,min_writer_version,table_features,is_delta_shared,has_streaming_writer,has_external_non_databricks_writer,has_path_based_access,needs_compatibility_mode,downstream_consumer_count,eligibility,blockers,size_band,size_source,est_data_copy_minutes,est_data_copy_seconds,est_downtime_minutes,compat_mode_sql,access_notes,access_confidence,path_access_entities,path_access_last_seen_at,path_access_scan_status,path_access_clean_at,path_access_located_sources,path_access_scan_notes,path_redirect_verdict,path_redirect_consumers,path_redirect_eligible,path_redirect_optin_status,path_redirect_optin_at,path_redirect_optin_by,path_redirect_optin_reason,path_redirect_optin_fingerprint,min_consumer_dbr,has_below_floor_consumer,readers_below_zero_downtime,consumer_dbr_confidence,consumer_runtime_notes,last_write_at,last_read_at,write_count,read_count,recency_scanned_at,recency_notes,last_compaction_at,compaction_actor_count,has_recurring_compaction,compaction_scanned_at,compaction_notes,last_vacuum_at,partition_columns,clustering_columns,cluster_by_auto,write_interval_p50_s,write_interval_p90_s,predicted_next_write_at,convert_window_ready,convert_window_slack_min,convert_window_confidence,window_scanned_at,convert_window_notes,writer_classes,has_adhoc_writer,writer_scanned_at,writer_notes,next_scheduled_write_at,writer_schedule_verdict,writer_schedule_reason,writer_schedule_notes,po_enabled,optimize_run_at,optimize_po_declined,validation_failed,history_scanned_at,reconcile_probed_at,discovery_run_id,discovered_in_workspace_id,discovered_by_principal,discovery_source,first_seen_at,last_seen_at,state,assessed_at,updated_at`.
+  `catalog,schema,table_name,full_name,table_type,table_owner,data_source_format,storage_location,storage_sub_directory,table_size_bytes,num_files,created,last_altered,uniform_iceberg_enabled,min_reader_version,min_writer_version,table_features,is_delta_shared,has_streaming_writer,has_external_non_databricks_writer,has_path_based_access,needs_compatibility_mode,downstream_consumer_count,eligibility,blockers,size_band,size_source,est_data_copy_minutes,est_data_copy_seconds,est_downtime_minutes,compat_mode_sql,access_notes,access_confidence,path_access_entities,path_access_last_seen_at,path_access_scan_status,path_access_clean_at,path_access_located_sources,path_access_scan_notes,path_redirect_verdict,path_redirect_consumers,path_redirect_eligible,path_redirect_optin_status,path_redirect_optin_at,path_redirect_optin_by,path_redirect_optin_reason,path_redirect_optin_fingerprint,min_consumer_dbr,has_below_floor_consumer,readers_below_zero_downtime,consumer_dbr_confidence,consumer_runtime_notes,last_write_at,last_read_at,write_count,read_count,recency_scanned_at,recency_notes,last_compaction_at,compaction_actor_count,has_recurring_compaction,compaction_scanned_at,compaction_notes,last_vacuum_at,partition_columns,clustering_columns,cluster_by_auto,write_interval_p50_s,write_interval_p90_s,predicted_next_write_at,convert_window_ready,convert_window_slack_min,convert_window_confidence,window_scanned_at,convert_window_notes,writer_classes,has_adhoc_writer,writer_scanned_at,writer_notes,next_scheduled_write_at,writer_schedule_verdict,writer_schedule_reason,writer_schedule_notes,po_enabled,optimize_run_at,optimize_po_declined,migration_mode,validation_failed,history_scanned_at,reconcile_probed_at,discovery_run_id,discovered_in_workspace_id,discovered_by_principal,discovery_source,first_seen_at,last_seen_at,state,assessed_at,updated_at`.
 - `location_map[*]`:
   `scope_type,scope_name,managed_location,region,cloud,resolution_status,resolution_note,updated_at`.
 - `wave_plan[*]`:
@@ -121,7 +121,7 @@ read/write declarations concise without leaving "all columns" undefined.
 - `comms_feed[*]`:
   `plan_run_id,wave_id,wave_order,wave_label,full_name,owners,downstream_consumers,downstream_consumer_count,blast_radius,est_downtime_minutes,recommended_cores,recommended_warehouse,max_size_band,planned_window,updated_at`.
 - `audit_log[*]`:
-  `audit_id,full_name,action,phase,from_state,to_state,operator,runtime_version,sql_command,pre_convert_version,pre_convert_num_files,pre_convert_size_bytes,error_class,error_message,detail,start_time,end_time,created_at,plan_run_id,wave_id,actual_cores,recommended_cores,cluster_size_status,job_id,job_run_id`.
+  `audit_id,full_name,action,phase,from_state,to_state,operator,runtime_version,sql_command,pre_convert_version,pre_convert_num_files,pre_convert_size_bytes,error_class,error_message,detail,start_time,end_time,created_at,plan_run_id,wave_id,actual_cores,recommended_cores,cluster_size_status,job_id,job_run_id,migration_mode,pre_convert_location`.
 - `migration_actions[*]`:
   `action_key,action_id,action_kind,scope,catalog,schema,table_name,full_name,target_kind,target_id,phase,blocking,title,detail,remediation_sql,remediation_api,owner,confidence,source,plan_run_id,wave_id,detected_at,updated_at,status,assignee,resolution,evidence,completed_at,completed_by,notes`.
 - `compaction_sources[*]`:
@@ -591,7 +591,7 @@ the planner task itself reconciles in the same order as the conductor (§12): ma
 
 **bundle_key:** `job_03_dry_run`
 
-**purpose:** Run the fifteen conversion pre-flight checks and move eligible tables to
+**purpose:** Run the fifteen conversion pre-flight checks (sixteen with `migration_mode=IN_PLACE`) and move eligible tables to
 `DRY_RUN_OK` or `BLOCKED`.
 
 ### Parameters
@@ -612,6 +612,15 @@ Run-now:
   (only fails a blank-provenance row under genuine federation), it stamps `unknown_owning_workspace`
   / `foreign_workspace` on `table_manifest.blockers` so a would-be convert block surfaces at dry-run
   (Runbook page) instead of mid-convert. Blank falls back to runtime probes.
+- `migration_mode`: enum string; optional; default `COPY`; `COPY|IN_PLACE`. Previews the checks
+  for the convert mode. `COPY` output is unchanged. `IN_PLACE`: Check 9 prints
+  `ALTER TABLE … SET MANAGED IN PLACE;`, Check 10 prints the size-independent downtime estimate,
+  Check 7 notes that the path is unchanged (the external location and credential must stay
+  configured), Check 12 is `INFO` (not required), Check 1 skips the TRUNCATE UNIFORM runtime test,
+  and a new **Check 16 `in_place_eligibility`** `FAIL`s with `uniform_iceberg_blocks_in_place` /
+  `in_place_preview_not_enabled` / `non_delta_format` (else `WARN` with the shallow-clone caution).
+  The two in-place tokens are dry-run-owned (`locations.DRY_RUN_OWNED_BLOCKERS`), so a later COPY
+  dry run clears them. `job_04_convert` re-asserts everything regardless of what the dry run saw.
 
 > **Check 14 — writer schedule verdict (advisory INFO/WARN; never FAIL).** When the manifest row
 > carries a Milestone-C `writer_schedule_verdict` (written by `job_00_profiler`'s schedule pass),
@@ -630,6 +639,8 @@ Run-now:
 
 Deploy-fixed:
 
+- `in_place_enabled`: boolean string; default `${var.in_place_enabled}` (`"false"`); feeds
+  Check 16 (`in_place_preview_not_enabled` when false).
 - `manifest_catalog`: default `main`. Deploy-fixed on every job so a run-now caller cannot
   redirect writes into another control plane.
 - `manifest_schema`: default `migration`. Deploy-fixed for the same reason.
@@ -1034,9 +1045,30 @@ Run-now:
   Zod parse (never client-supplied). Stamped into `audit_log.operator` /
   `wave_gate_evaluation.operator`; the notebook falls back to `current_user()` when blank
   (CLI / fixture runs).
+- `migration_mode`: enum string; optional; default `COPY`; `COPY|IN_PLACE` (case-insensitive,
+  `in-place` accepted; anything else fails before mutation). Picks the command for **every**
+  selected wave. `COPY` is the existing `SET MANAGED` (or `… TRUNCATE UNIFORM HISTORY`) path,
+  unchanged. `IN_PLACE` runs `ALTER TABLE … SET MANAGED IN PLACE;` (no data copy, the storage
+  path is unchanged; Private Preview / Beta). With `IN_PLACE`:
+  - the run fails before any mutation unless `var.in_place_enabled` is `"true"` and every
+    remaining table in the wave is in-place eligible (`eligibility.assess_in_place_eligibility`:
+    Delta, no UniForm/Iceberg). Waves stay atomic: the error names each refused table and its
+    reason (`cv.wave_in_place_refusals`);
+  - the managed-location gate (Check 12 re-assert) and the TRUNCATE UNIFORM runtime check are
+    skipped; every other gate is identical;
+  - the four `DELTA_ALTER_TABLE_SET_MANAGED_IN_PLACE_*` error classes are classified
+    (`NOT_ENABLED`, `UNSUPPORTED`, `EXTERNAL_SHALLOW_CLONE` = TERMINAL; `COPY_IN_PROGRESS` =
+    RETRY_AFTER_CHECK).
+  In both modes a `CONVERTING` table resumes only with the mode its STARTED audit row recorded
+  (NULL = `COPY`); a mismatch fails before mutation (`cv.resume_mode_conflicts`). The mode is
+  stamped on `table_manifest.migration_mode` and on every CONVERT `audit_log` row, with
+  `audit_log.pre_convert_location`.
 
 Deploy or task-fixed:
 
+- `in_place_enabled`: boolean string; default `${var.in_place_enabled}` (`"false"`); the
+  `SET MANAGED IN PLACE` preview enrollment flag. Deploy-fixed so a run-now caller cannot claim
+  enrollment; ignored by `COPY`.
 - `manifest_catalog`: default `main`.
 - `manifest_schema`: default `migration`.
 - `parallelism`: integer; default `4`; clamped to `>=1`.
@@ -2370,9 +2402,13 @@ Run-now:
 - `operator`: string; optional; default blank; **server-injected** attribution by the
   app/MCP for this bulk alias (`OPERATOR_ALIASES`; identical contract to §6); passed to
   every fanned-out `04_convert` task; blank = the notebook's `current_user()`.
+- `migration_mode`: enum string; optional; default `COPY`; `COPY|IN_PLACE`; passed to every
+  fanned-out `04_convert` task, same semantics as `job_04_convert` (§7).
 
 Deploy-fixed:
 
+- `in_place_enabled`: default `${var.in_place_enabled}` (`"false"`); passed to every fanned-out
+  `04_convert` task (§7).
 - `manifest_catalog`: default `main`. Deploy-fixed so a run-now caller cannot redirect writes.
 - `manifest_schema`: default `migration`. Deploy-fixed for the same reason.
 - `bulk_max_parallel`: integer; default `${var.bulk_max_parallel}` (`4`); `for_each`

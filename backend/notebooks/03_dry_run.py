@@ -28,6 +28,10 @@ dbutils.widgets.text("recent_optimize_minutes", "120", "Window (min) to flag rec
 # ownership guard's verdict (fail loud early) instead of letting convert be the first to block.
 dbutils.widgets.text("current_workspace_id", "",
                      "This workspace's numeric id (var.workspace_id; blank = runtime probe)")
+# Preview the checks + command for the convert's migration mode (COPY default = unchanged).
+dbutils.widgets.text("migration_mode", "COPY", "COPY (SET MANAGED) | IN_PLACE (SET MANAGED IN PLACE)")
+dbutils.widgets.dropdown("in_place_enabled", "false", ["true", "false"],
+    "Workspace is enrolled in the SET MANAGED IN PLACE preview (deploy variable)")
 
 MANIFEST_CATALOG = dbutils.widgets.get("manifest_catalog").strip()
 MANIFEST_SCHEMA = dbutils.widgets.get("manifest_schema").strip()
@@ -36,6 +40,7 @@ SCHEMA_FILTER = dbutils.widgets.get("schema_filter").strip()
 SIZE_BAND_FILTER = dbutils.widgets.get("size_band_filter").strip()
 RECENT_OPTIMIZE_MINUTES = int(dbutils.widgets.get("recent_optimize_minutes"))
 CURRENT_WORKSPACE_ID_PARAM = dbutils.widgets.get("current_workspace_id").strip()
+IN_PLACE_ENABLED = dbutils.widgets.get("in_place_enabled") == "true"
 
 # COMMAND ----------
 
@@ -166,7 +171,11 @@ if not elig.runtime_supports_set_managed(RUNTIME_VERSION, IS_SERVERLESS):
     )
 print("Runtime gate PASSED for SET MANAGED.")
 SUPPORTS_TRUNCATE_UNIFORM = elig.runtime_supports_truncate_uniform(RUNTIME_VERSION, IS_SERVERLESS)
-print(f"Supports TRUNCATE UNIFORM HISTORY (17.2+/serverless): {SUPPORTS_TRUNCATE_UNIFORM}")
+print(f"Supports TRUNCATE UNIFORM HISTORY (17.3+/serverless): {SUPPORTS_TRUNCATE_UNIFORM}")
+MIGRATION_MODE = elig.normalize_mode(dbutils.widgets.get("migration_mode"))  # raises on a typo
+IS_IN_PLACE = MIGRATION_MODE == elig.MODE_IN_PLACE
+print(f"migration_mode={MIGRATION_MODE}" + (
+    f" (in_place_enabled={IN_PLACE_ENABLED}). {elig.IN_PLACE_PREVIEW_NOTE}" if IS_IN_PLACE else ""))
 
 # COMMAND ----------
 
@@ -309,8 +318,9 @@ for r in candidates:
     uniform = bool(d.get("uniform_iceberg_enabled"))
     results = []
 
-    # Check 1b — per-table runtime for TRUNCATE UNIFORM HISTORY.
-    if uniform and not SUPPORTS_TRUNCATE_UNIFORM:
+    # Check 1b — per-table runtime for TRUNCATE UNIFORM HISTORY (copy-only: IN_PLACE has no
+    # TRUNCATE form, so a UniForm table is refused by Check 16 instead).
+    if uniform and not SUPPORTS_TRUNCATE_UNIFORM and not IS_IN_PLACE:
         results.append(elig.check_result(
             1, "runtime_truncate_uniform",
             elig.CHECK_FAIL,
@@ -392,13 +402,20 @@ for r in candidates:
     eff = _effective_ml(d["catalog"], d["schema"])
     schema_loc = loc_by_scope.get(("SCHEMA", f"{d['catalog']}.{d['schema']}"), {})
     region = schema_loc.get("region")
-    results.append(elig.check_result(
-        7, "target_location",
-        elig.CHECK_INFO if eff["status"] == loc.ML_CONFIGURED else elig.CHECK_WARN,
-        f"effective managed_location={eff.get('managed_location')} "
-        f"source={eff.get('source_scope')} region={region}. "
-        "Confirm external storage region matches to avoid cross-region transfer cost.",
-    ))
+    if IS_IN_PLACE:
+        results.append(elig.check_result(
+            7, "target_location", elig.CHECK_INFO,
+            f"IN_PLACE: the data stays at {d.get('storage_location')} (no copy, no cross-region "
+            f"transfer). {elig.IN_PLACE_LOCATION_NOTE}",
+        ))
+    else:
+        results.append(elig.check_result(
+            7, "target_location",
+            elig.CHECK_INFO if eff["status"] == loc.ML_CONFIGURED else elig.CHECK_WARN,
+            f"effective managed_location={eff.get('managed_location')} "
+            f"source={eff.get('source_scope')} region={region}. "
+            "Confirm external storage region matches to avoid cross-region transfer cost.",
+        ))
 
     # Check 8 — Delta Sharing re-share reminder.
     if d.get("is_delta_shared"):
@@ -411,15 +428,24 @@ for r in candidates:
         results.append(elig.check_result(8, "delta_sharing_reshare", elig.CHECK_INFO, "not Delta-shared"))
 
     # Check 9 — the exact command that WOULD run.
-    cmd = elig.build_convert_command(full_name_bt, uniform)
+    if IS_IN_PLACE and uniform:
+        cmd = "(none: UniForm tables cannot use SET MANAGED IN PLACE; see Check 16)"
+    else:
+        cmd = elig.build_convert_command(full_name_bt, uniform, MIGRATION_MODE)
     results.append(elig.check_result(9, "convert_command", elig.CHECK_INFO, cmd))
 
     # Check 10 — echo size band, est copy time, est downtime.
-    results.append(elig.check_result(
-        10, "estimates", elig.CHECK_INFO,
-        f"size_band={d.get('size_band')} est_copy_min={d.get('est_data_copy_minutes')} "
-        f"est_downtime_min={d.get('est_downtime_minutes')}",
-    ))
+    if IS_IN_PLACE:
+        results.append(elig.check_result(
+            10, "estimates", elig.CHECK_INFO,
+            f"size_band={d.get('size_band')} IN_PLACE est_downtime={elig.IN_PLACE_DOWNTIME_ESTIMATE}",
+        ))
+    else:
+        results.append(elig.check_result(
+            10, "estimates", elig.CHECK_INFO,
+            f"size_band={d.get('size_band')} est_copy_min={d.get('est_data_copy_minutes')} "
+            f"est_downtime_min={d.get('est_downtime_minutes')}",
+        ))
 
     # Check 11 — consumer-runtime floor (advisory; WARN never FAIL). Uses d.get() so a
     # manifest that predates the new columns yields INFO instead of erroring.
@@ -436,7 +462,12 @@ for r in candidates:
     # location is configured; FAIL no_managed_location only when every scope was resolved
     # and absent; FAIL managed_location_unresolved when a lookup error prevents a safe
     # answer (fail-closed — never falsely claims "no location").
-    if eff["status"] == loc.ML_CONFIGURED:
+    if IS_IN_PLACE:
+        # The data stays at its path: the managed-location gate is copy-only.
+        results.append(elig.check_result(
+            12, "managed_location_configured", elig.CHECK_INFO,
+            "not required for IN_PLACE (data stays at its path); " + str(eff["detail"])))
+    elif eff["status"] == loc.ML_CONFIGURED:
         results.append(elig.check_result(
             12, "managed_location_configured", elig.CHECK_PASS, eff["detail"]))
     elif eff["status"] == loc.ML_NOT_CONFIGURED:
@@ -501,6 +532,23 @@ for r in candidates:
         results.append(elig.check_result(
             14, "Writer schedule verdict", elig.CHECK_INFO,
             d.get("writer_schedule_reason") or _wsv))
+
+    # Check 16 — SET MANAGED IN PLACE eligibility (migration_mode=IN_PLACE only; COPY emits nothing).
+    if IS_IN_PLACE:
+        _ip_ok, _ip_blockers = elig.assess_in_place_eligibility(
+            data_source_format=d.get("data_source_format"),
+            uniform_iceberg_enabled=uniform,
+            in_place_feature_enabled=IN_PLACE_ENABLED,
+        )
+        for _b in _ip_blockers:
+            results.append(elig.check_result(
+                16, "in_place_eligibility", elig.CHECK_FAIL,
+                f"not eligible for SET MANAGED IN PLACE: {_b} (COPY is still available)", blocker=_b))
+        if _ip_ok:
+            results.append(elig.check_result(
+                16, "in_place_eligibility", elig.CHECK_WARN,
+                f"eligible for SET MANAGED IN PLACE. {elig.IN_PLACE_SHALLOW_CLONE_CAUTION} "
+                f"{elig.IN_PLACE_PREVIEW_NOTE}"))
 
     # Check 15 — external readers before convert (ADVISORY: WARN/INFO, never FAIL or a blocker).
     _reader_state = (_reader_by_fn.get(full_name, cm.READER_NONE) if _READER_VIEW_OK
@@ -699,4 +747,5 @@ TM.finish(
         "blk": tm.blocker_histogram((s.get("blockers"), 1) for s in state_updates),
         "rdr": reader_counts,
     },
+    extra={"migration_mode": MIGRATION_MODE},
 )

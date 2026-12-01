@@ -297,6 +297,8 @@ if to_rollback:
                 mf.make_full_name(d["catalog"], d["schema"], d["table_name"])),
             detail=f"reason='{REASON}' days_elapsed={win['days_elapsed']}",
             start_time=_now(), created_at=_now(),
+            # The mode being undone (recorded by 04): IN_PLACE rollback is a CCv2 downgrade.
+            migration_mode=d.get("migration_mode"),
         ) for d, win in to_rollback
     ])
 
@@ -592,18 +594,20 @@ for res in results:
     full_name = d["full_name"]
     bt = mf.make_full_name(d["catalog"], d["schema"], d["table_name"])
     if res["ok"]:
-        ok_states.append({"full_name": full_name, "state": audit.STATE_ROLLED_BACK, "optimize_run_at": None, "optimize_po_declined": None, "updated_at": _now()})
+        ok_states.append({"full_name": full_name, "state": audit.STATE_ROLLED_BACK, "optimize_run_at": None, "optimize_po_declined": None, "migration_mode": None, "updated_at": _now()})
         final_audit.append(audit.build_audit_row(
             full_name=full_name, action=audit.ACTION_ROLLBACK, phase=audit.PHASE_SUCCESS,
             from_state=audit.STATE_ROLLING_BACK, to_state=audit.STATE_ROLLED_BACK, operator=OPERATOR,
             runtime_version=RAW_VERSION, sql_command=cv.build_unset_command(bt),
             detail=f"reason='{REASON}'", start_time=res["start"], end_time=res["end"], created_at=_now(),
+            migration_mode=d.get("migration_mode"),
         ))
         checklists[full_name] = cv.post_rollback_checklist(
             full_name=full_name,
             is_delta_shared=bool(d.get("is_delta_shared")),
             streaming_rows=plan_by_table.get(full_name, []),
             restored_stream_targets=restored_targets_by_table.get(full_name, set()),
+            migration_mode=d.get("migration_mode"),
         )
     else:
         fail_states.append({
@@ -616,13 +620,14 @@ for res in results:
             runtime_version=RAW_VERSION, sql_command=cv.build_unset_command(bt),
             error_class="ROLLBACK_FAILED", error_message=res["message"],
             detail=f"reason='{REASON}'", start_time=res["start"], end_time=res["end"], created_at=_now(),
+            migration_mode=d.get("migration_mode"),
         ))
 
 # Terminal audit rows are written before the terminal manifest state, so a rolled-back table
 # always has its SUCCESS row even if the manifest MERGE fails.
 audit.append_audit_rows(spark, MANIFEST_CATALOG, MANIFEST_SCHEMA, final_audit)
 if ok_states:
-    mf.merge_manifest_columns(spark, MANIFEST_CATALOG, MANIFEST_SCHEMA, ok_states, ["state", "optimize_run_at", "optimize_po_declined", "updated_at"])
+    mf.merge_manifest_columns(spark, MANIFEST_CATALOG, MANIFEST_SCHEMA, ok_states, ["state", "optimize_run_at", "optimize_po_declined", "migration_mode", "updated_at"])
 if fail_states:
     mf.merge_manifest_columns(spark, MANIFEST_CATALOG, MANIFEST_SCHEMA, fail_states,
                               ["state", "blockers", "updated_at"])

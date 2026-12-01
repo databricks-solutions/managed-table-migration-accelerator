@@ -44,6 +44,11 @@ After rollback the abandoned managed-location data is auto-deleted by the platfo
 week later; the table is EXTERNAL again and can re-enter the pipeline. Remember to **restart
 streaming jobs** after a rollback as well.
 
+**In-place rollback.** For a table converted with `migration_mode=IN_PLACE`, the same
+`UNSET MANAGED` is a Catalog Commits v2 downgrade. Nothing is copied back and no managed copy is
+abandoned, so it is near-instant. The 14-day window still applies. The rollback audit rows carry
+the mode being undone, and `table_manifest.migration_mode` is cleared.
+
 ## Cleanup (`07_post_convert_cleanup`)
 
 `backend/notebooks/07_post_convert_cleanup.py` (`job_07_post_convert_cleanup`) handles the old
@@ -56,6 +61,10 @@ external-location data **after** the window, advancing `VALIDATED` -> `CLEANED`:
   whose PO was originally on is not VACUUMed prematurely; Predictive Optimization will
   handle the deletion. `cleanup.vacuum_decision(po_enabled, force_vacuum_po)` decides whether a
   VACUUM is needed (PO on -> PO deletes the data; PO off -> schedule the VACUUM).
+- **In-place tables are never VACUUMed.** A table converted with `migration_mode=IN_PLACE` has
+  no old location to reclaim, because the data never moved. After the same 14-day guard it is
+  closed out as `CLEANED` with a `CLEANUP` audit row (detail `in_place_no_vacuum`) and no
+  VACUUM, so grant hand-back and wave counts work exactly as for `COPY`.
 - **Scheduled, paused by default.** The job carries a daily schedule that is paused by default;
   an operator enables it (or triggers it manually) once conversions are past the window.
 - **Revokes the grants Authorize added.** Cleanup is also the **right bracket of Authorize**

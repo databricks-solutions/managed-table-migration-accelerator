@@ -268,6 +268,32 @@ if CONFIRM_EXECUTE and ops:
         print(f"  freeze: {len(_absent_ids)} attributed job(s) no longer exist (deleted) — skipping "
               f"their pause/stop (no compact/write/stream risk): {', '.join(sorted(_absent_ids))}")
 
+# Close the brackets of jobs PROVEN deleted (strict typed not-found only — a message match, a
+# permission or a transient error keeps the action OPEN). A skipped op used to leave its blocking
+# PRE action OPEN forever, so 04_convert's open-action gate refused the wave even though its own
+# coverage gates tolerate the deleted job (the deadlock). Execute-only, like the probe above: the
+# audit rows are queued here and written FIRST with the run's other audit rows, then the keys go
+# OBSOLETE via mark_obsolete (never touches a DONE row; both bracket halves).
+_deleted_close_keys: list = []
+_deleted_audit_rows: list = []
+if CONFIRM_EXECUTE and action_rows:
+    _job_target_ids = [r.get("target_id") for r in action_rows
+                       if (r.get("target_kind") or "").upper() == ax.TARGET_JOB and r.get("target_id")]
+    _deleted_ids = ex.deleted_job_ids(ex.probe_job_existence(W, _job_target_ids)) if _job_target_ids else set()
+    _deleted_close_keys = ax.deleted_job_bracket_keys(action_rows, _deleted_ids)
+    if _deleted_close_keys:
+        _closing = set(_deleted_close_keys)
+        for _r in action_rows:
+            if _r.get("action_key") in _closing:
+                _deleted_audit_rows.append(audit.build_audit_row(
+                    full_name=_r.get("full_name") or f"{_r.get('catalog')}.{_r.get('schema')}",
+                    action=audit.ACTION_SKIP_DELETED_JOB, phase=audit.PHASE_SUCCESS, operator=OPERATOR,
+                    detail=(f"{_r.get('action_kind')} target job {_r.get('target_id')} no longer exists "
+                            f"(Jobs API not-found); bracket closed OBSOLETE"),
+                    created_at=_now(), plan_run_id=PLAN_RUN_ID or None, wave_id=WAVE_ID or None))
+        print(f"  freeze: closing {len(_deleted_close_keys)} bracket action(s) for "
+              f"{len(_deleted_ids)} deleted job(s): {', '.join(sorted(_deleted_ids))}")
+
 
 def _po_enabled_for_schema(catalog: str, schema: str):
     """Best-effort schema Predictive Optimization state (True/False/None)."""
@@ -416,8 +442,12 @@ for res in results:
         (done_keys if res["verified"] else inprogress_keys).append(op["action_key"])
 
 # Audit first (so a converted/frozen target always has a trail), then ledger, then actions.
+audit_rows.extend(_deleted_audit_rows)
 audit.append_audit_rows(spark, MANIFEST_CATALOG, MANIFEST_SCHEMA, audit_rows)
 ex.merge_ledger_rows(spark, MANIFEST_CATALOG, MANIFEST_SCHEMA, ledger_rows)
+
+if _deleted_close_keys:
+    ax.mark_obsolete(spark, MANIFEST_CATALOG, MANIFEST_SCHEMA, _deleted_close_keys, updated_at=now)
 
 if done_keys:
     ax.set_action_progress(spark, MANIFEST_CATALOG, MANIFEST_SCHEMA, done_keys,

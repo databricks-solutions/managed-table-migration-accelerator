@@ -325,6 +325,16 @@ the finish steps through the shared `FinishStepCta` with `batch_id`). Batches co
   `PRE_CONVERT` actions unless `require_pre_convert_actions_cleared=false`. `progress.wave_status`
   derives `AWAITING_ACTIONS` from open pre/post-convert actions. Both stages fail loud after persisting
   state; re-running resumes (pausing a paused job / restarting a running stream is a no-op).
+- **Deleted jobs never hold a convert** (lineage keeps a WRITE/maintenance edge ~90 days after its
+  job is deleted). `executor.probe_job_existence` is the STRICT probe (`PRESENT`/`DELETED`/`UNKNOWN`;
+  `DELETED` only on the SDK's typed not-found, capped, no client = `UNKNOWN`) — distinct from the
+  gate-tolerance `absent_job_ids`, which also accepts a not-found message. The profiler drops JOB
+  writer rows it proves deleted before `writer_sources` is written (`writers.exclude_deleted_job_writers`,
+  note `writer_job_deleted`), so no `STOP_WRITER_JOB` is generated and regeneration obsoletes the
+  pair. An executed `03c` closes both halves of every TABLE-scoped JOB-target freeze/stop bracket it
+  proves deleted (`actions.deleted_job_bracket_keys`, `SKIP_DELETED_JOB` audit row first, then
+  `mark_obsolete`, which never touches a `DONE` row); genuinely-frozen brackets stay with `05b`.
+  Guarded by `test_notebook_wiring_deleted_writer_jobs.py`.
 
 ## POST_CONVERT papercut executors (re-share, compat — invariants)
 

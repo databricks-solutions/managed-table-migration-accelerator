@@ -1502,6 +1502,49 @@ def bracket_keys_to_obsolete(
     return sorted(out)
 
 
+def deleted_job_bracket_keys(
+    open_bracket_actions: Iterable[dict],
+    deleted_ids: Iterable,
+    frozen_target_ids: Iterable = (),
+) -> list[str]:
+    """Freeze/stop bracket ``action_key``s to close because their target JOB is proven deleted —
+    pure, no Spark.
+
+    A deleted job cannot compact, stream or write, so a bracket that pauses/stops it can never be
+    executed (``03c_freeze`` skips the 404) yet its blocking PRE half would hold the convert. Both
+    halves (via ``_FREEZE_BRACKET_PARTNER``) of a TABLE-scoped ``FREEZE_KIND_PAIRS`` bracket whose
+    ``target_kind`` is ``JOB`` and whose ``target_id`` is in ``deleted_ids`` are returned.
+    ``deleted_ids`` must come from the STRICT probe (``executor.probe_job_existence``). Same scope
+    as :func:`bracket_keys_to_obsolete`: ownership pairs, schema-scoped PO and pipeline targets are
+    never touched, and a bracket that was genuinely frozen (``frozen_target_ids``) is left to
+    ``05b_unfreeze``.
+    """
+    deleted = {str(t) for t in (deleted_ids or []) if t is not None and str(t) != ""}
+    if not deleted:
+        return []
+    frozen = {str(t) for t in (frozen_target_ids or []) if t is not None and str(t) != ""}
+    out: set = set()
+    for a in open_bracket_actions or []:
+        kind = (a.get("action_kind") or "").strip().upper()
+        if kind not in _FREEZE_BRACKET_KINDS:
+            continue
+        if (a.get("scope") or "").strip().upper() != SCOPE_TABLE:
+            continue
+        if (a.get("target_kind") or "").strip().upper() != TARGET_JOB:
+            continue
+        tid = a.get("target_id")
+        if tid is None or str(tid) not in deleted or str(tid) in frozen:
+            continue
+        fn = a.get("full_name") or ""
+        key = a.get("action_key")
+        if key:
+            out.add(key)
+        partner = _FREEZE_BRACKET_PARTNER.get(kind)
+        if partner:
+            out.add(action_key(partner, fn, tid))
+    return sorted(out)
+
+
 # --------------------------------------------------------------------------- #
 # Read views
 # --------------------------------------------------------------------------- #

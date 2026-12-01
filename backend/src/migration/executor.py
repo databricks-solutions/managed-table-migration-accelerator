@@ -1553,6 +1553,54 @@ def absent_job_ids(w, job_ids: Iterable) -> set:
     return ids
 
 
+# Strict job existence (stale-lineage writers / brackets whose job was deleted). Unlike
+# ``absent_job_ids`` (a gate-tolerance probe that also accepts a not-found MESSAGE), this one
+# REMOVES attribution and CLOSES actions, so only the SDK's typed not-found proves a job is gone.
+JOB_PRESENT = "PRESENT"
+JOB_DELETED = "DELETED"
+JOB_UNKNOWN = "UNKNOWN"
+DEFAULT_MAX_JOB_PROBES = 500
+
+
+def probe_job_existence(w, job_ids: Iterable, *, max_probes: int = DEFAULT_MAX_JOB_PROBES) -> dict:
+    """Classify each distinct job id as ``JOB_PRESENT`` / ``JOB_DELETED`` / ``JOB_UNKNOWN``.
+
+    Probes ``w.jobs.get`` once per distinct id (string-keyed; ``None``/blank skipped). ``DELETED``
+    only via :func:`_is_definitive_not_found` (the SDK's typed ``ResourceDoesNotExist`` /
+    ``NotFound``); a message match, permission or transient error is ``UNKNOWN``. Fail-closed:
+    with no client, a non-numeric id, or past ``max_probes`` the id is ``UNKNOWN`` (no API call),
+    so a caller acting only on ``DELETED`` never drops a writer or closes an action on a guess.
+    """
+    out: dict = {}
+    probes = 0
+    for jid in job_ids or []:
+        if jid is None or str(jid).strip() == "":
+            continue
+        key = str(jid).strip()
+        if key in out:
+            continue
+        if w is None or probes >= max_probes:
+            out[key] = JOB_UNKNOWN
+            continue
+        try:
+            num = int(key)
+        except (TypeError, ValueError):
+            out[key] = JOB_UNKNOWN
+            continue
+        probes += 1
+        try:
+            w.jobs.get(job_id=num)
+            out[key] = JOB_PRESENT
+        except Exception as exc:  # noqa: BLE001 — best-effort existence probe, fail closed
+            out[key] = JOB_DELETED if _is_definitive_not_found(exc) else JOB_UNKNOWN
+    return out
+
+
+def deleted_job_ids(probe: dict) -> set:
+    """The ids a :func:`probe_job_existence` result proves DELETED (the only actionable verdict)."""
+    return {jid for jid, state in (probe or {}).items() if state == JOB_DELETED}
+
+
 def absent_writer_job_ids(w, writer_rows: Iterable[dict]) -> set:
     """Attributed writer job ids that DEFINITIVELY no longer exist (convenience over
     :func:`absent_job_ids`). Resolves each stoppable ``writer_sources`` row to its job id first,

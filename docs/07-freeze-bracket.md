@@ -80,6 +80,22 @@ stopped.
 the **exact statement as evidence** and makes **no API calls**. Set `confirm_execute=true` to
 actually act.
 
+### Jobs that no longer exist
+
+Lineage keeps a write or maintenance record for about 90 days after a job is deleted, for
+example a job removed along with an old test estate. A deleted job cannot compact, stream or
+write, so there is nothing to pause:
+
+- The **profiler** drops a writer job that the Jobs API reports as deleted before it records
+  writers. No stop or restart step is raised, any open pair goes `OBSOLETE` on the next scan,
+  and the table's `writer_notes` shows `writer_job_deleted`.
+- An executed **freeze** skips the deleted job and closes both halves of its bracket
+  (`OBSOLETE`), after writing a `SKIP_DELETED_JOB` audit row. The convert is no longer held by
+  a step nobody can do.
+
+Only the Jobs API's own not-found error counts as proof. If the job can't be read for any other
+reason (permissions, a timeout), the step stays open and the convert gate keeps holding.
+
 ## The ledger
 
 `executor.py` owns `freeze_ledger` end to end (`ledger_key = op_kind|scope_ref|target`,

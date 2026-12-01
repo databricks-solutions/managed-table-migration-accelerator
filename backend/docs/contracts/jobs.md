@@ -799,8 +799,13 @@ precedence if both selector forms are supplied.
 ### Writes
 
 - `freeze_ledger[*]` with `PLANNED|FROZEN|FAILED`.
-- `migration_actions`: action-progress columns.
-- `audit_log`: `FREEZE` and `STOP_STREAM` rows.
+- `migration_actions`: action-progress columns. When executed, it also flips both halves of
+  every bracket whose target job the Jobs API proves deleted (typed not-found only) to
+  `OBSOLETE`. A deleted job cannot compact, stream or write, so its skipped pause would
+  otherwise hold the `job_04_convert` open-action gate forever. A permission or transient
+  error keeps the action `OPEN`.
+- `audit_log`: `FREEZE` and `STOP_STREAM` rows, plus one `SKIP_DELETED_JOB` row per bracket
+  closed for a deleted job, written before the status flip.
 - `wave_gate_evaluation`: **advisory** re-evaluation of the two freeze-bracket coverage gates
   for the wave(s) this scope covers, with `source='03c_freeze'`, immediately after freezing (same
   shared `migration.coverage` helper). This closes the operator loop: after a real freeze the
@@ -2305,8 +2310,9 @@ Deploy-fixed:
 ### Writes
 
 - `freeze_ledger[*]` with `PLANNED|FROZEN|FAILED`.
-- `migration_actions`: action-progress columns.
-- `audit_log`: `FREEZE` and `STOP_STREAM` rows.
+- `migration_actions`: action-progress columns, plus the per-wave `03c` deleted-job bracket
+  closure (`OBSOLETE`, see `job_03c_freeze`).
+- `audit_log`: `FREEZE` and `STOP_STREAM` rows, plus `SKIP_DELETED_JOB` rows.
 - `wave_gate_evaluation`: advisory freeze-bracket coverage with `source='03c_freeze'` per wave.
 
 **mutates:** **YES when `confirm_execute=true`; NO by default.** Only reversible metadata:

@@ -185,3 +185,46 @@ def test_03b_excludes_compaction_actor_writers():
 def test_compaction_job_actor_ids_include_vacuum_jobs():
     rows = [{"actor_kind": "JOB", "actor_id": "vac-9", "operation_class": "VACUUM"}]
     assert wr.compaction_job_actor_ids(rows) == {"vac-9"}
+
+
+# --------------------------------------------------------------------------- #
+# exclude_deleted_job_writers — stale lineage edges to jobs proven deleted
+# --------------------------------------------------------------------------- #
+
+def test_exclude_deleted_job_writers_drops_only_deleted_job_rows():
+    rows = [
+        {"entity_type": "JOB", "entity_id": "111"},          # deleted -> dropped
+        {"entity_type": "JOB", "entity_id": "222"},          # live -> kept
+        {"entity_type": "NOTEBOOK", "entity_id": "111"},     # same id, not a JOB -> kept
+        {"entity_type": "LAKEFLOW_PIPELINE", "entity_id": "111"},  # pipeline -> kept
+        {"entity_type": "JOB", "entity_id": None},           # no id -> kept
+    ]
+    kept, excluded = wr.exclude_deleted_job_writers(rows, {"111"})
+    assert kept == rows[1:]
+    assert excluded == [rows[0]]
+
+
+def test_exclude_deleted_job_writers_empty_set_is_a_pass_through():
+    rows = [{"entity_type": "JOB", "entity_id": "111"}]
+    assert wr.exclude_deleted_job_writers(rows, set()) == (rows, [])
+    assert wr.exclude_deleted_job_writers(rows, None) == (rows, [])
+    assert wr.exclude_deleted_job_writers(None, {"111"}) == ([], [])
+
+
+def test_exclude_deleted_job_writers_matches_ids_as_strings_and_classified_rows():
+    raw = [{"entity_type": "job", "entity_id": 111}]
+    assert wr.exclude_deleted_job_writers(raw, {"111"}) == ([], raw)
+    classified = wr.classify_writers([{"entity_type": "JOB", "entity_id": "111"}])
+    kept, excluded = wr.exclude_deleted_job_writers(classified, {111})
+    assert kept == [] and excluded == classified
+
+
+def test_writer_job_deleted_note_merges_into_writer_notes():
+    assert wr.NOTE_WRITER_JOB_DELETED == "writer_job_deleted"
+    prof = wr.writer_profile([{"entity_type": "NOTEBOOK", "entity_id": "n1"}])
+    assert wr.with_deleted_job_note(prof, excluded=[{"entity_id": "111"}])["notes"] == "writer_job_deleted"
+    assert wr.with_deleted_job_note(prof, excluded=[])["notes"] is None
+    # never drops an existing note (an all-deleted table also reads attribution_unavailable)
+    empty = wr.writer_profile([])
+    merged = wr.with_deleted_job_note(empty, excluded=[{"entity_id": "111"}])["notes"]
+    assert merged == "writer_attribution_unavailable, writer_job_deleted"

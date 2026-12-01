@@ -8,6 +8,19 @@ release may change job parameters or control-table columns; every such change is
 
 ## [Unreleased]
 
+### Fixed
+
+- **A deleted job no longer blocks a convert.** Lineage keeps a write record for about 90 days
+  after a job is deleted, so a job removed with an old estate was still treated as a live
+  scheduled writer. That raised a blocking "stop writer job" step nothing could execute: the
+  freeze skipped the deleted job, and `job_04_convert` refused the wave. The profiler now drops
+  writer jobs that the Jobs API reports as deleted (`writer_notes` shows `writer_job_deleted`,
+  and open pairs go `OBSOLETE` on the next scan). An executed `job_03c_freeze` closes both
+  halves of any compaction, stream or writer bracket whose job was deleted since the last
+  profile, after writing a new `SKIP_DELETED_JOB` audit row. Only the SDK's typed not-found
+  counts as proof; a permission or transient error keeps the step open. No job parameter or
+  column changes.
+
 ## [0.2.0] - 2026-11-04
 
 Adds the installer and permissions engine (notebook, `databricks bundle run install`, the app's

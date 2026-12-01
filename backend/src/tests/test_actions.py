@@ -1631,3 +1631,51 @@ def test_build_enable_auto_liquid_action_detail_for_the_m2_reasons():
         row = ac.build_enable_auto_liquid_action(
             full_name="c.s.t", catalog="c", schema="s", table_name="t", reason=reason)
         assert needle in row["detail"], reason
+
+
+# --------------------------------------------------------------------------- #
+# deleted_job_bracket_keys — close brackets whose target job is proven deleted
+# --------------------------------------------------------------------------- #
+
+def _job_action(kind, target_id, *, target_kind=None, full_name="c.s.t", scope=None):
+    row = _bracket_action(kind, full_name=full_name, target_id=target_id, scope=scope)
+    row["target_kind"] = target_kind if target_kind is not None else ac.TARGET_JOB
+    return row
+
+
+@pytest.mark.parametrize("pre_kind", sorted(ac.FREEZE_KIND_PAIRS))
+def test_deleted_job_bracket_keys_closes_both_halves_for_each_pair(pre_kind):
+    post_kind = ac.FREEZE_KIND_PAIRS[pre_kind]
+    pre = _job_action(pre_kind, "111")
+    keys = ac.deleted_job_bracket_keys([pre], deleted_ids={"111"})
+    assert keys == sorted([ac.action_key(pre_kind, "c.s.t", "111"),
+                           ac.action_key(post_kind, "c.s.t", "111")])
+    # from the POST half alone, the PRE partner is closed too
+    post = _job_action(post_kind, "111")
+    assert ac.deleted_job_bracket_keys([post], deleted_ids={"111"}) == keys
+
+
+def test_deleted_job_bracket_keys_ignores_live_unknown_and_non_job_targets():
+    rows = [
+        _job_action(ac.KIND_STOP_WRITER_JOB, "222"),                                   # not deleted
+        _job_action(ac.KIND_STOP_STREAM, "111", target_kind=ac.TARGET_PIPELINE),       # pipeline
+        _job_action(ac.KIND_FREEZE_COMPACTION, "111", scope=ac.SCOPE_SCHEMA),          # schema PO
+        _job_action(ac.KIND_LEASE_OWNERSHIP, "111"),                                   # not a freeze pair
+        _job_action(ac.KIND_STOP_WRITER_JOB, None),                                    # no target
+    ]
+    assert ac.deleted_job_bracket_keys(rows, deleted_ids={"111"}) == []
+    assert ac.deleted_job_bracket_keys([_job_action(ac.KIND_STOP_WRITER_JOB, "111")],
+                                       deleted_ids=set()) == []
+
+
+def test_deleted_job_bracket_keys_leaves_a_genuinely_frozen_bracket_to_unfreeze():
+    pre = _job_action(ac.KIND_STOP_WRITER_JOB, "111")
+    assert ac.deleted_job_bracket_keys([pre], deleted_ids={"111"}, frozen_target_ids={"111"}) == []
+
+
+def test_deleted_job_bracket_keys_is_idempotent_and_deduped():
+    pre = _job_action(ac.KIND_STOP_WRITER_JOB, "111")
+    post = _job_action(ac.KIND_RESTART_WRITER_JOB, "111")
+    once = ac.deleted_job_bracket_keys([pre, post, pre], deleted_ids={111})
+    assert once == ac.deleted_job_bracket_keys([pre, post], deleted_ids={"111"})
+    assert len(once) == 2

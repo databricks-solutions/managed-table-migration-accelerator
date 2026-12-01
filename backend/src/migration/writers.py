@@ -35,6 +35,8 @@ ADHOC_WRITER_CLASSES: frozenset = frozenset({WRITER_NOTEBOOK, WRITER_USER, WRITE
 # Degraded-scan notes (mergeable via external_writes.merge_notes).
 NOTE_WRITER_ATTRIBUTION_UNAVAILABLE = "writer_attribution_unavailable"
 NOTE_WRITER_SCHEDULE_UNAVAILABLE = "writer_schedule_unavailable"  # used by Milestone C
+# A lineage WRITE edge named a job the Jobs API proves deleted; the row was dropped (no stop/restart).
+NOTE_WRITER_JOB_DELETED = "writer_job_deleted"
 
 # entity_type buckets (lineage WRITE edges). external is delegated to external_writes.
 _JOB_ENTITY_TYPES = {"JOB", "WORKFLOW"}
@@ -150,6 +152,46 @@ def exclude_compaction_actor_writers(
             continue
         kept.append(r)
     return kept
+
+
+def exclude_deleted_job_writers(
+    writer_rows: Optional[Iterable[dict]], deleted_job_ids: Optional[Iterable]
+) -> tuple[list[dict], list[dict]]:
+    """Split WRITE-lineage rows into ``(kept, excluded)``, dropping JOB rows for deleted jobs.
+
+    ``system.access.table_lineage`` keeps a WRITE edge for ~90 days after its job is deleted, so a
+    job removed with a prior estate is otherwise attributed as a live ``SCHEDULED_JOB`` writer and
+    emits a blocking ``STOP_WRITER_JOB`` that nothing can execute (the freeze skips a deleted job),
+    deadlocking the convert. ``deleted_job_ids`` must come from a STRICT probe
+    (``executor.probe_job_existence`` -> ``deleted_job_ids``): only the typed not-found proves a job
+    is gone, so a permission/transient error never removes attribution. Only JOB-type rows match;
+    pipelines and ad-hoc writers pass through. Empty/None ids is a pass-through. Row dicts are
+    returned verbatim (raw ``{entity_type, entity_id}`` or classified rows both work).
+    """
+    ids = {str(j) for j in (deleted_job_ids or []) if j is not None}
+    rows = list(writer_rows or [])
+    if not ids:
+        return rows, []
+    kept: list[dict] = []
+    excluded: list[dict] = []
+    for r in rows:
+        e = str(r.get("entity_type") or "").strip().upper()
+        eid = r.get("entity_id")
+        if e in _JOB_ENTITY_TYPES and eid is not None and str(eid) in ids:
+            excluded.append(r)
+        else:
+            kept.append(r)
+    return kept, excluded
+
+
+def with_deleted_job_note(profile: dict, *, excluded: Optional[Iterable[dict]]) -> dict:
+    """Return ``profile`` with ``NOTE_WRITER_JOB_DELETED`` merged into ``notes`` when any row was
+    excluded, so the manifest keeps the evidence that a (now deleted) writer job existed."""
+    if not list(excluded or []):
+        return profile
+    out = dict(profile)
+    out["notes"] = _ew.merge_notes(profile.get("notes"), [NOTE_WRITER_JOB_DELETED])
+    return out
 
 
 def writer_profile(writer_rows: Optional[Iterable[dict]], *, trigger_known: bool = False) -> dict:

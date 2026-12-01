@@ -88,6 +88,8 @@ ACTION_FREEZE = "FREEZE"
 ACTION_UNFREEZE = "UNFREEZE"
 ACTION_STOP_STREAM = "STOP_STREAM"
 ACTION_RESTART_STREAM = "RESTART_STREAM"
+# 03c closed a freeze/stop bracket whose target job the Jobs API proves deleted (nothing to pause).
+ACTION_SKIP_DELETED_JOB = "SKIP_DELETED_JOB"
 # Post-convert papercut executors (Delta Sharing re-share / Compatibility Mode).
 ACTION_RESHARE = "RESHARE"
 ACTION_ENABLE_COMPAT = "ENABLE_COMPAT"

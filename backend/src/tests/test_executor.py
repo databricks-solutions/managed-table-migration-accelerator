@@ -1333,3 +1333,75 @@ def test_vacuum_job_is_resumed_at_unfreeze_when_po_is_off():
 def test_08c_retire_candidates_include_a_resumed_vacuum_job():
     lr = _vacuum_job_ledger_row(status=ex.LEDGER_UNFROZEN)
     assert ex.retire_candidates_after_po([lr], ["c.s.t"]) == [lr]
+
+
+# --------------------------------------------------------------------------- #
+# probe_job_existence — strict, fail-closed job existence (stale lineage writers)
+# --------------------------------------------------------------------------- #
+
+class _ProbeJobs:
+    """jobs.get fake: ``outcomes`` maps job id (int) -> exception to raise; others resolve."""
+
+    def __init__(self, outcomes=None):
+        self.outcomes = outcomes or {}
+        self.calls = []
+
+    def get(self, job_id):
+        self.calls.append(job_id)
+        exc = self.outcomes.get(job_id)
+        if exc is not None:
+            raise exc
+        return object()
+
+
+def _probe_w(outcomes=None):
+    jobs = _ProbeJobs(outcomes)
+    return type("_W", (), {"jobs": jobs})(), jobs
+
+
+def test_probe_job_existence_deleted_only_on_the_typed_not_found():
+    w, _ = _probe_w({
+        1: ResourceDoesNotExist("Job 1 does not exist."),
+        2: RuntimeError("Job 2 does not exist."),        # message only: not proof
+        3: PermissionError("403 forbidden"),
+    })
+    assert ex.probe_job_existence(w, ["1", "2", "3", "4"]) == {
+        "1": ex.JOB_DELETED,
+        "2": ex.JOB_UNKNOWN,
+        "3": ex.JOB_UNKNOWN,
+        "4": ex.JOB_PRESENT,
+    }
+
+
+def test_probe_job_existence_dedupes_skips_none_and_bad_ids():
+    w, jobs = _probe_w()
+    got = ex.probe_job_existence(w, ["7", 7, None, "", "not-a-number"])
+    assert got == {"7": ex.JOB_PRESENT, "not-a-number": ex.JOB_UNKNOWN}
+    assert jobs.calls == [7]  # one probe per distinct numeric id
+
+
+def test_probe_job_existence_cap_leaves_the_rest_unknown():
+    w, jobs = _probe_w({i: ResourceDoesNotExist("gone") for i in range(1, 6)})
+    got = ex.probe_job_existence(w, [str(i) for i in range(1, 6)], max_probes=2)
+    assert [got[str(i)] for i in range(1, 6)] == [
+        ex.JOB_DELETED, ex.JOB_DELETED, ex.JOB_UNKNOWN, ex.JOB_UNKNOWN, ex.JOB_UNKNOWN]
+    assert len(jobs.calls) == 2
+
+
+def test_probe_job_existence_without_a_client_is_all_unknown():
+    assert ex.probe_job_existence(None, ["1", "2"]) == {"1": ex.JOB_UNKNOWN, "2": ex.JOB_UNKNOWN}
+    assert ex.probe_job_existence(None, []) == {}
+
+
+def test_deleted_job_ids_selects_only_deleted():
+    probe = {"1": ex.JOB_DELETED, "2": ex.JOB_UNKNOWN, "3": ex.JOB_PRESENT}
+    assert ex.deleted_job_ids(probe) == {"1"}
+
+
+def test_probe_job_existence_on_the_real_sdk_errors():
+    errors = pytest.importorskip("databricks.sdk.errors")
+    w, _ = _probe_w({
+        1: errors.ResourceDoesNotExist("Job 1 does not exist."),
+        2: errors.PermissionDenied("denied"),
+    })
+    assert ex.probe_job_existence(w, ["1", "2"]) == {"1": ex.JOB_DELETED, "2": ex.JOB_UNKNOWN}

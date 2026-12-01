@@ -1310,6 +1310,27 @@ try:
         spark, compaction_sources_fqn, ["actor_kind", "actor_id"], _writer_scope_names,
     )
 
+    # Exclude lineage edges to jobs PROVEN deleted (stale-writer deadlock fix). Lineage keeps a
+    # WRITE edge ~90 days after its job is deleted, so a job removed with a prior estate otherwise
+    # becomes a live SCHEDULED_JOB writer with a blocking STOP_WRITER_JOB nothing can execute.
+    # STRICT: only the Jobs API's typed not-found drops a row (probe_job_existence); a permission /
+    # transient error, no client, or past the probe cap keeps it (fail closed). Once dropped, the
+    # generator emits nothing and regeneration flips the stale pair OBSOLETE.
+    _writer_job_ids = sorted({
+        str(r["entity_id"]) for rows in _writers_by_table.values() for r in rows
+        if str(r.get("entity_type") or "").upper() in ("JOB", "WORKFLOW") and r.get("entity_id") is not None
+    })
+    _deleted_writer_job_ids: set = set()
+    if _writer_job_ids:
+        try:
+            _W_probe = ex.workspace_client()
+        except Exception as _wpx:  # noqa: BLE001
+            _W_probe = None
+            print(f"writer attribution: job-existence probe unavailable ({str(_wpx)[:120]}); "
+                  "keeping every lineage writer")
+        _deleted_writer_job_ids = ex.deleted_job_ids(ex.probe_job_existence(_W_probe, _writer_job_ids))
+    _excluded_deleted_rows = 0
+
     # Delete-then-append per in-scope full_name (idempotent), then MERGE the manifest rollup.
     _del = wr.delete_writer_rows_sql(writer_sources_fqn, _writer_scope_names)
     if _del:
@@ -1323,12 +1344,16 @@ try:
             _writers_by_table.get(_fn, []),
             wr.compaction_job_actor_ids(_compaction_by_table.get(_fn, [])),
         )
+        _rows_for_table, _deleted_rows = wr.exclude_deleted_job_writers(
+            _rows_for_table, _deleted_writer_job_ids)
+        _excluded_deleted_rows += len(_deleted_rows)
         # trigger_known=False in Milestone A: JOBs default to SCHEDULED_JOB, flagged low-confidence.
         _classified = wr.classify_writers(_rows_for_table, trigger_known=False)
         _writer_detail_rows.extend(
             wr.writer_source_rows(_fn, _cand["catalog"], _cand["schema"], _classified, _writer_ts)
         )
-        _prof = wr.writer_profile(_rows_for_table, trigger_known=False)
+        _prof = wr.with_deleted_job_note(
+            wr.writer_profile(_rows_for_table, trigger_known=False), excluded=_deleted_rows)
         _upd = wr.build_manifest_writer_update(_fn, _prof, _writer_ts)
         _upd["updated_at"] = _writer_ts
         _writer_updates.append(_upd)
@@ -1342,6 +1367,9 @@ try:
         [*wr.MANIFEST_WRITER_COLUMNS, "updated_at"],
     )
     print(f"writer attribution: {len(_writer_detail_rows)} rows across {len(_writer_scope_names)} tables")
+    if _deleted_writer_job_ids:
+        print(f"writer attribution: excluded {_excluded_deleted_rows} row(s) for "
+              f"{len(_deleted_writer_job_ids)} deleted job(s): {', '.join(sorted(_deleted_writer_job_ids))}")
 except Exception as err:  # noqa: BLE001
     print(f"writer-attribution read failed; leaving prior values untouched.\n{type(err).__name__}: {err}")
 

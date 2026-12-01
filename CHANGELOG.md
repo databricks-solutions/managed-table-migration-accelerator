@@ -21,6 +21,13 @@ release may change job parameters or control-table columns; every such change is
   counts as proof; a permission or transient error keeps the step open. No job parameter or
   column changes.
 
+- **Dependency security updates (2026-12-01 Dependabot alerts).** App: `react-router` 8.5.3 (route-matching
+  denial of service, prototype pollution), `hono` 4.13.23 and `@hono/node-server` 2.1.11 (via the MCP SDK),
+  `body-parser` 1.20.9 / 2.4.0, and the `typescript-eslint` packages 8.74.0 (dev only; pulls `minimatch`
+  11). Docs site: `joi` 17.13.9, `follow-redirects` 1.16.3, `body-parser` 1.20.9 and the
+  `serialize-javascript` override 7.1.4. Backend CI: `pyasn1` 0.6.5. The OpenTelemetry instrumentation
+  alerts and one `minimatch` copy need the AppKit upgrade and stay open.
+
 ## [0.2.0] - 2026-11-04
 
 Adds the installer and permissions engine (notebook, `databricks bundle run install`, the app's

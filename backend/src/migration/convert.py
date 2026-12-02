@@ -82,6 +82,13 @@ def classify_convert_error(message: Optional[str]) -> dict:
     for error_class, (guidance, disposition) in IN_PLACE_ERROR_HANDLERS.items():
         if error_class in u:
             return {"error_class": error_class, "guidance": guidance, "disposition": disposition}
+    # A workspace that is not enrolled rejects the statement at PARSE time with a plain message
+    # and no error-class code ("ALTER TABLE ... SET MANAGED IN PLACE is not enabled"; observed live
+    # 2026-12-01). Nothing ran, so it is the same terminal "not enabled" case.
+    if "SET MANAGED IN PLACE IS NOT ENABLED" in u:
+        error_class = "DELTA_ALTER_TABLE_SET_MANAGED_IN_PLACE_NOT_ENABLED"
+        guidance, disposition = IN_PLACE_ERROR_HANDLERS[error_class]
+        return {"error_class": error_class, "guidance": guidance, "disposition": disposition}
 
     if "DELTA_ALTER_TABLE_SET_MANAGED_INTERNAL_ERROR" in u:
         return {

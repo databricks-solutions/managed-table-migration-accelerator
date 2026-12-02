@@ -35,6 +35,11 @@ resources:
           default: ""
       tasks:
         - task_key: cleanup
+          # Fail loud must stay failed: serverless auto-optimization retries a failed task by default,
+          # and the retry finds the tables already BLOCKED/ROLLED_BACK, does nothing, and reports SUCCESS
+          # (observed 2026-12-01). No automatic retry on a task that changes tables; a human re-runs.
+          max_retries: 0
+          disable_auto_optimization: true
           notebook_task:
             notebook_path: ../notebooks/07_post_convert_cleanup.py
             base_parameters:

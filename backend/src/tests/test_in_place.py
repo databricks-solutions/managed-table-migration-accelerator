@@ -134,6 +134,17 @@ def test_in_place_classes_win_over_the_generic_set_managed_failed_substring():
     assert cv.classify_convert_error(msg)["error_class"] == "DELTA_ALTER_TABLE_SET_MANAGED_IN_PLACE_UNSUPPORTED"
 
 
+def test_classify_parse_time_not_enabled_message():
+    # Observed live: an unenrolled workspace fails at parse time with no error-class code.
+    msg = ("\nALTER TABLE ... SET MANAGED IN PLACE is not enabled..\n== SQL (line 1, position 1) ==\n"
+           "ALTER TABLE `c`.`s`.`t` SET MANAGED IN PLACE;\n\nJVM stacktrace:\n"
+           "org.apache.spark.sql.catalyst.parser.ParseException")
+    info = cv.classify_convert_error(msg)
+    assert info["error_class"] == "DELTA_ALTER_TABLE_SET_MANAGED_IN_PLACE_NOT_ENABLED"
+    assert info["disposition"] == cv.DISPOSITION_TERMINAL
+    assert "Enroll" in info["guidance"]
+
+
 def test_copy_classification_unchanged():
     assert cv.classify_convert_error("DELTA_ALTER_TABLE_SET_MANAGED_FAILED.FILE_VALIDATION_FAILED")[
         "error_class"] == "DELTA_ALTER_TABLE_SET_MANAGED_FAILED.FILE_VALIDATION_FAILED"

@@ -77,6 +77,11 @@ resources:
             concurrency: 1
             task:
               task_key: convert_one_wave
+              # Fail loud must stay failed: serverless auto-optimization retries a failed task by default,
+              # and the retry finds the tables already BLOCKED/ROLLED_BACK, does nothing, and reports SUCCESS
+              # (observed 2026-12-01). No automatic retry on a task that changes tables; a human re-runs.
+              max_retries: 0
+              disable_auto_optimization: true
               notebook_task:
                 notebook_path: ../notebooks/04_convert.py
                 base_parameters:

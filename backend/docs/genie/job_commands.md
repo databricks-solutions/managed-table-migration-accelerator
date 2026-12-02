@@ -202,6 +202,19 @@ Notes on convert (the gates themselves are in [Stages and gates](stages_and_gate
   restarts are planned.
 - Waves are atomic and resumable: an interrupted run resumes on re-run, and a fully-migrated scope is
   a harmless no-op.
+- `migration_mode` (default `COPY`) chooses how. Add `migration_mode=IN_PLACE` only when the operator
+  asks to convert in place (no data copy, the path stays the same, preview). It needs the bundle
+  deployed with `in_place_enabled=true`, and the run stops before any change if a table in the wave
+  is not Delta or has Iceberg reads. Preview it first with the dry run:
+
+  ```bash
+  databricks bundle run job_03_dry_run -t <target> \
+    --params schema_filter=<schema>,migration_mode=IN_PLACE
+  databricks bundle run job_04_convert -t <target> \
+    --params target_schema=<catalog.schema>,confirm_compaction_paused=true,migration_mode=IN_PLACE
+  ```
+
+  The bulk convert (`job_11_bulk_convert`) takes the same `migration_mode` for every wave in the batch.
 
 ## Validate conversions
 

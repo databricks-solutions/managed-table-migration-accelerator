@@ -34,6 +34,22 @@ All reads and writes to a managed table must use its **name** (`catalog_name.sch
 
 The command handles concurrent writes during the conversion, **resumes if interrupted** (re-running it continues the conversion), and allows rolling back to external within 14 days (see [Rollback and cleanup](rollback_and_cleanup.md)). The identity running it needs `USE CATALOG`, `USE SCHEMA`, ownership or `MANAGE`, and `SELECT` + `MODIFY` unless it owns the table; how the tooling checks and grants this without changing ownership is in [Stages and gates](stages_and_gates.md).
 
+### Converting in place: SET MANAGED IN PLACE (opt-in preview)
+
+```sql
+ALTER TABLE catalog.schema.my_external_table SET MANAGED IN PLACE;
+```
+
+This variant converts **without copying data**: the table's current storage path becomes its managed path, and Unity Catalog takes over commit coordination (a Catalog Commits v2 upgrade). It takes seconds whatever the table size, so the size and downtime table below does not apply. It is in Private Preview / Beta.
+
+- The tooling never chooses it. An operator picks it per convert run with `migration_mode=IN_PLACE`, and the bundle must be deployed with `in_place_enabled=true` (the workspace is enrolled).
+- The data stays where it is, so the **external location and its storage credential must stay configured**. No managed location is needed, and nothing crosses regions.
+- There is no `IN PLACE` form of `TRUNCATE UNIFORM HISTORY`: a table with Iceberg reads must use the copy form.
+- Every other prerequisite is the same: pause OPTIMIZE and VACUUM, stop writers, restart streams after the convert. External shallow clones block it.
+- Its own errors: `DELTA_ALTER_TABLE_SET_MANAGED_IN_PLACE_NOT_ENABLED` (not enrolled), `…_UNSUPPORTED` (an unsupported table feature), `…_EXTERNAL_SHALLOW_CLONE` (shallow clones exist), and `…_COPY_IN_PROGRESS` (a copy-form convert is running). The first three mean "use the copy form"; the last means wait and retry.
+
+Rolling back and cleaning up an in-place table are covered in [Rollback and cleanup](rollback_and_cleanup.md).
+
 ### Size → cluster → downtime
 
 The page's estimates assume **0.5–2 GB per CPU core per minute**:

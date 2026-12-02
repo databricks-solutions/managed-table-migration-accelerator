@@ -30,6 +30,8 @@ SELECT
   m.writer_schedule_verdict,
   m.writer_schedule_reason,
   m.next_scheduled_write_at,
+  m.data_source_format,
+  m.uniform_iceberg_enabled,
   CASE WHEN (COALESCE(m.access_notes, '') LIKE '%compat_mode_unavailable_rls_cls%') THEN 'FGAC_REQUIRED' WHEN (NOT COALESCE(m.needs_compatibility_mode, FALSE)) THEN 'NONE' WHEN (UPPER(COALESCE(a.status, '')) = 'DONE') THEN 'COMPAT_ON' WHEN (UPPER(COALESCE(a.status, '')) = 'DEFERRED' AND lower(trim(regexp_replace(COALESCE(a.resolution, ''), '[ \t\r\n]+', ' '))) IN ('deferred: readers use uc open apis; compatibility mode not needed', 'deferred:readers use uc open apis; compatibility mode not needed')) THEN 'OPEN_APIS' ELSE 'UNDECIDED' END AS reader_readiness,
   p.wave_id,
   p.plan_run_id,

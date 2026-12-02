@@ -157,7 +157,7 @@ alias's Zod schema (§4.3), so the tool contract *is* the job contract.
 |---|---|---|
 | `mtm_run_profiler` | `profiler` | Discover/re-profile EXTERNAL tables + refresh manifest (+ optional source scan). Read-only. Advertises `MCP_PROFILER_SCHEMA` (the discovery knobs only), so `.strict()` rejects every `path_redirect_*` / `confirm_execute` field: the read-only tool can never record an opt-in. |
 | `mtm_plan_waves` | `wave_planner` | (Re)generate the wave plan; mints a new `plan_run_id`. Does not convert. |
-| `mtm_dry_run` | `dry_run` | Pre-conversion checks → GO/BLOCKED verdicts. Runs no `SET MANAGED`. |
+| `mtm_dry_run` | `dry_run` | Pre-conversion checks → GO/BLOCKED verdicts. Runs no `SET MANAGED`. Optional `migration_mode` (`COPY` default / `IN_PLACE`) previews the in-place checks (check 16). |
 | `mtm_validate` | `validate` | Verify `CONVERTED → VALIDATED`. Read-only, idempotent. |
 | `mtm_recompute_next_step` | `conductor` | Recompute the recommendation. Read-only, empty args — `MCP_SCHEMA_OVERRIDES.conductor` keeps the pin fields off this tool in every tier (team pins have their own v2 tool). |
 
@@ -177,7 +177,7 @@ the *single-wave* `convert` alias still exposes three of them, so the MCP's `mtm
 | `mtm_freeze` | `freeze` | `confirm_execute` default false (dry-run). |
 | `mtm_authorize_convert` | `lease_ownership` | Authorize: `job_03d` grants the convert identity only the privileges it can grant itself (ownership never changes; `07` revokes only what it added). Use it only when `impacts.authority.authorize_can_close` is true; otherwise relay each grant request's `ask_text`. No `batch_id` over MCP (app-only while bulk is withheld). The deprecated name `mtm_lease_ownership` still dispatches here for one release. |
 | `mtm_unfreeze` | `unfreeze_verify` | finish step 1: restart streams / writer jobs and hand compaction back forward-only (prefers PO; exact restore is `06_rollback`'s), then verify. Recommended with the wave pin + `confirm_execute=true`. |
-| `mtm_convert` | `convert` | the only single-wave mutator; selector refinements enforced; **`require_*` downgrade knobs stripped** (§5.4). |
+| `mtm_convert` | `convert` | the only single-wave mutator; selector refinements enforced; **`require_*` downgrade knobs stripped** (§5.4). Optional `migration_mode`: omit it (copy); `IN_PLACE` only when the user explicitly asks to convert in place (`MIGRATION_MODE_TOOL_NOTE`; the job refuses the wave unless the workspace is enrolled and every table is eligible). Never the deploy-fixed `in_place_enabled`. |
 | `mtm_rollback` | `rollback` | `reason` (min 1) is the only guard — kept required. |
 | `mtm_cleanup` | `cleanup` | `full_name` (min 1) mandatory — blank = estate-wide VACUUM. |
 | `mtm_reshare` | `reshare` | finish step 2: D2D re-share, gated + verified. Recommended with the wave pin + `confirm_execute=true`. No `batch_id` over MCP (the batch scope is app-only while bulk is withheld; a `batch_id` argument is a 400). Also `finish_action=defer\|reopen` (§5.2f). |
@@ -922,6 +922,7 @@ downgrade knobs (CLI/notebook overrides), the MCP tool leaves them out:
 export const CONVERT_SELECTOR_FIELDS = {
   target_schema: s(), wave_ids: s(), bucket: s(), include_streaming: b(),
   confirm_compaction_paused: b(), convert_max_tables_per_wave: i(), recent_optimize_minutes: i(),
+  migration_mode: z.enum(['COPY', 'IN_PLACE']).optional(), // a choice, not a downgrade: the job re-checks
 } as const;
 
 export const CONVERT_DOWNGRADE_FIELDS = {           // CLI/notebook-only escape hatches
@@ -964,7 +965,10 @@ The tool loop in §4.6 special-cases `convert` to advertise `MCP_CONVERT_SCHEMA`
 `confirm`) instead of `migrationJobs.jobs.convert.params`; `triggerAlias('convert', …)` still parses
 against the full alias for execution, but since the tool schema never accepts a `require_*` key,
 `.strict()` rejects any that an agent invents. Those escape hatches stay CLI/notebook-only. The MCP
-path can only ever run convert with all gates **on**. Pinned by the `mtm_convert` schema test (§8).
+path can only ever run convert with all gates **on**. `migration_mode` is in the selector set because it
+weakens nothing: an `IN_PLACE` run re-checks in-place eligibility and the deploy-fixed `in_place_enabled`
+(never a tool parameter), and refuses the whole wave on any blocker. The preflight carries
+`impacts.in_place.refusals` (tables that cannot convert in place, from their own facts). Pinned by the `mtm_convert` schema test (§8).
 
 ### 5.5 Authentication & authorization (Genie Code MCP — spike-resolved)
 

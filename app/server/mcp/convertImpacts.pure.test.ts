@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { buildAuthorityImpact, buildConvertImpacts, countUnverifiedLeases, type WriterPauseRow } from './convertImpacts.pure.js';
+import { buildAuthorityImpact, buildConvertImpacts, countUnverifiedLeases, inPlaceRefusals, type WriterPauseRow } from './convertImpacts.pure.js';
 
 const req = (fn: string, priv: string, self: boolean) => ({
   statement: `GRANT ${priv} ON TABLE ${fn} TO \`sp-1\``,
@@ -156,5 +156,20 @@ describe('unverified leases (applied by 03d, not yet verified)', () => {
     const rows = [lease({}), lease({ full_name: 'c.s.t2' })];
     const im = buildConvertImpacts({ authorityRows: [], freezeActionRows: rows, scopeRows, inScope, leaseScope: new Set(['c.s.t2']), coverage, willBePaused: [] });
     expect(im.lease.unverified).toBe(1);
+  });
+});
+
+describe('inPlaceRefusals (impacts.in_place)', () => {
+  it('lists tables still to convert that cannot convert in place, sorted, from their own facts', () => {
+    const rows = [
+      { full_name: 'c.s.z', state: 'DRY_RUN_OK', data_source_format: 'delta', uniform_iceberg_enabled: 'true' },
+      { full_name: 'c.s.a', state: 'DRY_RUN_OK', data_source_format: 'parquet', uniform_iceberg_enabled: false },
+      { full_name: 'c.s.ok', state: 'DRY_RUN_OK', data_source_format: 'delta', uniform_iceberg_enabled: false },
+      { full_name: 'c.s.done', state: 'CONVERTED', data_source_format: 'delta', uniform_iceberg_enabled: true },
+    ];
+    expect(inPlaceRefusals(rows)).toEqual([
+      { fullName: 'c.s.a', blockers: ['non_delta_format'] },
+      { fullName: 'c.s.z', blockers: ['uniform_iceberg_blocks_in_place'] },
+    ]);
   });
 });

@@ -111,6 +111,22 @@ board, and a fully-migrated wave that still owes a finish step shows that step i
 instead of the convert gate. The board never flips a wave to READY itself: readiness appears only
 after the producing job rewrites the control tables (design-delta convention SR13).
 
+## Converting in place (preview)
+
+When the bundle is deployed with `in_place_enabled=true` (the workspace is enrolled in the
+`SET MANAGED IN PLACE` preview), the convert gate and the Bulk Convert dialog show **How to
+convert**:
+
+- **Copy the data** is the default and is today's convert.
+- **Convert in place** sends `migration_mode=IN_PLACE`: no data copy, the path stays the same, and
+  the external location and its credential must stay configured.
+
+With in place, the gate lists the tables that cannot convert that way (not Delta, or Iceberg reads)
+and keeps Convert disabled until none remain, because the job would refuse the whole wave. The job
+re-checks everything regardless. Converted tables show an **in place** badge in the wave's member
+list. Without the deploy flag, no choice is shown and every convert copies. See
+[Conversion and validation](./08-conversion-and-validation.md#two-migration-modes-copy-and-in-place).
+
 ## Finishing a wave
 
 A validated wave is not finished until its post-convert steps are done. The conductor recommends

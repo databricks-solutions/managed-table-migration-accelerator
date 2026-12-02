@@ -54,7 +54,7 @@ Grants the convert identity only the missing privileges it can grant itself. It 
 
 ### Convert (`04`, mutating, human-triggered)
 
-Runs `ALTER TABLE … SET MANAGED` (with `TRUNCATE UNIFORM HISTORY` when UniForm/Iceberg reads are enabled). It requires an explicit selector (`target_schema`, `bucket` or `wave_ids`); there is no "convert everything". It works one wave at a time, or one parallel-safe batch via the bulk campaign. Waves are atomic (no partial waves) and resumable (an interrupted convert picks up `DRY_RUN_OK` and `CONVERTING` tables). A fully migrated scope is a no-op, and a selector that matches no wave fails. Streaming waves are excluded unless streaming is explicitly opted in. Before every conversion it re-asserts the gates below. If any conversion fails, it persists all state and audit rows and then fails loud, so a re-run resumes rather than marching on.
+Runs `ALTER TABLE … SET MANAGED` (with `TRUNCATE UNIFORM HISTORY` when UniForm/Iceberg reads are enabled). It requires an explicit selector (`target_schema`, `bucket` or `wave_ids`); there is no "convert everything". It works one wave at a time, or one parallel-safe batch via the bulk campaign. Waves are atomic (no partial waves) and resumable (an interrupted convert picks up `DRY_RUN_OK` and `CONVERTING` tables). A fully migrated scope is a no-op, and a selector that matches no wave fails. Streaming waves are excluded unless streaming is explicitly opted in. `migration_mode` picks the statement for the whole run: `COPY` (the default, the statements above) or the opt-in `IN_PLACE` (`SET MANAGED IN PLACE`, no data copy, see [Platform reference](platform_reference.md)). With `IN_PLACE`, the run stops before changing anything unless the workspace is enrolled (`in_place_enabled=true`) and every remaining table in the wave is Delta without Iceberg reads; the error names each refused table. A table interrupted mid-convert resumes only with the mode it started with. The mode used is recorded on `table_manifest.migration_mode`. Before every conversion it re-asserts the gates below. If any conversion fails, it persists all state and audit rows and then fails loud, so a re-run resumes rather than marching on.
 
 ### Validate (`05`, read-only against user tables)
 
@@ -110,9 +110,13 @@ A table reaches `DRY_RUN_OK` only when no blocking check fails. The dry run rewr
 14. **Writer schedule verdict** — **WARN** when a scheduled writer is due inside the convert window (`MUST_STOP` / `WARN_WINDOW`), INFO otherwise. Advisory; the convert-time recent-write and writer-stop gates remain the authority. See [Planning and eligibility](planning_and_eligibility.md).
 15. **External readers** (`external_readers`) — **WARN** when the table has external readers with no recorded decision (`UNDECIDED`: move them to the UC open APIs before the window, or plan Compatibility Mode), or external readers plus row filters or column masks (`FGAC_REQUIRED`: those readers stop at convert; set up cross-engine ABAC with catalog commits after convert). INFO otherwise; never FAIL. It reads the `external_reader_readiness` view and, if that read fails, warns from the manifest flags. See [Finish steps](finish_steps.md).
 
+With `migration_mode=IN_PLACE` the dry run previews the in-place run instead: check 9 prints the `SET MANAGED IN PLACE` statement, check 10 reports a size-independent estimate, check 12 is INFO (an in-place table needs no managed location), and a 16th check, **In-place eligibility** (`in_place_eligibility`), FAILs with `uniform_iceberg_blocks_in_place` (Iceberg reads), `in_place_preview_not_enabled` (not enrolled) or `non_delta_format`. Every other check is the same. A later copy-mode dry run clears the two in-place codes.
+
 `DRY_RUN_OK` is the normal doorway into conversion, but convert re-asserts the blocking gates immediately before each mutation, so a stale "OK" never converts a table that has since changed.
 
 ## The managed-location gate (check 12)
+
+This gate applies to the copy form only: an in-place convert keeps the data at its current path, so the convert skips it for `migration_mode=IN_PLACE`.
 
 A MANAGED table needs somewhere for Unity Catalog to put its data, so the gate checks that a **managed location** exists for the table's scope, and it fails **closed**: if it cannot prove a location exists, it blocks rather than assume one.
 

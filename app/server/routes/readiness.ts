@@ -56,6 +56,8 @@ const READINESS_TIMEOUT_MS = 45000;
 const OBJECT_PROBES: ProbeSpec[] = [
   { object: 'wave_parallel_groups' },
   { object: 'freeze_plan_by_scope', column: 'operation_classes' },
+  // wave_members reads it; a manifest the conductor has not reconciled yet self-heals (SCHEMA_STALE).
+  { object: 'table_manifest', column: 'migration_mode' },
 ];
 
 /** Resolve the per-object probe statements for this request. */

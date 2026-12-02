@@ -294,6 +294,7 @@ describe('estate hints + impacts (MS2)', () => {
     },
     post_convert: { needs_streaming_restart: false, needs_reshare: false, needs_compat: false },
     external_readers: { undecided: [], fgac_required: [], open_apis: 0, compat_on: 0 },
+    in_place: { refusals: [] },
   };
 
   const FULL_ROW = {

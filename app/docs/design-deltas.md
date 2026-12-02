@@ -1567,3 +1567,11 @@ itself now says the same: title **Run the profiler first**, alias `profiler`, th
 **Why.** The landing classifier read any row as READY, so a fresh install showed **Plan the waves
 again** with 0 of 0 tables and "Profiled never". A normal profile does not re-run the conductor,
 so the row can also be older than the profile; the live manifest count decides.
+
+## T64 · Convert mode choice (copy vs in place) is a UI choice plus one param
+
+**Mockup:** one convert path (`SET MANAGED`, data copied).
+
+**Built:** when the workspace is enrolled in the `SET MANAGED IN PLACE` preview (`var.in_place_enabled`, surfaced read-only as `/api/config` `in_place_enabled` through `MTM_IN_PLACE_ENABLED`), the convert gate and the bulk convert dialog show **How to convert**: *Copy the data* (default) or *Convert in place*. Choosing in place sends `migration_mode=IN_PLACE`; copy sends nothing, so the default trigger is byte-identical to before. Not enrolled: no choice is shown.
+
+**Why:** the mode is a per-run operator decision (the tooling never picks in place), and the job is the gate: it re-checks the deploy-fixed flag and every table, and refuses the whole wave on any blocker. The app mirrors the engine's eligibility rule (`migrationMode.pure.ts`, golden fixture `in_place_eligibility_cases.json`) only to list the refused tables early and disable Convert; `in_place_enabled` is never a job parameter (`.strict()` rejects it). The bulk dialog shows no per-table list because no batch-level per-table read exists; each wave stops unchanged on a blocked table. Converted tables show an **in place** badge in the wave members list (`table_manifest.migration_mode`), and the readiness guard probes that column so a not-yet-reconciled manifest self-heals instead of erroring. Amends T24 (bulk param list) and the N1 note in control_plane §3.5b.

@@ -24,6 +24,10 @@ import {
 } from './bulkBatches.pure';
 import { batchGates, remainingToConvert } from './batchGates.pure';
 import { BulkPrechecksPanel } from './BulkPrechecksPanel';
+import { useState } from 'react';
+import { MigrationModeChoice } from '../../components/MigrationModeChoice';
+import { useCatalog } from '../../context/CatalogProvider';
+import { DEFAULT_MIGRATION_MODE, migrationModeParam, MODE_COPY, type MigrationMode } from '../../lib/migrationMode.pure';
 import { AUTHORITY_PROVENANCE, leaseCardView } from './bulkLease.pure';
 
 /** One joined `wave_parallel_groups ⋈ wave_status` row — carries both group + status columns. */
@@ -115,6 +119,12 @@ export function BatchCard({
   const isPrimary = (step: BulkStepValue) => recommended === step;
   const rolledBackNote = rolledBackStepNote(rollup);
   const readerNote = readerStepNote(rollup);
+  // Convert mode for the whole batch (copy vs in place), offered only when the workspace is
+  // enrolled in the preview. Each fanned-out wave re-checks its own tables and refuses on any
+  // blocker, so the batch view carries the note instead of a per-table list.
+  const { inPlaceEnabled } = useCatalog();
+  const [mode, setMode] = useState<MigrationMode>(DEFAULT_MIGRATION_MODE);
+  const bulkMode: MigrationMode = inPlaceEnabled ? mode : DEFAULT_MIGRATION_MODE;
 
   return (
     <Card>
@@ -271,12 +281,23 @@ export function BatchCard({
               </span>
             }
             preflightSlot={
-              <BulkPrechecksPanel members={members} resume={gates.resume} cap={bulkMaxParallel} />
+              <>
+                <BulkPrechecksPanel members={members} resume={gates.resume} cap={bulkMaxParallel} />
+                {inPlaceEnabled ? (
+                  <>
+                    <MigrationModeChoice mode={bulkMode} onChange={setMode} refusals={[]} />
+                    {bulkMode === 'IN_PLACE' ? (
+                      <p className="text-xs text-muted-foreground">{MODE_COPY.bulkNote}</p>
+                    ) : null}
+                  </>
+                ) : null}
+              </>
             }
             params={{
               plan_run_id: planRunId ?? undefined,
               batch_id: batchId,
               confirm_compaction_paused: true,
+              ...migrationModeParam(bulkMode),
             }}
             confirmText={batchId}
             confirmVariant="destructive"

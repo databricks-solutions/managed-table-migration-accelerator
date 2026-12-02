@@ -45,6 +45,9 @@ interface CatalogContextValue {
    *  configured && !available → space is ready but needs an app RESTART to take effect;
    *  !configured → job_99_setup hasn't created the space yet ("run job_99_setup"). */
   genieSpaceConfigured: boolean;
+  /** The workspace is enrolled in the convert-in-place preview (var.in_place_enabled).
+   *  Display-only: shows the convert mode choice; the convert job re-checks the same flag. */
+  inPlaceEnabled: boolean;
   /** Cache-busting token injected into every read; changes when bumpRefresh() is called. */
   refreshToken: string;
   /** Call after a successful write so all reads re-fetch (central cache-bust). */
@@ -72,6 +75,7 @@ interface ConfigResponse {
   workspace_id: string | null;
   genie_available: boolean;
   genie_space_configured: boolean;
+  in_place_enabled: boolean;
 }
 
 type LoadState =
@@ -108,6 +112,7 @@ export function CatalogProvider({ children }: { children: ReactNode }) {
       workspace_id: cfg.workspace_id ?? null,
       genie_available: cfg.genie_available ?? false,
       genie_space_configured: cfg.genie_space_configured ?? false,
+      in_place_enabled: cfg.in_place_enabled === true,
     };
   }, []);
 
@@ -177,6 +182,7 @@ export function CatalogProvider({ children }: { children: ReactNode }) {
     workspaceId: state.config.workspace_id,
     genieAvailable: state.config.genie_available,
     genieSpaceConfigured: state.config.genie_space_configured,
+    inPlaceEnabled: state.config.in_place_enabled,
     refreshToken,
     bumpRefresh,
     refreshConfig,

@@ -26,6 +26,15 @@ const b = () => z.boolean().optional();
 const i = () => z.number().int().optional();
 
 /**
+ * job_03 / job_04 / job_11 `migration_mode` (backend `eligibility.ALL_MODES`). COPY (omitted =
+ * COPY) is today's SET MANAGED; IN_PLACE is the opt-in SET MANAGED IN PLACE. The job refuses
+ * IN_PLACE unless the deploy-fixed `in_place_enabled` is true — that flag is never a param here.
+ */
+export const MIGRATION_MODES = ['COPY', 'IN_PLACE'] as const;
+export type MigrationMode = (typeof MIGRATION_MODES)[number];
+const migrationMode = () => z.enum(MIGRATION_MODES).optional();
+
+/**
  * Shared convert building blocks — used by the `convert` alias here AND the MCP's tightened
  * mtm_convert schema (app/server/mcp/job-tools.ts). Factored so the two schemas cannot drift.
  */
@@ -37,6 +46,7 @@ export const CONVERT_SELECTOR_FIELDS = {
   confirm_compaction_paused: b(),
   convert_max_tables_per_wave: i(),
   recent_optimize_minutes: i(),
+  migration_mode: migrationMode(),
 } as const;
 
 /** CLI/notebook-only gate-downgrade knobs — deliberately absent from the MCP tool schema. */
@@ -291,6 +301,7 @@ export const migrationJobs: IJobsConfig = {
         schema_filter: s(),
         size_band_filter: z.enum(['*', '<=100GB', '~1TB', '~10TB', '>10TB']).optional(),
         recent_optimize_minutes: i(),
+        migration_mode: migrationMode(),
       }).strict(),
     },
     freeze: {
@@ -395,6 +406,8 @@ export const migrationJobs: IJobsConfig = {
         batch_id: s(),
         confirm_compaction_paused: b(),
         owning_workspace: s(),
+        // The mode is a choice, not a gate downgrade: the job re-checks in-place eligibility.
+        migration_mode: migrationMode(),
       }).strict(),
     },
     bulk_validate: {

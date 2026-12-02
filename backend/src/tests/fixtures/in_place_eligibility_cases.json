@@ -1,0 +1,280 @@
+{
+ "_comment": "Generated from eligibility.assess_in_place_eligibility (MTM_REGEN_FIXTURES=1). The app mirror inPlaceBlockers (migrationMode.pure.ts) must match every case.",
+ "modes": [
+  "COPY",
+  "IN_PLACE"
+ ],
+ "cases": [
+  {
+   "data_source_format": "delta",
+   "uniform_iceberg_enabled": false,
+   "in_place_enabled": true,
+   "eligible": true,
+   "blockers": []
+  },
+  {
+   "data_source_format": "delta",
+   "uniform_iceberg_enabled": false,
+   "in_place_enabled": false,
+   "eligible": false,
+   "blockers": [
+    "in_place_preview_not_enabled"
+   ]
+  },
+  {
+   "data_source_format": "delta",
+   "uniform_iceberg_enabled": true,
+   "in_place_enabled": true,
+   "eligible": false,
+   "blockers": [
+    "uniform_iceberg_blocks_in_place"
+   ]
+  },
+  {
+   "data_source_format": "delta",
+   "uniform_iceberg_enabled": true,
+   "in_place_enabled": false,
+   "eligible": false,
+   "blockers": [
+    "uniform_iceberg_blocks_in_place",
+    "in_place_preview_not_enabled"
+   ]
+  },
+  {
+   "data_source_format": "delta",
+   "uniform_iceberg_enabled": null,
+   "in_place_enabled": true,
+   "eligible": true,
+   "blockers": []
+  },
+  {
+   "data_source_format": "delta",
+   "uniform_iceberg_enabled": null,
+   "in_place_enabled": false,
+   "eligible": false,
+   "blockers": [
+    "in_place_preview_not_enabled"
+   ]
+  },
+  {
+   "data_source_format": "DELTA",
+   "uniform_iceberg_enabled": false,
+   "in_place_enabled": true,
+   "eligible": true,
+   "blockers": []
+  },
+  {
+   "data_source_format": "DELTA",
+   "uniform_iceberg_enabled": false,
+   "in_place_enabled": false,
+   "eligible": false,
+   "blockers": [
+    "in_place_preview_not_enabled"
+   ]
+  },
+  {
+   "data_source_format": "DELTA",
+   "uniform_iceberg_enabled": true,
+   "in_place_enabled": true,
+   "eligible": false,
+   "blockers": [
+    "uniform_iceberg_blocks_in_place"
+   ]
+  },
+  {
+   "data_source_format": "DELTA",
+   "uniform_iceberg_enabled": true,
+   "in_place_enabled": false,
+   "eligible": false,
+   "blockers": [
+    "uniform_iceberg_blocks_in_place",
+    "in_place_preview_not_enabled"
+   ]
+  },
+  {
+   "data_source_format": "DELTA",
+   "uniform_iceberg_enabled": null,
+   "in_place_enabled": true,
+   "eligible": true,
+   "blockers": []
+  },
+  {
+   "data_source_format": "DELTA",
+   "uniform_iceberg_enabled": null,
+   "in_place_enabled": false,
+   "eligible": false,
+   "blockers": [
+    "in_place_preview_not_enabled"
+   ]
+  },
+  {
+   "data_source_format": "parquet",
+   "uniform_iceberg_enabled": false,
+   "in_place_enabled": true,
+   "eligible": false,
+   "blockers": [
+    "non_delta_format"
+   ]
+  },
+  {
+   "data_source_format": "parquet",
+   "uniform_iceberg_enabled": false,
+   "in_place_enabled": false,
+   "eligible": false,
+   "blockers": [
+    "non_delta_format",
+    "in_place_preview_not_enabled"
+   ]
+  },
+  {
+   "data_source_format": "parquet",
+   "uniform_iceberg_enabled": true,
+   "in_place_enabled": true,
+   "eligible": false,
+   "blockers": [
+    "non_delta_format",
+    "uniform_iceberg_blocks_in_place"
+   ]
+  },
+  {
+   "data_source_format": "parquet",
+   "uniform_iceberg_enabled": true,
+   "in_place_enabled": false,
+   "eligible": false,
+   "blockers": [
+    "non_delta_format",
+    "uniform_iceberg_blocks_in_place",
+    "in_place_preview_not_enabled"
+   ]
+  },
+  {
+   "data_source_format": "parquet",
+   "uniform_iceberg_enabled": null,
+   "in_place_enabled": true,
+   "eligible": false,
+   "blockers": [
+    "non_delta_format"
+   ]
+  },
+  {
+   "data_source_format": "parquet",
+   "uniform_iceberg_enabled": null,
+   "in_place_enabled": false,
+   "eligible": false,
+   "blockers": [
+    "non_delta_format",
+    "in_place_preview_not_enabled"
+   ]
+  },
+  {
+   "data_source_format": "iceberg",
+   "uniform_iceberg_enabled": false,
+   "in_place_enabled": true,
+   "eligible": false,
+   "blockers": [
+    "non_delta_format"
+   ]
+  },
+  {
+   "data_source_format": "iceberg",
+   "uniform_iceberg_enabled": false,
+   "in_place_enabled": false,
+   "eligible": false,
+   "blockers": [
+    "non_delta_format",
+    "in_place_preview_not_enabled"
+   ]
+  },
+  {
+   "data_source_format": "iceberg",
+   "uniform_iceberg_enabled": true,
+   "in_place_enabled": true,
+   "eligible": false,
+   "blockers": [
+    "non_delta_format",
+    "uniform_iceberg_blocks_in_place"
+   ]
+  },
+  {
+   "data_source_format": "iceberg",
+   "uniform_iceberg_enabled": true,
+   "in_place_enabled": false,
+   "eligible": false,
+   "blockers": [
+    "non_delta_format",
+    "uniform_iceberg_blocks_in_place",
+    "in_place_preview_not_enabled"
+   ]
+  },
+  {
+   "data_source_format": "iceberg",
+   "uniform_iceberg_enabled": null,
+   "in_place_enabled": true,
+   "eligible": false,
+   "blockers": [
+    "non_delta_format"
+   ]
+  },
+  {
+   "data_source_format": "iceberg",
+   "uniform_iceberg_enabled": null,
+   "in_place_enabled": false,
+   "eligible": false,
+   "blockers": [
+    "non_delta_format",
+    "in_place_preview_not_enabled"
+   ]
+  },
+  {
+   "data_source_format": null,
+   "uniform_iceberg_enabled": false,
+   "in_place_enabled": true,
+   "eligible": true,
+   "blockers": []
+  },
+  {
+   "data_source_format": null,
+   "uniform_iceberg_enabled": false,
+   "in_place_enabled": false,
+   "eligible": false,
+   "blockers": [
+    "in_place_preview_not_enabled"
+   ]
+  },
+  {
+   "data_source_format": null,
+   "uniform_iceberg_enabled": true,
+   "in_place_enabled": true,
+   "eligible": false,
+   "blockers": [
+    "uniform_iceberg_blocks_in_place"
+   ]
+  },
+  {
+   "data_source_format": null,
+   "uniform_iceberg_enabled": true,
+   "in_place_enabled": false,
+   "eligible": false,
+   "blockers": [
+    "uniform_iceberg_blocks_in_place",
+    "in_place_preview_not_enabled"
+   ]
+  },
+  {
+   "data_source_format": null,
+   "uniform_iceberg_enabled": null,
+   "in_place_enabled": true,
+   "eligible": true,
+   "blockers": []
+  },
+  {
+   "data_source_format": null,
+   "uniform_iceberg_enabled": null,
+   "in_place_enabled": false,
+   "eligible": false,
+   "blockers": [
+    "in_place_preview_not_enabled"
+   ]
+  }
+ ]
+}

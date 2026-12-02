@@ -1309,6 +1309,10 @@ declare module "@databricks/appkit-ui/react" {
           /** @sqlType TIMESTAMP */
           next_scheduled_write_at: string;
           /** @sqlType STRING */
+          data_source_format: string;
+          /** @sqlType BOOLEAN */
+          uniform_iceberg_enabled: boolean;
+          /** @sqlType STRING */
           reader_readiness: string;
           /** @sqlType STRING */
           wave_id: string;
@@ -1936,6 +1940,8 @@ declare module "@databricks/appkit-ui/react" {
           bucket_would_change: boolean;
           /** @sqlType STRING */
           drift_kind: string;
+          /** @sqlType STRING */
+          migration_mode: string;
         }>;
       };
     wave_parallel_groups: {

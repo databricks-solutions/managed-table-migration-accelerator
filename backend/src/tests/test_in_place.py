@@ -356,3 +356,38 @@ def test_downstream_stages_branch_on_the_recorded_mode():
     assert 'cl.in_place_cleanup_decision(d.get("migration_mode"), age)' in cu
     dr = (NOTEBOOKS / "03_dry_run.py").read_text()
     assert '16, "in_place_eligibility"' in dr
+
+
+# --------------------------------------------------------------------------- #
+# Golden fixture shared with the app mirror (app/client/src/lib/migrationMode.pure.ts)
+# --------------------------------------------------------------------------- #
+
+import itertools  # noqa: E402
+import json  # noqa: E402
+
+FIXTURE = Path(__file__).resolve().parent / "fixtures" / "in_place_eligibility_cases.json"
+
+
+def _in_place_fixture() -> dict:
+    cases = []
+    for fmt, uniform, enabled in itertools.product(
+        ["delta", "DELTA", "parquet", "iceberg", None], [False, True, None], [True, False]
+    ):
+        ok, blockers = elig.assess_in_place_eligibility(
+            data_source_format=fmt, uniform_iceberg_enabled=bool(uniform), in_place_feature_enabled=enabled)
+        cases.append({"data_source_format": fmt, "uniform_iceberg_enabled": uniform,
+                      "in_place_enabled": enabled, "eligible": ok, "blockers": blockers})
+    return {
+        "_comment": "Generated from eligibility.assess_in_place_eligibility (MTM_REGEN_FIXTURES=1). "
+                    "The app mirror inPlaceBlockers (migrationMode.pure.ts) must match every case.",
+        "modes": list(elig.ALL_MODES),
+        "cases": cases,
+    }
+
+
+def test_in_place_golden_fixture_matches_engine():
+    want = json.dumps(_in_place_fixture(), indent=1) + "\n"
+    if os.environ.get("MTM_REGEN_FIXTURES"):
+        FIXTURE.write_text(want)
+    assert FIXTURE.exists(), "run with MTM_REGEN_FIXTURES=1 to create the in-place fixture"
+    assert FIXTURE.read_text() == want, "in-place fixture drifted: re-run with MTM_REGEN_FIXTURES=1"

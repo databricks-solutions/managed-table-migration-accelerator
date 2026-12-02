@@ -22,6 +22,16 @@ release may change job parameters or control-table columns; every such change is
     cleanup closes in-place tables as `CLEANED` after day 14 without a VACUUM.
   - The four `DELTA_ALTER_TABLE_SET_MANAGED_IN_PLACE_*` errors are classified.
 
+- **Choose in place from the app and Genie Code.** When the bundle is deployed with
+  `in_place_enabled=true`, the convert gate and the Bulk Convert dialog offer *Copy the data*
+  (default) or *Convert in place*.
+  - In place lists the tables that cannot convert that way and keeps Convert disabled until none
+    remain.
+  - The MCP `mtm_convert` and `mtm_dry_run` tools take `migration_mode`, still behind
+    `confirm=true`, and never choose in place unless asked.
+  - Converted tables show an **in place** badge, and the two new blocker codes have plain labels.
+  - Genie's knowledge docs cover the mode.
+
 ### Changed
 
 - **New job parameter and columns (contract change).** These come with the in-place mode:

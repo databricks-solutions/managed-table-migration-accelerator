@@ -43,6 +43,9 @@ export function registerConfigRoute(app: Application): void {
         // fully qualified (`<host>/?o=<id>#workspace/...`). Null when var.workspace_id is unset
         // → the client omits `?o=` (host-only links still resolve in the current session).
         workspace_id: normalizeWorkspaceId(process.env.DATABRICKS_WORKSPACE_ID),
+        // Display-only: the SET MANAGED IN PLACE preview flag (var.in_place_enabled). Shows the
+        // convert mode choice; the convert job re-checks the same deploy-fixed var.
+        in_place_enabled: process.env.MTM_IN_PLACE_ENABLED === 'true',
         genie_available: genieId !== null,
         genie_space_configured: genieId !== null,
       });

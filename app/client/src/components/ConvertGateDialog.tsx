@@ -28,6 +28,8 @@ import { BASIS_LABEL, MISSING_LABEL, PERMISSION_STATUS_LABEL } from '../lib/conv
 import { useActiveRuns } from '../context/ActiveRunsProvider';
 import { useCatalog } from '../context/CatalogProvider';
 import { InfoHint } from './InfoHint';
+import { MigrationModeChoice } from './MigrationModeChoice';
+import { DEFAULT_MIGRATION_MODE, migrationModeParam, type MigrationMode } from '../lib/migrationMode.pure';
 import { fillCopy, LABEL_COPY, PERMISSION_STATE_COPY, PRIMER_COPY, SECTION_COPY } from '../lib/sectionCopy';
 import { CATALOG_COMMITS_DOC_URL, CROSS_ENGINE_ABAC_DOC_URL, OPEN_APIS_DOC_URL } from '../lib/compatOpenApis.pure';
 import { Primer } from './Primer';
@@ -270,7 +272,13 @@ export function ConvertGateDialog({
   // returns no run_page_url, so open-run/view-run always come from here.
   const { runs, isActive, refetch, markActive } = useActiveRuns();
   // Workspace host (null in local dev) turns a historical job_run_id into a run-page link.
-  const { workspaceHost } = useCatalog();
+  const { workspaceHost, inPlaceEnabled } = useCatalog();
+  // Convert mode (copy vs in place). Offered only when the workspace is enrolled in the preview;
+  // otherwise it stays COPY and the convert params are exactly as before.
+  const [mode, setMode] = useState<MigrationMode>(DEFAULT_MIGRATION_MODE);
+  const effectiveMode: MigrationMode = inPlaceEnabled ? mode : DEFAULT_MIGRATION_MODE;
+  const inPlaceRefusalList = preflight.data?.impacts?.in_place?.refusals ?? [];
+  const inPlaceRefused = effectiveMode === 'IN_PLACE' && inPlaceRefusalList.length > 0;
   const convertRun = runs.find((r) => r.alias === 'convert') ?? null;
   const freezeRun = runs.find((r) => r.alias === 'freeze') ?? null;
   const leaseRun = runs.find((r) => r.alias === 'lease_ownership') ?? null;
@@ -348,17 +356,19 @@ export function ConvertGateDialog({
     if (next) {
       setActiveStage(defaultGateStageId(flowInput));
       setAcknowledged(NO_ACKS);
+      setMode(DEFAULT_MIGRATION_MODE);
     } else {
       reset();
       setTyped('');
       setLastAction(null);
       setAcknowledged(NO_ACKS);
+      setMode(DEFAULT_MIGRATION_MODE);
     }
   }
 
   async function runConvert() {
     setLastAction('convert');
-    const result = await trigger('convert', convertParams);
+    const result = await trigger('convert', { ...convertParams, ...migrationModeParam(effectiveMode) });
     if (result.status === 'success' || result.status === 'conflict') {
       markActive(activeRunSeed('convert', result.runId, result.runPageUrl));
       refetch();
@@ -425,6 +435,7 @@ export function ConvertGateDialog({
     freezeActive ||
     leaseActive ||
     nothingToConvert ||
+    inPlaceRefused ||
     !gateReady;
   // Freeze STOPS live streams and pauses compaction, so it carries the SAME type-to-confirm as
   // convert — it must never fire on a single stray click (the prior hazard: "Freeze first" was
@@ -677,6 +688,15 @@ export function ConvertGateDialog({
               </>
             ) : null}
           </>
+        ) : null}
+
+        {activeStage === 'convert' && inPlaceEnabled && !nothingToConvert ? (
+          <MigrationModeChoice
+            mode={effectiveMode}
+            onChange={setMode}
+            refusals={inPlaceRefusalList}
+            disabled={submitting || convertActive}
+          />
         ) : null}
 
         {activeStage === 'convert' ? (

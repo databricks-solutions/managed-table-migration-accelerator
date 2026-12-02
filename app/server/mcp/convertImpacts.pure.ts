@@ -28,6 +28,7 @@ import {
   READER_OPEN_APIS,
   READER_UNDECIDED,
 } from '../../client/src/lib/compatOpenApis.pure.js';
+import { inPlaceWaveRefusals, type InPlaceRefusal } from '../../client/src/lib/migrationMode.pure.js';
 
 export type CoverageState = 'VERIFIED' | 'UNVERIFIED' | 'NOT_REQUIRED' | null;
 
@@ -107,6 +108,10 @@ export interface ConvertImpacts {
   /** Pre-convert external-reader state of the in-scope tables (preflight_scope.reader_readiness,
    *  compat.reader_readiness). Advisory: tell the reader teams before the window; never a gate. */
   external_readers: ExternalReaders;
+  /** Tables still to convert that cannot use migration_mode=IN_PLACE, from their own facts (not
+   *  Delta, or Iceberg reads on). Display only: the job re-checks and refuses the whole wave.
+   *  Preview enrollment is not part of this list (the app reads it from /api/config). */
+  in_place: { refusals: InPlaceRefusal[] };
 }
 
 export interface ExternalReaders {
@@ -135,6 +140,19 @@ export function externalReaders(rows: Record<string, unknown>[]): ExternalReader
   out.undecided.sort();
   out.fgac_required.sort();
   return out;
+}
+
+/** In-scope tables still to convert that cannot convert in place (table facts only). Pure. */
+export function inPlaceRefusals(rows: Record<string, unknown>[]): InPlaceRefusal[] {
+  const toConvert = rows.filter((r) => !NOT_TO_CONVERT.has(str(r.state).toUpperCase()));
+  return inPlaceWaveRefusals(
+    toConvert.map((r) => ({
+      full_name: str(r.full_name),
+      data_source_format: orNull(r.data_source_format),
+      uniform_iceberg_enabled: truthy(r.uniform_iceberg_enabled),
+    })),
+    true,
+  ).sort((x, y) => x.fullName.localeCompare(y.fullName));
 }
 
 /** The canonical pre-convert reader warning (compat.preconvert_reader_warning) for these counts,
@@ -275,5 +293,6 @@ export function buildConvertImpacts(a: {
       needs_compat: anyTrue('needs_compatibility_mode'),
     },
     external_readers: externalReaders(inScopeRows),
+    in_place: { refusals: inPlaceRefusals(inScopeRows) },
   };
 }

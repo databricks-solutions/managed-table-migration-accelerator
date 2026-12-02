@@ -1370,6 +1370,14 @@ export const BLOCKER_COPY: Record<string, { title: string; fix: string }> = {
     title: "Table can't be read",
     fix: "DESCRIBE DETAIL failed on these tables. Check the table's storage, then re-scan.",
   },
+  uniform_iceberg_blocks_in_place: {
+    title: 'Iceberg reads block in place',
+    fix: 'Tables with Iceberg reads cannot convert in place. Convert them with a data copy instead.',
+  },
+  in_place_preview_not_enabled: {
+    title: 'In place not enabled',
+    fix: 'Enroll the workspace in the in-place preview, or convert with a data copy.',
+  },
   no_managed_location: {
     title: 'No managed storage location',
     fix: 'Set a managed location on the schema, catalog or metastore. Then run the readiness check again.',

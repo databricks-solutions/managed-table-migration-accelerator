@@ -39,6 +39,7 @@ import { groupWavesBySchema, rollupReadiness, waveTypeBreakdown } from './groupi
 import { nextConvertNote } from './nextConvertNote.pure';
 import { slackText } from './convertWindows.pure';
 import { formatBytes as fmtBytes } from '../../lib/bytes';
+import { convertedModeLabel, isInPlace, MODE_COPY } from '../../lib/migrationMode.pure';
 
 /** A dense-table column header with a trailing InfoHint. `text-muted-foreground` so the icon is
  *  visible on a light table header (the dark-panel default would wash out). */
@@ -551,6 +552,11 @@ function WaveMembers({
               </Badge>
             ) : null}
             {r.has_path_based_access ? <Badge variant="outline">path</Badge> : null}
+            {isInPlace(r.migration_mode) ? (
+              <Badge variant="outline" title={MODE_COPY.options.IN_PLACE.detail}>
+                {convertedModeLabel(r.migration_mode).toLowerCase()}
+              </Badge>
+            ) : null}
             {r.needs_compatibility_mode ? (
               <Badge variant="outline" className={compatOutranks(r) ? DRIFT_BADGE : undefined} title={compatOutranks(r) ? title : undefined}>
                 compat{compatOutranks(r) ? ' •' : ''}

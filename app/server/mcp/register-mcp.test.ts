@@ -196,6 +196,36 @@ describe('buildToolDefs', () => {
   });
 });
 
+describe('mtm_convert migration_mode (in place is opt-in and confirm-gated)', () => {
+  it('advertises migration_mode on mtm_convert and mtm_dry_run, never in_place_enabled', () => {
+    const defs = buildToolDefs({ MCP_TIER: 'v2' });
+    for (const name of ['mtm_convert', 'mtm_dry_run']) {
+      const props = (defs.find((d) => d.name === name)!.inputSchema as { properties?: Record<string, unknown> }).properties ?? {};
+      expect(props, name).toHaveProperty('migration_mode');
+      expect(props, name).not.toHaveProperty('in_place_enabled');
+    }
+  });
+  it('IN_PLACE without confirm returns needs_confirmation and triggers nothing', async () => {
+    const convert = buildToolDefs({ MCP_TIER: 'v2' }).find((d) => d.name === 'mtm_convert')!;
+    const out = await convert.handler({ target_schema: 'cat.sales', migration_mode: 'IN_PLACE' }, { headers: {} } as never);
+    expect(out).toMatchObject({ needs_confirmation: true, alias: 'convert' });
+  });
+  it('rejects the deploy-fixed preview flag even with confirm=true', async () => {
+    const convert = buildToolDefs({ MCP_TIER: 'v2' }).find((d) => d.name === 'mtm_convert')!;
+    await expect(
+      convert.handler({ confirm: true, target_schema: 'cat.sales', migration_mode: 'IN_PLACE', in_place_enabled: true }, { headers: {} } as never),
+    ).rejects.toThrow(/Invalid arguments/);
+  });
+  it('v1 does not expose mtm_convert', () => {
+    expect(buildToolDefs({ MCP_TIER: 'v1' }).map((d) => d.name)).not.toContain('mtm_convert');
+  });
+  it('the convert, dry-run and instructions say never to choose in place unprompted', () => {
+    expect(MCP_INSTRUCTIONS).toMatch(/Never choose in place yourself/);
+    const convert = buildToolDefs({ MCP_TIER: 'v2' }).find((d) => d.name === 'mtm_convert')!;
+    expect(convert.description).toMatch(/ONLY when the user explicitly asks to convert in place/);
+  });
+});
+
 describe('finish tools (M4)', () => {
   const req = { headers: {} } as never;
   const v2 = () => buildToolDefs({ MCP_TIER: 'v2' });

@@ -35,6 +35,8 @@ SELECT
   m.convert_window_confidence,
   m.predicted_next_write_at,
   p.bucket,
+  -- How a converted table was converted (COPY | IN_PLACE; NULL = not converted / before modes = COPY).
+  m.migration_mode,
   -- Flag/bucket coherence: does a LIVE manifest special flag map to a bucket of
   -- strictly higher precedence than this wave's planned (snapshot) bucket? Mirrors the
   -- pure lineage.live_flags_outrank_bucket predicate. has_path_based_access is NOT a

@@ -61,16 +61,23 @@ export const READER_TOOL_NOTE =
   'readers that use a storage path stop at convert, and readers of a table with row filters or column ' +
   'masks need cross-engine ABAC after convert.';
 
+/** The migration-mode rule the convert and dry-run tools carry (the job is the gate). */
+export const MIGRATION_MODE_TOOL_NOTE =
+  'migration_mode: omit it (COPY, the default: the data is copied to the managed location). ' +
+  'Send migration_mode="IN_PLACE" ONLY when the user explicitly asks to convert in place (no data copy, ' +
+  'the storage path stays the same, preview). The job refuses the whole wave unless the workspace is ' +
+  'enrolled and every table is Delta without Iceberg reads; never choose it yourself.';
+
 export const TOOL_DESCRIPTION: Record<string, string> = {
   profiler: 'Discover/re-profile EXTERNAL tables and refresh the manifest. Read-only — never converts. Optionally runs a tier-2 SOURCE SCAN when run_source_scan=true (tune with scan_mode/workspace_paths) to pinpoint WHICH notebook/cell/line reads or writes a table by file path, populating path_access_locations — this is how you locate path-based-access consumers. A plain run (run_source_scan omitted) does NOT scan source. It never records a path-based redirect opt-in.',
   wave_planner: 'Regenerate the wave plan (buckets + size/count-capped waves; mints a new plan_run_id). Does not convert; overwrites the current plan.',
-  dry_run: 'Run pre-conversion checks for a scope and record GO/BLOCKED verdicts. Runs no SET MANAGED.',
+  dry_run: `Run pre-conversion checks for a scope and record GO/BLOCKED verdicts. Runs no SET MANAGED. ${MIGRATION_MODE_TOOL_NOTE}`,
   validate: 'Verify converted tables (CONVERTED -> VALIDATED). Read-only, idempotent.',
   conductor: 'Recompute the next-step recommendation. Read-only.',
   freeze: 'Freeze compaction / stop streams for a scope (dry-run unless confirm_execute=true). MUTATING; requires confirm=true.',
   lease_ownership: 'Authorize the convert identity for a wave (job_03d_lease_ownership): grant ONLY the missing privileges it can grant itself (USE CATALOG / USE SCHEMA / MANAGE / SELECT / MODIFY on a table, schema or catalog it owns or manages, or as a metastore admin), verify, and record each grant so post-convert cleanup revokes only what it added. Ownership never changes. A table that needs someone else\u2019s grant stays MANUAL and the job prints the grant script \u2014 relay each request\u2019s ask_text (mtm_get_convert_permissions) verbatim; never invent a grantor. Scope: plan_run_id + wave_id (preferred) or target_schema. Dry-run unless confirm_execute=true. MUTATING; requires confirm=true.',
   unfreeze_verify: `Finish step 1 for a converted wave: restart what mtm_freeze stopped \u2014 streams (pipelines restart without a full refresh; checkpoints are untouched) and writer jobs \u2014 and hand compaction back forward-only (a redundant OPTIMIZE or VACUUM job is retired when Predictive Optimization is on, else resumed), then verify and close the paired actions. Streaming jobs MUST be restarted after conversion; never skip this step. ${FINISH_SCOPE} Dry-run unless confirm_execute=true. MUTATING; requires confirm=true.`,
-  convert: `Convert a wave/schema to MANAGED (SET MANAGED). MUTATING & gated — the job re-checks every gate at mutation time and fails closed. Conversion is WAVE-ATOMIC. Send confirm_compaction_paused=true (job default false; the first gate fails the run without it): it attests compaction is paused for the window and is not a downgrade — the job still verifies every compaction actor is frozen. ${READER_TOOL_NOTE} Requires confirm=true.`,
+  convert: `Convert a wave/schema to MANAGED (SET MANAGED). MUTATING & gated — the job re-checks every gate at mutation time and fails closed. Conversion is WAVE-ATOMIC. Send confirm_compaction_paused=true (job default false; the first gate fails the run without it): it attests compaction is paused for the window and is not a downgrade — the job still verifies every compaction actor is frozen. ${MIGRATION_MODE_TOOL_NOTE} ${READER_TOOL_NOTE} Requires confirm=true.`,
   rollback: 'UNSET MANAGED within the 14-day window (requires a reason). MUTATING; requires confirm=true.',
   cleanup: 'Post-14-day VACUUM for a specific full_name. MUTATING; requires confirm=true.',
   reshare: `Finish step 2: re-add each converted table to its Delta Sharing (D2D) shares \u2014 ALTER SHARE REMOVE + ADD WITH HISTORY \u2014 then verify and close the RESHARE_D2D action. A table with no attributable share stays MANUAL. ${FINISH_SCOPE} Dry-run unless confirm_execute=true (the exact statements are recorded on the action). ${FINISH_ACTION_RULES} Never SET MANAGEDs. MUTATING; requires confirm=true.`,
@@ -78,7 +85,7 @@ export const TOOL_DESCRIPTION: Record<string, string> = {
   enable_optimization: `Finish step 4: turn on automatic liquid clustering for a converted wave (job_08c). Predictive Optimization is already on after the convert; the job turns it on only where it reads off. Send enable_po_on_convert=true and auto_liquid_policy=enable_eligible \u2014 the job defaults are enable_po_on_convert=false (discovery only) and auto_liquid_policy=enable_eligible. A ZORDERed table keeps its ZORDER columns as the starting keys (CLUSTER BY (cols) then CLUSTER BY AUTO); manual keys switch to AUTO; tables already on AUTO are skipped; a partitioned table stays MANUAL. Dry-run unless confirm_execute=true (prints the exact ALTER statements and records the ENABLE_* actions). ONLY if the user explicitly asks to skip clustering for now: auto_liquid_policy="recommend", enable_po_on_convert=false, confirm_execute=true \u2014 it changes no table and keeps the statements on the runbook. An executed run also verifies open RETIRE_MAINTENANCE_JOB actions and closes the ones whose job was deleted, paused, or unscheduled (it never retires a job itself). ${FINISH_SCOPE} Never SET MANAGEDs, deletes data, or VACUUMs. MUTATING; requires confirm=true.`,
   campaign: 'Schema readiness GO/NO-GO campaign. MUTATING; requires confirm=true.',
   bulk_freeze: 'Freeze every wave in a parallel-safe batch. MUTATING; requires confirm=true.',
-  bulk_convert: `Convert every wave in a parallel-safe batch (omits every gate-downgrade knob). ${READER_TOOL_NOTE} MUTATING; requires confirm=true.`,
+  bulk_convert: `Convert every wave in a parallel-safe batch (omits every gate-downgrade knob). ${MIGRATION_MODE_TOOL_NOTE} ${READER_TOOL_NOTE} MUTATING; requires confirm=true.`,
   bulk_validate: 'Validate every wave in a parallel-safe batch. MUTATING; requires confirm=true.',
   bulk_unfreeze: 'Unfreeze+verify every wave in a parallel-safe batch. MUTATING; requires confirm=true.',
 };

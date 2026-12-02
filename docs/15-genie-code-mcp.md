@@ -45,7 +45,10 @@ Catalog checks your rights, and a grant also needs the `plan_id` you previewed. 
 stored, `mtm_get_permissions` plans every catalog you can grant on (`scopes_from: "all"`) and its
 `scope_note` says how to narrow it, which the assistant passes on. And
 `mtm_convert` accepts only a selector: it rejects every gate-downgrade parameter, so the assistant
-can never weaken a safety gate. With `mcp_tier=v1` only the "No" rows are available.
+can never weaken a safety gate. It also takes an optional `migration_mode`. The assistant leaves it
+out (the data is copied) unless you explicitly ask to convert in place, and the job still refuses an
+in-place wave unless the workspace is enrolled and every table is eligible. `mtm_dry_run` takes the
+same parameter to preview the in-place checks. With `mcp_tier=v1` only the "No" rows are available.
 
 A permissions question, then a grant called without `confirm`, which returns a preview and runs
 nothing:

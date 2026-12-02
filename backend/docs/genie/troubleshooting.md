@@ -29,6 +29,10 @@ This document routes a stuck migration from the symptom to the evidence to read,
   - open blocking pre-convert actions.
 - **Fix:** resolve that gate, then re-run the convert with the same selector. The convert fails loud after persisting state, so a re-run resumes rather than converting twice. The gates and their fixes: managed location, authorization and the dry-run checks in [Stages and gates](stages_and_gates.md); compaction, VACUUM and stream gates in [Freeze, streams and writers](freeze_streams_and_writers.md).
 
+## Why did an in-place convert refuse or fail?
+
+A convert run with `migration_mode=IN_PLACE` stops **before changing anything** when the bundle is not deployed with `in_place_enabled=true`, when any remaining table in the wave is not Delta or has Iceberg reads (the error lists each table), or when an interrupted table started with the other mode. Re-run the wave with the default copy mode, or fix the named tables. If `SET MANAGED IN PLACE` itself fails, the `audit_log.error_class` says why: `DELTA_ALTER_TABLE_SET_MANAGED_IN_PLACE_NOT_ENABLED`, `…_UNSUPPORTED` and `…_EXTERNAL_SHALLOW_CLONE` mean convert that table with the copy form instead; `…_COPY_IN_PROGRESS` means a copy-form convert is still running on it, so wait and retry. See [Platform reference](platform_reference.md).
+
 ## Why did the convert fail with FILE_VALIDATION_FAILED?
 
 - **Read:** the failed convert row in `audit_log` (error `DELTA_ALTER_TABLE_SET_MANAGED_FAILED.FILE_VALIDATION_FAILED`) and the table's recent `DESCRIBE HISTORY` for VACUUM commits.

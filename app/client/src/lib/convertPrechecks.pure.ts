@@ -11,6 +11,8 @@ export interface PreflightLike {
     authority?: AuthorityLike;
     freeze?: { coverage?: { compaction?: string | null; stream?: string | null; writer?: string | null } };
     external_readers?: { undecided?: string[]; fgac_required?: string[] };
+    /** Tables that cannot convert in place (impacts.in_place, from the shared preflight). */
+    in_place?: { refusals?: { fullName: string; blockers: string[] }[] };
   };
 }
 

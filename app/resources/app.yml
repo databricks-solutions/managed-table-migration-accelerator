@@ -159,6 +159,10 @@ resources:
           # surface only) on one current_user.me() call; "false" (or unset) sends nothing.
           - name: MTM_TELEMETRY_ENABLED
             value: "${var.telemetry_enabled}"
+          # SET MANAGED IN PLACE preview enrollment (display only): "true" shows the convert
+          # mode choice. The jobs read the same var themselves and re-check it.
+          - name: MTM_IN_PLACE_ENABLED
+            value: "${var.in_place_enabled}"
           # Settings → Permissions: the group whose members may grant from the app (blank = each
           # installer writes the install records with their own access), and the deployment the
           # install commands and the jobs' run-permission line name. The Apps platform refuses an

@@ -139,6 +139,13 @@ Tables changed under the older ownership model (legacy `LEASED` rows) are still 
 captured `prior_owner` at cleanup, and a table whose prior owner was never captured stays manual
 rather than being handed to an invented owner.
 
+## Tables converted in place
+
+A table converted with `migration_mode=IN_PLACE` (`SET MANAGED IN PLACE`) never moved its data, so:
+
+- **Rollback** is the same `UNSET MANAGED`, inside the same window. It is a Catalog Commits v2 downgrade: nothing is copied back, it is near-instant, and no managed copy is left behind to be deleted. The rollback audit rows record the mode being undone, and `table_manifest.migration_mode` is cleared.
+- **Cleanup never VACUUMs it.** There is no old location to reclaim. Once the window has closed, the cleanup stage closes the table out as `CLEANED` with a `CLEANUP` audit row (detail `in_place_no_vacuum`), so the grant hand-back and the wave counts work as for a copied table.
+
 ## The one rule: never VACUUM inside the 14-day window
 
 This is the sharpest safety rule in the migration: **never run `VACUUM` inside the 14-day rollback

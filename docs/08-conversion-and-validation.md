@@ -8,7 +8,10 @@ authoritative in [`backend/docs/state-machine.md`](../backend/docs/state-machine
 
 `backend/notebooks/03_dry_run.py` (`job_03_dry_run`) runs the gating checks per table and
 advances a passing table to `DRY_RUN_OK`, or sets `BLOCKED` with a blocker code that carries a
-remediation into the runbook. It never runs `SET MANAGED`. Two checks are worth calling out:
+remediation into the runbook. It never runs `SET MANAGED`. It skips any table already past the
+dry run (converting, converted, validated, cleaned, rolling back, or dropped) and lists them. A
+schema that mixes converted and unconverted tables is therefore safe to dry-run; a rolled-back table
+is checked again. Two checks are worth calling out:
 
 - **Runtime gate.** `SET MANAGED` needs DBR 17.3 LTS+ (or Serverless). The notebook's runtime gate
   explicitly accepts "Serverless"; all stage jobs run serverless, which natively satisfies it.

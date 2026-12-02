@@ -10,6 +10,20 @@ release may change job parameters or control-table columns; every such change is
 
 ### Fixed
 
+- **A failed convert, rollback or cleanup no longer turns green on retry.** Serverless
+  auto-optimization retries a failed task by default. After `job_04_convert` failed loud, the retry
+  found the wave's tables already `BLOCKED`, did nothing, and the run reported success. The
+  table-changing tasks in `job_04_convert`, `job_11_bulk_convert`, `job_06_rollback` and
+  `job_07_post_convert_cleanup` now set `max_retries: 0` and `disable_auto_optimization: true`. A
+  failed run stays failed, and a person re-runs it. No job parameter or column changes.
+
+- **A dry run no longer resets converted tables.** `job_03_dry_run` re-checked every eligible
+  table in its scope, whatever its state. Run on a schema that held converted tables, it set them
+  back to `DRY_RUN_OK`, and it could reset an interrupted `CONVERTING` table. It now skips tables
+  that are converting, converted, validated, cleaned, rolling back, converted outside the tool or
+  dropped, and prints them. Rolled-back and blocked tables are still checked again. No job
+  parameter or column changes.
+
 - **A deleted job no longer blocks a convert.** Lineage keeps a write record for about 90 days
   after a job is deleted, so a job removed with an old estate was still treated as a live
   scheduled writer. That raised a blocking "stop writer job" step nothing could execute: the

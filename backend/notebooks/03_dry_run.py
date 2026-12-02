@@ -193,8 +193,18 @@ candidates_df = (
 if SIZE_BAND_FILTER not in ("", "*"):
     candidates_df = candidates_df.where(F.col("size_band") == SIZE_BAND_FILTER)
 
-candidates = candidates_df.collect()
+_eligible_rows = candidates_df.collect()
+# State guard: never re-verdict a table that is already past the dry run (converting, converted,
+# validated, cleaned, rolling back, converted outside the tool, dropped). Those rows get no checks,
+# no dry_run_results rows and no manifest write.
+candidates = [r for r in _eligible_rows if elig.dry_run_may_restate(r["state"])]
+skipped_by_state = [r for r in _eligible_rows if not elig.dry_run_may_restate(r["state"])]
 print(f"Candidate ELIGIBLE tables: {len(candidates)}")
+if skipped_by_state:
+    from collections import Counter as _Counter
+    _by_state = ", ".join(f"{k}={v}" for k, v in sorted(_Counter(r["state"] for r in skipped_by_state).items()))
+    print(f"Skipped {len(skipped_by_state)} table(s) already past the dry run ({_by_state}): "
+          f"{[r['full_name'] for r in skipped_by_state[:10]]}")
 
 # Streaming plan grouped by table (for check 6).
 plan_by_table = {}
@@ -690,7 +700,7 @@ TM.finish(
     tm.OUTCOME_OK if tm.size(state_updates) else tm.OUTCOME_NOOP,
     mode=tm.MODE_DRY_RUN,
     selector="none",
-    counts={"targets": tm.size(state_updates), "verified": passed},
+    counts={"targets": tm.size(state_updates), "verified": passed, "skipped": tm.size(skipped_by_state)},
     tokens={
         "chk": tm.tally(all_check_rows, fn=lambda c: (
             f"{c['check_num']}.{c['status']}"

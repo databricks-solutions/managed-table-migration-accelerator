@@ -592,7 +592,12 @@ the planner task itself reconciles in the same order as the conductor (§12): ma
 **bundle_key:** `job_03_dry_run`
 
 **purpose:** Run the fifteen conversion pre-flight checks and move eligible tables to
-`DRY_RUN_OK` or `BLOCKED`.
+`DRY_RUN_OK` or `BLOCKED`. It acts only on tables whose state is `DISCOVERED`, `ASSESSED`,
+`ELIGIBLE`, `BLOCKED`, `DRY_RUN_OK`, `ROLLED_BACK` or NULL (`eligibility.dry_run_may_restate`).
+A table already past the dry run (`CONVERTING`, `CONVERTED`, `VALIDATED`, `CLEANED`,
+`ROLLING_BACK`, `CONVERTED_EXTERNAL`, `DROPPED`) is skipped and printed. It gets no checks, no
+`dry_run_results` rows and no manifest write, so a scope that mixes converted and unconverted tables
+is safe to dry-run.
 
 ### Parameters
 

@@ -290,6 +290,26 @@ MIN_DBR_TRUNCATE_UNIFORM = (17, 3)   # SET MANAGED TRUNCATE UNIFORM HISTORY
 # States produced by the dry run.
 STATE_DRY_RUN_OK = "DRY_RUN_OK"
 
+# States the dry run may (re)write to DRY_RUN_OK / BLOCKED. A table past the dry run (converting,
+# converted, validated, cleaned, rolling back, converted outside the tool, dropped) is skipped: a
+# dry run over a schema with converted tables must never set them back to DRY_RUN_OK, and must never
+# touch an interrupted CONVERTING table that 04_convert resumes. ROLLED_BACK stays in (a rolled-back
+# schema is dry-run again before it re-converts); BLOCKED stays in (how a failed convert is re-checked).
+from .audit import STATE_BLOCKED as _AU_BLOCKED, STATE_ELIGIBLE as _AU_ELIGIBLE  # noqa: E402
+
+DRY_RUN_RESTATE_STATES: frozenset[str] = frozenset({
+    STATE_DISCOVERED, STATE_ASSESSED, _AU_ELIGIBLE, _AU_BLOCKED, STATE_DRY_RUN_OK, STATE_ROLLED_BACK,
+})
+
+
+def dry_run_may_restate(state: Optional[str]) -> bool:
+    """Whether the dry run may write a fresh DRY_RUN_OK/BLOCKED verdict for a table in ``state``.
+
+    NULL/blank (a row with no state yet) is allowed. Pure.
+    """
+    s = (state or "").strip().upper()
+    return not s or s in DRY_RUN_RESTATE_STATES
+
 # Pre-flight check statuses.
 CHECK_PASS = "PASS"
 CHECK_FAIL = "FAIL"

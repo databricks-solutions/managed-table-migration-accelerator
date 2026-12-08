@@ -191,7 +191,8 @@ nothing new goes at the repo root except release and bundle files.
 hosts, IDs, buckets and profile names never go in tracked files — the `e2e` target and the
 `.e2e` drivers read them from the environment (`.env.e2e.example`).
 
-Stage order = file number: `00` profiler → `02` wave planner → `03` dry run →
+Stage order = file number: `00` profiler → `02` wave planner → `03` dry run (never re-verdicts a
+table past it: `eligibility.dry_run_may_restate`, pinned by `test_dry_run_state_guard.py`) →
 `04` convert (per WAVE via a selector) → `05` validate → `06` rollback (manual) → `07` cleanup.
 `03b` (optional, read-only) rescans compaction + refreshes the action queue for one schema.
 `03c` FREEZE (pause compaction / stop streams, write `freeze_ledger`) and `05b` UNFREEZE+VERIFY
@@ -647,7 +648,11 @@ the finish steps through the shared `FinishStepCta` with `batch_id`). Batches co
   `SET MANAGED`/`UNSET MANAGED` failed, so the `for_each` stops instead of marching on green;
   re-running resumes `CONVERTING`. A streaming wave that can't read `streaming_plan` fails rather
   than convert without restart instructions. Terminal audit rows are written **before** the terminal
-  manifest state so a converted table always has rollback history.
+  manifest state so a converted table always has rollback history. **No automatic retry** on any task
+  that runs `04_convert` / `06_rollback` / `07_post_convert_cleanup`: each sets `max_retries: 0` and
+  `disable_auto_optimization: true`, because serverless auto-optimization otherwise re-runs the failed
+  task, which finds its tables already `BLOCKED`, does nothing, and turns the run green (pinned by
+  `test_job_no_auto_retry.py`).
 - **Cluster sizing is advisory** (`eligibility.recommended_cores` / `recommended_warehouse` /
   `cluster_size_status`): undersized compute WARNs on the audit row but never blocks. Wave sizing
   treats unknown-size members conservatively (top band), never as 0-byte.

@@ -183,7 +183,11 @@ class FreezeScope:
             _require(_verified_thaw(prior, self.workspace_id) and claim and not claim["pins"]
                      and all(claim[k] == prior[k] for k in ("operation_id", "restore_operation_id", "status"))
                      and prior["ledger_key"] in claim["ledger_keys"], "Unverified prior restore; inspect before freeze")
-            self.reopen.update(r["action_key"] for r in (pre, post) if r["status"] == ax.STATUS_DONE)
+            # A verified 06 exact restore stamps the ledger ROLLED_BACK and obsoletes the pair on
+            # purpose (RB-M4); a second conversion must be able to start a new bracket. Any other
+            # OBSOLETE action (for example a cleared signal) stays retired.
+            reopenable = {ax.STATUS_DONE} | ({ax.STATUS_OBSOLETE} if prior["status"] == ex.LEDGER_ROLLED_BACK else set())
+            self.reopen.update(r["action_key"] for r in (pre, post) if r["status"] in reopenable)
         _require(post["status"] in _OPEN or post_key in self.reopen,
                  "Restore action is no longer available for this bracket")
 

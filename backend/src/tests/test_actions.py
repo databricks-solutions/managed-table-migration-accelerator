@@ -1773,3 +1773,27 @@ def test_deleted_job_bracket_keys_is_idempotent_and_deduped():
     once = ac.deleted_job_bracket_keys([pre, post, pre], deleted_ids={111})
     assert once == ac.deleted_job_bracket_keys([pre, post], deleted_ids={"111"})
     assert len(once) == 2
+
+
+class _RecordingSpark:
+    def __init__(self):
+        self.statements = []
+
+    def sql(self, statement):
+        self.statements.append(statement)
+
+
+def test_set_action_progress_never_touches_obsolete_unless_a_rollback_bracket_restarts():
+    # An OBSOLETE row stays retired by default. Only 03c starting a new freeze bracket after a
+    # verified 06 rollback may move it, and only to IN_PROGRESS for freeze-bracket kinds.
+    keys = ["STOP_WRITER_JOB|c.s.t|9", "RESTART_WRITER_JOB|c.s.t|9"]
+    spark = _RecordingSpark()
+    ac.set_action_progress(spark, "c", "s", keys, status=ac.STATUS_IN_PROGRESS, updated_at=NOW)
+    assert f"status <> '{ac.STATUS_OBSOLETE}'" in spark.statements[-1]
+    ac.set_action_progress(spark, "c", "s", keys, status=ac.STATUS_IN_PROGRESS, updated_at=NOW, reopen_obsolete=True)
+    assert ac.STATUS_OBSOLETE not in spark.statements[-1] and "completed_at = NULL" in spark.statements[-1]
+    for status, bad_keys in ((ac.STATUS_DONE, keys), (ac.STATUS_OPEN, keys),
+                             (ac.STATUS_IN_PROGRESS, ["RESHARE_D2D|c.s.t|share"])):
+        with pytest.raises(ValueError):
+            ac.set_action_progress(spark, "c", "s", bad_keys, status=status, updated_at=NOW, reopen_obsolete=True)
+    assert len(spark.statements) == 2

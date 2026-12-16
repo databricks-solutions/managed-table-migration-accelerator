@@ -2079,13 +2079,16 @@ def set_action_progress(
     updated_at=None,
     max_attempts: int = 5,
     sleep=time.sleep,
+    reopen_obsolete: bool = False,
 ) -> int:
     """Update OPERATOR/executor-owned columns for the given action keys.
 
     Used by the freeze/unfreeze executor + verifier to advance actions through their
     lifecycle (OPEN -> IN_PROGRESS -> DONE) and stamp resolution/evidence WITHOUT touching
     IDENTITY or GENERATOR-owned columns (preserving the slice-1 ownership split). Only
-    non-OBSOLETE rows are touched. ``keys`` are exact ``action_key`` values. The UPDATE is
+    non-OBSOLETE rows are touched, except with ``reopen_obsolete=True``: 03c starting a new
+    freeze bracket (IN_PROGRESS, freeze-bracket kinds only) after a verified 06 rollback, which
+    obsoleted that bracket on purpose. ``keys`` are exact ``action_key`` values. The UPDATE is
     wrapped in the shared conflict-retry so parallel bulk-convert waves survive transient
     row-level write conflicts.
     """
@@ -2111,6 +2114,8 @@ def set_action_progress(
     # generator MERGE must never reopen an operator's completed action.
     starting_bracket = status == STATUS_IN_PROGRESS and all(
         k.partition("|")[0] in _FREEZE_BRACKET_KINDS for k in keys)
+    if reopen_obsolete and not starting_bracket:
+        raise ValueError("reopen_obsolete only starts a new freeze bracket (IN_PROGRESS, bracket kinds)")
     if completed_by is not None:
         sets.append(f"completed_by = {_lit(completed_by)}")
     elif starting_bracket:
@@ -2126,7 +2131,7 @@ def set_action_progress(
     update_sql = f"""
         UPDATE {fqn}
         SET {', '.join(sets)}
-        WHERE action_key IN ({quoted}) AND status <> '{STATUS_OBSOLETE}'
+        WHERE action_key IN ({quoted}){'' if reopen_obsolete else f" AND status <> '{STATUS_OBSOLETE}'"}
         """
 
     def _do():

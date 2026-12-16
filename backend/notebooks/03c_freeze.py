@@ -278,7 +278,9 @@ def _reactivate(group):
         scope.check(group)
         ax.set_action_progress(spark, MANIFEST_CATALOG, MANIFEST_SCHEMA, keys,
                                status=ax.STATUS_IN_PROGRESS, updated_at=_now(),
-                               resolution="new freeze bracket after verified restore")
+                               resolution="new freeze bracket after verified restore",
+                               # Only keys FreezeScope reopened; OBSOLETE only after a verified rollback.
+                               reopen_obsolete=any(scope.actions[k]["status"] == ax.STATUS_OBSOLETE for k in keys))
         for key in keys:
             scope.actions[key]["status"] = ax.STATUS_IN_PROGRESS
         scope.check(group)

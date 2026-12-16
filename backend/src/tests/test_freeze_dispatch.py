@@ -321,6 +321,45 @@ def test_completed_verified_thaw_can_start_a_new_bracket_audit_first(edge):
     assert edge.db.read()[0]["operation_id"] != prior["operation_id"]
 
 
+def _rolled_back(edge):
+    # 06_rollback after a verified exact restore: ledger ROLLED_BACK, paired actions OBSOLETE (RB-M4).
+    _thaw(edge, MAINT)
+    edge.db.db.execute("UPDATE ledger SET status='ROLLED_BACK'")
+    edge.db.resources.db.execute("UPDATE claims SET status='ROLLED_BACK' WHERE status <> 'REGISTRAR'")
+    edge.db.db.execute("UPDATE migration_actions SET status='OBSOLETE' WHERE action_key=?", (ex.paired_action_key(MAINT),))
+    return edge.db.read()[0]
+
+
+def test_verified_rollback_restore_can_start_a_new_bracket_for_a_second_conversion(edge):
+    # Live fevm finding: after 06 the restore partner is OBSOLETE, so 03c refused forever and a
+    # rolled-back table could never be re-converted through the tooling.
+    prior = _rolled_back(edge)
+    assert edge.db.action(MAINT) == "DONE" and edge.db.action(MAINT, True) == "OBSOLETE"
+    edge.db.events.clear()
+    edge.run()
+    assert edge.db.events.index("SUCCESS") < edge.db.events.index("IN_PROGRESS") < edge.db.events.index("FREEZE_PENDING")
+    assert edge.db.action(MAINT, True) == "IN_PROGRESS" and len(edge.ws.jobs.effects) == 1
+    assert edge.db.read()[0]["operation_id"] != prior["operation_id"]
+
+
+def test_obsolete_partner_after_an_ordinary_thaw_is_never_reopened(edge):
+    # Only a verified rollback obsoletes a bracket on purpose; any other OBSOLETE stays retired.
+    _thaw(edge, MAINT)
+    edge.db.db.execute("UPDATE migration_actions SET status='OBSOLETE' WHERE action_key=?", (ex.paired_action_key(MAINT),))
+    with pytest.raises(RuntimeError):
+        edge.run()
+    assert not edge.ws.jobs.effects and edge.db.action(MAINT, True) == "OBSOLETE"
+
+
+@pytest.mark.parametrize("damage", ["UPDATE ledger SET restore_verified_at=NULL", "UPDATE ledger SET evidence='{}'"])
+def test_unverified_rollback_ledger_never_reopens_an_obsolete_partner(edge, damage):
+    _rolled_back(edge)
+    edge.db.db.execute(damage)
+    with pytest.raises(RuntimeError):
+        edge.run()
+    assert not edge.ws.jobs.effects and edge.db.action(MAINT, True) == "OBSOLETE"
+
+
 @pytest.mark.parametrize("state", ["CONVERTED", "VALIDATED", "CLEANED", "CONVERTED_EXTERNAL"])
 def test_prior_done_does_not_restart_a_migrated_table(edge, state):
     _thaw(edge, MAINT)

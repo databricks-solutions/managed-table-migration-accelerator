@@ -27,6 +27,11 @@ release may change job parameters or control-table columns; every such change is
   microseconds, and both the app and MCP rejected every review as incomplete.
   A shown deadline must now match the exact value to the digits it displays;
   the digest still binds the exact microseconds.
+- A table can now be converted again after a verified rollback. Rollback retires
+  the table's freeze and restore actions, and `03c_freeze` refused to start a new
+  pause for them, so the second conversion could never pass its writer check.
+  `03c` now reopens a bracket that a verified rollback retired, audit row first.
+  Any other retired action stays closed.
 - An existing plan now opens as **Current migration** in setup. Batch cards
   distinguish planned capacity from remaining work and show different warehouse
   sizes by wave. Loading has a status label, and long query errors put recovery

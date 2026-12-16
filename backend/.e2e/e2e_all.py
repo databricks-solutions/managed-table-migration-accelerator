@@ -19,6 +19,7 @@ that can't run is a WARN, never a false FAIL); gated mutation (L2 mutates ONLY u
 non-zero exit ONLY on a HARD failure.
 
 Usage (never auto-selects a profile — always pass one):
+  python .e2e/e2e_all.py pilot --help    # isolated one-table path; never calls L1/L2
   python .e2e/e2e_all.py --profile <profile>                 # read-mostly (L2 dry-run)
   python .e2e/e2e_all.py --profile <p> --through L3                              # L0..L3 only
   python .e2e/e2e_all.py --profile <p> --skip L4                                 # headless (no UI auth)
@@ -61,6 +62,11 @@ def _run_step(step: dict, env: dict) -> dict:
 
 
 def main() -> int:
+    if sys.argv[1:2] == ["pilot"]:
+        # Separate parser: a rejected pilot never falls through to estate population.
+        from e2e_aws_pilot import main as pilot
+        return pilot(sys.argv[2:])
+
     ap = argparse.ArgumentParser(description="e2e conductor — chain L0→L5 with one rollup.")
     ap.add_argument("--profile", required=True,
                     help="Databricks CLI profile (required — never auto-selected).")

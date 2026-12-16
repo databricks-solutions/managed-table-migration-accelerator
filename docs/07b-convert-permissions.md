@@ -69,8 +69,9 @@ and who can run each statement. The app offers the same script to copy or downlo
 and rows are **never deleted**. Each Authorize grant is one `GRANT` row (`securable_type`,
 `securable_name`, `privilege`, `grantee`) with two flags:
 
-- `added=true`: Authorize ran it, so cleanup revokes it;
-- `prior_held=true`: the identity already held it, so it is never revoked.
+- `added=true`: Authorize ran it; cleanup can consider revoking it;
+- `prior_held`: only an explicit `false` can qualify. Existing or unknown prior
+  access is never revoked.
 
 `LEASE_OWNERSHIP` (PRE_CONVERT, blocking) pairs with `RESTORE_OWNERSHIP` (POST_CONVERT). The pair
 is generated from `SELF_AUTHORIZABLE` and `NEEDS_GRANT` verdicts, and the restore half (the
@@ -86,7 +87,7 @@ flowchart LR
   convert --> window["Validate, unfreeze,<br/>14-day rollback window<br/>grants still held"]
   window -. "rollback (06)" .-> rolled["ROLLED_BACK"]
   window --> cleaned["CLEANED<br/>after day 14"]
-  rolled --> revoke["Cleanup (07)<br/>revoke only added=true,<br/>verify, ledger to REVOKED"]
+  rolled --> revoke["Cleanup (07) with confirm_execute<br/>check dependencies and added grants,<br/>verify, ledger to REVOKED"]
   cleaned --> revoke
 ```
 
@@ -94,15 +95,20 @@ The freeze bracket restores at `05b`, right after validate. The added grants do 
 held through convert, validate, and the entire 14-day rollback window, because an in-window
 rollback (`UNSET MANAGED`) needs the same permission.
 
-So the revoke runs at cleanup (`job_07_post_convert_cleanup`), once a table is `CLEANED` or
-`ROLLED_BACK`. It revokes only `added=true` grants, in undo order (table data privileges, table
-`MANAGE`, schema, catalog). A schema or catalog grant shared by several tables is revoked once,
-only after every table that recorded it is done, so a sibling still converting keeps its access.
-Each revoke is audited first and verified with `SHOW GRANTS` before the ledger flips to
-`REVOKED`. The rollback and cleanup flow is in [Rollback and cleanup](./09-rollback-and-cleanup.md).
+At [cleanup](./09-rollback-and-cleanup.md), `confirm_execute=true` authorizes
+revocation; `confirm_vacuum` does not. Only proven `added=true`, `prior_held=false`
+grants qualify. The job checks dependencies **before** narrowing to the selected
+table or `max_tables` budget. Every affected table must be in scope, unclaimed
+and `CLEANED` or `ROLLED_BACK`, even a sibling with no grant row of its own.
+A single-table run cannot split a shared schema or catalog grant. Missing or
+conflicting evidence holds it back. Each revoke is audited first and verified
+with `SHOW GRANTS` before the ledger flips to `REVOKED`.
 
-Tables leased under the older ownership model (`LEASE` rows, status `LEASED`) are still
-restored to their recorded `prior_owner` at cleanup. No new lease is ever taken.
+**Legacy leases require manual review.** A `LEASED` row records owners but
+not the immutable UC table ID. A replacement can have the same name and owner.
+Verify the original object and intended owner independently. `07` never transfers
+ownership and leaves the lease and its `RESTORE_OWNERSHIP` action open, even
+if it revoked a grant for the same table.
 
 ## Convert rights granted at install
 
@@ -117,11 +123,16 @@ plan as the read access ([Installation](./00-installation.md#what-the-installer-
 
 Each is recorded as an `INSTALL|…` row in `ownership_ledger` (`added`, or `prior_held` when the
 identity already held it). The jobs' identity cannot revoke its own `MANAGE`, so cleanup does not
-revoke these rows. Once every table in the schema is `CLEANED` or `ROLLED_BACK`, cleanup marks the
-row `HANDBACK_READY` and opens a **Hand back convert rights** item on the runbook, with the exact
-`REVOKE`. A person hands it back from any front door (`action=revoke_convert`, the runbook's **Hand
-back**, or `mtm_hand_back_convert_rights`). A schema with a table inside its 14-day window is
-refused, and a grant the tool did not add is never revoked.
+revoke these rows. When the complete grant scope fits the same cleanup budget
+and meets the terminal-state checks above, `07` can mark a row `HANDBACK_READY`
+and open a **Hand back convert rights** item even with both approvals off.
+The item is a reminder, not permission to revoke. A person separately reviews
+the plan (`action=revoke_convert`, the runbook's **Hand back**, or
+`mtm_hand_back_convert_rights`). That path rechecks the grant history and all
+covered schemas, including for catalog grants. Neither a named scope nor an old
+ready flag overrides missing evidence or an active claim.
+The installer records the revoke in the audit and ledger. Only a later `07`
+covering the whole grant can close its reminder after rechecking that evidence.
 
 ![The runbook row Hand back convert rights on a schema, with its REVOKE and its Hand back button](images/install/app/runbook-handback.png)
 

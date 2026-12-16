@@ -10,6 +10,8 @@ WARN/INFO are advisory and still allow VALIDATED.
 
 from __future__ import annotations
 
+import json
+from datetime import datetime, timezone
 from typing import Iterable, Optional
 
 from . import audit as _audit
@@ -156,17 +158,86 @@ def compat_status(
     return WARN, "Compatibility Mode enabled but no version yet; run REFRESH TABLE ... SYNC UNIFORM"
 
 
-def finalize_validation(results: list[dict]) -> tuple[str, bool]:
-    """Return (state, validation_failed). Any FAIL keeps the table at CONVERTED."""
+def validation_snapshot(table, proofs):
+    """Never borrow an unrelated STARTED row, even when a name was reused."""
+    name = table["full_name"]
+    if table["state"] == _audit.STATE_CONVERTED_EXTERNAL:
+        return None  # no tooling snapshot, conversion deadline or restart boundary
+    proof = proofs.get(name)
+    if (table["state"] != _audit.STATE_CONVERTED or not proof or proof.get("full_name") != name
+            or any(not proof.get(k) or table.get(k, proof[k]) != proof[k]
+                   for k in ("conversion_cycle_id", "uc_table_id"))):
+        raise RuntimeError(f"Cannot prove current conversion for {name}; inspect before validation")
+    return proof
+
+
+def finalize_validation(results: list[dict], state=_audit.STATE_CONVERTED) -> tuple[str, bool]:
+    """A failed validation never turns an external observation into our conversion."""
+    if state not in (_audit.STATE_CONVERTED, _audit.STATE_CONVERTED_EXTERNAL):
+        raise ValueError("Expected a converted validation target")
     failed = any(r.get("status") == FAIL for r in results)
     if failed:
-        return _audit.STATE_CONVERTED, True
+        return state, True
     return _audit.STATE_VALIDATED, False
 
 
+def receipt_items(operation_id: str, proofs: dict, checks: list[dict], updates: list[dict]) -> list[dict]:
+    """Bind accepted checks to the validation owner and each table's source cycle."""
+    grouped = {u["full_name"]: [] for u in updates}
+    for check in checks:
+        grouped[check["full_name"]].append(check)
+    items = []
+    for update in updates:
+        name = update["full_name"]
+        rows = grouped[name]
+        # Even a negative result must carry all eight checks. The receipt
+        # writer verifies their numbers, names, statuses and table bindings.
+        if len(rows) != 8 or finalize_validation(rows) != (update["state"], update["validation_failed"]):
+            raise ValueError(f"Incomplete or inconsistent validation evidence for {name}")
+        items.append({
+            "key": name, "full_name": name, "operation_id": operation_id,
+            "conversion_cycle_id": proofs[name]["conversion_cycle_id"],
+            "outcome": "FAILED" if update["validation_failed"] else "SUCCEEDED", "checks": rows,
+        })
+    return items
+
+
 # --------------------------------------------------------------------------- #
-# Thin Spark read edges (no mutation)
+# Thin edges
 # --------------------------------------------------------------------------- #
+
+def read_validation_cycles(spark, catalog, schema, workspace, targets):
+    from . import cycles
+
+    names = [t["full_name"] for t in targets if t["state"] != _audit.STATE_CONVERTED_EXTERNAL]
+    proofs = cycles.read_cycles(spark, catalog, schema, names) if names else {}
+    selected = {}
+    for target in targets:
+        name = target["full_name"]
+        proof = validation_snapshot(target, proofs)
+        if proof is not None:
+            cycles.require_live(workspace, name, proof, "MANAGED")
+            selected[name] = dict(proof)
+    return selected
+
+
+def record_validation_cycles(op, proofs):
+    """Bind the validation operation (checks, refresh and verdict) to each proven snapshot."""
+    if not proofs:
+        return
+    op.verify_targets(proofs)
+    now = datetime.now(timezone.utc)
+    _audit.append_audit_rows(op.spark, op.catalog, op.schema, [
+        _audit.build_audit_row(
+            full_name=name, action=_audit.ACTION_VALIDATE, phase=_audit.PHASE_STARTED,
+            operation_id=op.operation_id, operator=op.operator, created_at=now, start_time=now,
+            plan_run_id=p["plan_run_id"], wave_id=p["wave_id"],
+            conversion_cycle_id=p["conversion_cycle_id"], uc_table_id=p["uc_table_id"],
+            detail=json.dumps({"stage": "validate", "kind": "conversion_cycle",
+                               "conversion_operation_id": p["operation_id"]}))
+        for name, p in proofs.items()
+    ])
+
 
 def current_detail(spark, full_name_bt: str) -> dict:
     try:

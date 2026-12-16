@@ -312,3 +312,16 @@ def test_plan_reconcile_clean_estate_is_noop():
     assert out["manifest_updates"] == []
     assert out["audit_intents"] == []
     assert out["restart_full_names"] == []
+
+
+def test_claims_and_interrupted_states_are_inert_even_with_positive_live_evidence():
+    for state in ("CONVERTING", "ROLLING_BACK"):
+        assert _cls(state, "MANAGED", True) == rc.RECONCILE_NONE
+        assert _cls(state, None, False, proven=True) == rc.RECONCILE_NONE
+    rows = [
+        dict(_diff("c.s.a", "DRY_RUN_OK", "MANAGED", True, streaming=True), operation_id="convert:a"),
+        dict(_diff("c.s.b", "VALIDATED", "EXTERNAL", True), operation_id="rollback:b"),
+        dict(_diff("c.s.c", "BLOCKED", None, False, proven=True), operation_id="profile:c"),
+    ]
+    plan = _plan(rows)
+    assert plan["manifest_updates"] == plan["audit_intents"] == plan["restart_full_names"] == []

@@ -53,6 +53,8 @@ def test_every_migrated_state_is_refused():
 def test_notebook_filters_before_any_check_or_write():
     src = NOTEBOOK.read_text()
     guard = src.index("elig.dry_run_may_restate(")
-    assert guard < src.index("for r in candidates:")
-    assert guard < src.index("mf.merge_manifest_columns(")
+    assert src.index("_eligible_rows = candidates_df.collect()") < guard < src.index("lc.claim(")
+    assert src.index("lc.claim(") < src.index("op.verify()") < src.index("authz.refresh_authority(")
+    assert src.index("authz.refresh_authority(") < src.index("for r in candidates:") < src.index("cp.publish(")
+    assert "mf.merge_manifest_columns(" not in src
     assert '"skipped": tm.size(skipped_by_state)' in src

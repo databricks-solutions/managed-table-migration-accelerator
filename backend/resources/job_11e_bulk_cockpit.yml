@@ -17,9 +17,13 @@ resources:
           default: ""
         - name: batch_id
           default: ""
+        - name: expected_batch_digest
+          default: ""
         - name: action
           default: "show"
         - name: confirm_convert
+          default: "false"
+        - name: confirm_vacuum_window
           default: "false"
         - name: confirm_execute
           default: "false"
@@ -31,6 +35,9 @@ resources:
           default: ""
       tasks:
         - task_key: bulk_cockpit
+          # An ambiguous run_now response must not cause an automatic second launch.
+          max_retries: 0
+          disable_auto_optimization: true
           notebook_task:
             notebook_path: ../notebooks/11_bulk_cockpit.py
             base_parameters:
@@ -41,8 +48,10 @@ resources:
               bundle_target: ${bundle.target}
               plan_run_id: "{{job.parameters.plan_run_id}}"
               batch_id: "{{job.parameters.batch_id}}"
+              expected_batch_digest: "{{job.parameters.expected_batch_digest}}"
               action: "{{job.parameters.action}}"
               confirm_convert: "{{job.parameters.confirm_convert}}"
+              confirm_vacuum_window: "{{job.parameters.confirm_vacuum_window}}"
               confirm_execute: "{{job.parameters.confirm_execute}}"
               compat_location: "{{job.parameters.compat_location}}"
               compat_location_map: "{{job.parameters.compat_location_map}}"

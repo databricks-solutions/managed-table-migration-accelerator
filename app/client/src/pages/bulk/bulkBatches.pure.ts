@@ -1,19 +1,14 @@
 /**
  * Pure bulk-campaign readiness rollup + next-step recommendation (WS5.B B0).
  *
- * A faithful TypeScript port of the backend WS5.0 module `migration/parallelism.py`
- * (`batch_readiness`, `batch_finish_step`, `next_bulk_step`, `recommended_batch`), kept
- * behaviorally identical so the client-side Bulk Convert page and the `11_bulk_cockpit`
- * notebook agree table-for-table. This is the
- * READ side only: it reduces `wave_parallel_groups` rows joined to `wave_status` into one
- * rollup per parallel batch and derives the operator's next step. It never sequences or
- * mutates — the operator confirms and launches the returned step.
+ * The backend bulk_decisions view owns every decision including the recommendation.
+ * This adapter validates that the complete publication arrived and sums display
+ * metrics. No fallback to a browser decision or to the separately cached ledger.
  *
  * No React/AppKit/network/clock — plain data in, plain data out.
  */
 
 import { preconvertReaderWarning } from '../../lib/compatOpenApis.pure';
-import { waveFinishStep, type FinishKind } from '../../lib/finishScope.pure';
 import { unverifiedLeaseText } from '../../lib/leaseNote.pure';
 
 /** A raw cell from a SQL query row: values arrive loosely typed and must be coerced. */
@@ -24,6 +19,21 @@ type Cell = string | number | boolean | null | undefined;
  * query layer, so they are typed as `Cell` and coerced with the `_i` int helper on read.
  */
 export interface BulkGroupRow {
+  plan_wave_count?: Cell;
+  group_count?: Cell;
+  batch_decision_version?: Cell;
+  batch_as_of?: Cell;
+  batch_disposition?: Cell;
+  batch_next_step?: Cell;
+  batch_rollup?: Cell;
+  batch_remaining_reasons?: Cell;
+  batch_plan_finished?: Cell;
+  batch_evidence_complete?: Cell;
+  batch_recommended?: Cell;
+  batch_explicit_start?: Cell;
+  batch_started?: Cell;
+  batch_all_validated?: Cell;
+  batch_open_freeze?: Cell;
   plan_run_id: string | null;
   wave_id: string;
   wave_order: Cell;
@@ -33,6 +43,7 @@ export interface BulkGroupRow {
   batch_order: Cell;
   parallel_degree: Cell;
   blocked_from_parallel: Cell;
+  conflict_reason?: string | null;
   table_count: Cell;
   size_bytes: Cell;
   est_copy_min: Cell;
@@ -68,6 +79,9 @@ export interface WaveStatusRow {
   converted_external?: Cell;
   /** Tables rolled back through 06 (EXTERNAL again); they need a fresh 03 dry run. */
   rolled_back?: Cell;
+  blocked?: Cell;
+  dropped?: Cell;
+  deferred_post_convert?: Cell;
   open_post_convert_holding?: Cell;
   open_reshare?: Cell;
   open_compat?: Cell;
@@ -82,6 +96,16 @@ export interface WaveStatusRow {
 
 /** One rollup per parallel batch. Field names mirror the backend dict (snake_case). */
 export interface BatchRollup {
+  disposition?: 'ACTIVE' | 'REVIEW' | 'UNKNOWN' | 'FINISHED';
+  evidence_complete?: boolean;
+  plan_finished?: boolean;
+  remaining_reasons?: string;
+  as_of?: string | null;
+  recommended?: boolean;
+  next_step?: PublishedStep | null;
+  deferred_post_convert?: number;
+  /** Observed counts stay visible even when a different action is authorized. */
+  observed?: { freeze: number; lease: number; permissions: number; converted: number };
   plan_run_id: string | null;
   batch_id: string;
   batch_order: number;
@@ -114,7 +138,7 @@ export interface BatchRollup {
   open_freeze: number;
   /** Any member has begun converting (or finished). */
   started: boolean;
-  /** Started, no BLOCKED member, and a member still has DRY_RUN_OK/CONVERTING tables. */
+  /** Only remaining DRY_RUN_OK work. Interrupted CONVERTING is never an automatic resume. */
   resume_convert: boolean;
   /** Earliest finish step any member owes (only once every member is validated). */
   finish_step: BulkStepValue | null;
@@ -162,11 +186,12 @@ export const BulkStep = {
   DONE: 'bulk_done',
 } as const;
 
-export type BulkStepValue = (typeof BulkStep)[keyof typeof BulkStep];
+export type PublishedStep = (typeof BulkStep)[keyof typeof BulkStep];
+// The existing stepper requires a string key. A review marker matches no
+// step or button. The actual decision remains null in both adapters.
+export type BulkStepValue = PublishedStep | `review:${string}`;
 
 const READY = 'READY';
-const DONE = 'DONE';
-const BLOCKED = 'BLOCKED';
 
 /** The one-wave finish order, applied to the whole batch (backend `BULK_FINISH_ORDER`). */
 export const BULK_FINISH_ORDER: readonly BulkStepValue[] = [
@@ -176,20 +201,12 @@ export const BULK_FINISH_ORDER: readonly BulkStepValue[] = [
   BulkStep.OPTIMIZE,
 ];
 
-const FINISH_TO_BULK: Record<FinishKind, BulkStepValue> = {
-  unfreeze: BulkStep.UNFREEZE,
-  reshare: BulkStep.RESHARE,
-  compat: BulkStep.COMPAT,
-  optimize: BulkStep.OPTIMIZE,
-};
-
 const VERDICT_UNKNOWN = 'UNKNOWN';
 
 /**
  * Writer schedule-safety verdict rank — a byte-for-byte mirror of the backend
- * `job_schedule._VERDICT_RANK` (the single source of truth): most-restrictive first, so the
- * MIN-rank member verdict governs a batch and the SAFEST (max-rank) sorts first for the
- * recommendation. Any unknown/absent verdict coalesces to UNKNOWN, never a fabricated SAFE_NOW.
+ * `job_schedule._VERDICT_RANK` for the displayed worst member. Only the published
+ * decision selects a winner. Missing verdicts display as UNKNOWN.
  */
 const VERDICT_RANK: Record<string, number> = {
   MUST_STOP: 0,
@@ -197,45 +214,6 @@ const VERDICT_RANK: Record<string, number> = {
   UNKNOWN: 2,
   SAFE_NOW: 3,
 };
-
-/**
- * Recommendation tier rank — a mirror of the backend `parallelism._DEFAULT_TIER_RANK`. Batch
- * order already encodes this tier sequence (pilot → normal → streaming → compat → share →
- * final_large); it is re-derived here so the schedule-safety tiebreak stays WITHIN a tier and a
- * schedule-safe batch can never jump a risk tier.
- */
-const TIER_RANK: Record<string, number> = {
-  pilot: 0,
-  normal: 1,
-  streaming: 2,
-  compat: 3,
-  share: 4,
-  final_large: 5,
-};
-
-/**
- * The batch's ascending recommendation sort key for schedule safety, mirroring the backend
- * `job_schedule.schedule_safety_sort_key`. Primary: `-VERDICT_RANK` so SAFE_NOW (3 → -3) sorts
- * before UNKNOWN (-2), WARN_WINDOW (-1), MUST_STOP (0, last). Secondary: a LATER or absent next
- * fire is safer, so `null` → -Infinity (first), else `-fireEpochSeconds` (later fire → smaller →
- * first). Always applied AFTER the tier key in the caller so risk tiers/streaming isolation win.
- */
-function scheduleSafetySortKey(
-  verdict: string | null | undefined,
-  nextScheduledWriteAt: string | null | undefined,
-): [number, number] {
-  const rank = VERDICT_RANK[(verdict ?? VERDICT_UNKNOWN).trim().toUpperCase()] ?? VERDICT_RANK[VERDICT_UNKNOWN];
-  let secondary: number;
-  if (nextScheduledWriteAt == null) {
-    secondary = Number.NEGATIVE_INFINITY;
-  } else {
-    const ms = Date.parse(nextScheduledWriteAt);
-    // An unparseable timestamp is treated as "no known fire" (safest), matching the Python
-    // None branch rather than fabricating an ordering from NaN.
-    secondary = Number.isNaN(ms) ? Number.NEGATIVE_INFINITY : -(ms / 1000);
-  }
-  return [-rank, secondary];
-}
 
 /** Roll member verdicts to the worst (MIN-rank) and the earliest scheduled fire (MIN). */
 function waveScheduleSafety(
@@ -246,7 +224,8 @@ function waveScheduleSafety(
   let earliest: string | null = null;
   let earliestMs = Number.POSITIVE_INFINITY;
   for (const m of members) {
-    const v = (m.verdict ?? VERDICT_UNKNOWN).trim().toUpperCase();
+    const raw = String(m.verdict ?? VERDICT_UNKNOWN).trim().toUpperCase();
+    const v = typeof VERDICT_RANK[raw] === 'number' ? raw : VERDICT_UNKNOWN;
     const rank = VERDICT_RANK[v] ?? VERDICT_RANK[VERDICT_UNKNOWN];
     if (worstRank === null || rank < worstRank) {
       worstRank = rank;
@@ -272,7 +251,7 @@ function _i(v: Cell): number {
   if (v === null || v === undefined) return 0;
   if (typeof v === 'boolean') return v ? 1 : 0;
   if (typeof v === 'number') return Number.isFinite(v) ? Math.trunc(v) : 0;
-  const t = v.trim();
+  const t = String(v).trim();
   return /^[+-]?\d+$/.test(t) ? parseInt(t, 10) : 0;
 }
 
@@ -333,11 +312,6 @@ function joinKey(planRunId: string | null | undefined, waveId: string | null | u
   return JSON.stringify([planRunId ?? null, waveId ?? null]);
 }
 
-/** Backend `conductor.wave_started`. */
-function waveStarted(s: WaveStatusRow): boolean {
-  return _i(s.converting) + _i(s.converted) + _i(s.validated) + _i(s.cleaned) + _i(s.converted_external) > 0;
-}
-
 /** Backend `parallelism._member_to_convert`: READY, or DRY_RUN_OK/CONVERTING rows left. */
 function memberToConvert(s: WaveStatusRow): boolean {
   return String(s.wave_state ?? '') === READY || _i(s.dry_run_ok) + _i(s.converting) > 0;
@@ -355,37 +329,75 @@ function preConvertSplit(s: WaveStatusRow | undefined): [number, number] {
   return [_i(auto) + _i(manual), Math.max(0, pre - _i(auto) - _i(manual))];
 }
 
-/**
- * The earliest finish step any member owes, or null — backend `parallelism.batch_finish_step`.
- * Each member goes through the one-wave `waveFinishStep` (AWAITING_ACTIONS + fully migrated
- * only); an open freeze always owes the unfreeze.
- */
-export function batchFinishStep(memberRows: WaveStatusRow[], openFreeze: Cell = 0): BulkStepValue | null {
-  const owed = new Set<BulkStepValue>();
-  if (_i(openFreeze) > 0) owed.add(BulkStep.UNFREEZE);
-  for (const s of memberRows) {
-    const kind = waveFinishStep({
-      wave_state: s.wave_state,
-      fully_migrated: _b(s.fully_migrated),
-      open_post_convert_holding: s.open_post_convert_holding == null ? null : _i(s.open_post_convert_holding),
-      open_post_convert: _i(s.open_post_convert),
-      open_reshare: _i(s.open_reshare),
-      open_compat: _i(s.open_compat),
-      optimize_pending: _b(s.optimize_pending),
-    });
-    if (kind) owed.add(FINISH_TO_BULK[kind]);
+const decisionFields = [
+  'batch_order', 'bucket', 'batch_rollup', 'batch_next_step', 'batch_disposition',
+  'batch_remaining_reasons', 'batch_evidence_complete', 'batch_plan_finished', 'batch_started',
+  'batch_recommended', 'batch_explicit_start', 'batch_open_freeze', 'batch_all_validated',
+] as const;
+
+const counts = [
+  'total_tables', 'dry_run_ok', 'converting', 'converted', 'validated', 'cleaned', 'converted_external',
+  'rolled_back', 'blocked', 'dropped', 'deferred_post_convert', 'open_pre_convert', 'open_pre_convert_auto',
+  'open_pre_convert_manual', 'open_pre_convert_lease_unverified', 'open_post_convert', 'open_post_convert_holding',
+  'open_reshare', 'open_compat', 'open_blocking', 'open_lease', 'readers_undecided', 'readers_fgac_required',
+] as const;
+const nonnegative = (v: Cell) => (typeof v === 'number' || (typeof v === 'string' && /^(0|[1-9]\d*)$/.test(v)))
+  && Number.isSafeInteger(Number(v)) && Number(v) >= 0;
+const flag = (v: Cell) => typeof v === 'boolean' || v === 'true' || v === 'false';
+const id = (v: Cell) => typeof v === 'string' && /^[^\s,;]+$/.test(v);
+const streaming = (g: BulkGroupRow) => g.bucket === 'streaming' || String(g.conflict_reason).includes('streaming_isolated');
+const stepCell = (v: Cell): v is PublishedStep => Object.values(BulkStep).some((step) => step === v);
+
+function validPublication(rows: BulkGroupRow[], status: Map<string, WaveStatusRow>, focus?: string): boolean {
+  if (!rows.length || rows.length !== status.size || new Set(rows.map((g) => g.wave_id)).size !== rows.length) return false;
+  const first = rows[0];
+  const selected = !!focus && rows.every((r) => r.batch_id === focus);
+  const byBatch = new Map<string, BulkGroupRow>();
+  const sizes = new Map<string, number>();
+  for (const g of rows) {
+    const s = status.get(joinKey(g.plan_run_id, g.wave_id));
+    const head = byBatch.get(g.batch_id);
+    const step = g.batch_next_step;
+    if (!s || !id(g.plan_run_id) || !id(g.batch_id) || !id(g.wave_id)
+      || typeof g.group_key !== 'string' || !dryRunFilters(g.group_key)
+      || !['normal','pilot','streaming','share','compat','final_large'].includes(String(g.bucket))
+      || g.plan_run_id !== first.plan_run_id || g.batch_decision_version !== 'bulk-v1'
+      || typeof g.batch_as_of !== 'string' || !/^\d{4}-\d\d-\d\d[T ]\d\d:\d\d:/.test(g.batch_as_of)
+      || g.batch_as_of !== first.batch_as_of || Number.isNaN(Date.parse(g.batch_as_of))
+      || ![g.group_count, g.plan_wave_count, g.table_count, g.parallel_degree, g.batch_order, g.wave_order, g.batch_open_freeze].every(nonnegative)
+      || _i(g.group_count) !== _i(g.plan_wave_count) || _i(g.group_count) !== _i(first.group_count)
+      || (selected ? _i(g.group_count) < rows.length : _i(g.group_count) !== rows.length)
+      || !counts.every((k) => nonnegative(s[k])) || _i(g.table_count) !== _i(s.total_tables) + _i(s.dropped)
+      || _i(g.table_count) === 0 || _i(s.open_pre_convert_auto) + _i(s.open_pre_convert_manual)
+        + _i(s.open_pre_convert_lease_unverified) > _i(s.open_pre_convert)
+      || _i(s.open_compat) + _i(s.open_reshare) > _i(s.open_post_convert_holding)
+      || _i(s.open_post_convert_holding) > _i(s.open_post_convert)
+      || ![g.blocked_from_parallel, g.batch_started, g.batch_explicit_start, g.batch_all_validated, g.batch_recommended,
+        g.batch_plan_finished, g.batch_evidence_complete, s.fully_migrated, s.optimize_pending].every(flag)
+      || _b(g.blocked_from_parallel) !== (_i(g.parallel_degree) === 1)
+      || (streaming(g) && _i(g.parallel_degree) !== 1)
+      || !['READY','DONE','BLOCKED','ROLLED_BACK','IN_PROGRESS','AWAITING_ACTIONS','PLANNED'].includes(String(s.wave_state))
+      || !['READY','DONE','BLOCKED','ROLLED_BACK','IN_PROGRESS','AWAITING_ACTIONS'].includes(String(g.batch_rollup))
+      || typeof g.batch_remaining_reasons !== 'string'
+      || (head && decisionFields.some((key) => g[key] !== head[key]))
+      || (step !== null && (!stepCell(step) || !_b(g.batch_evidence_complete) || _i(s.converting) > 0 || g.batch_rollup === 'BLOCKED'))
+      || (_b(g.batch_recommended) && (g.batch_disposition !== 'ACTIVE' || _b(g.batch_explicit_start)))
+      || _b(g.batch_plan_finished) !== (step === BulkStep.DONE) || (g.batch_rollup === 'DONE') !== (step === BulkStep.DONE)
+      || (step === BulkStep.DONE && (!_b(g.batch_all_validated) || _i(g.batch_open_freeze) > 0
+        || _i(s.total_tables) !== _i(s.validated) + _i(s.cleaned) + _i(s.converted_external)
+        || _i(s.open_post_convert_holding) > 0 || _b(s.optimize_pending)))
+      || (streaming(g) && (step === BulkStep.CONVERT || step === BulkStep.FREEZE || step === BulkStep.LEASE)
+        && !_b(g.batch_explicit_start))
+      || !(step === null ? ['REVIEW', 'UNKNOWN'].includes(String(g.batch_disposition))
+        : g.batch_disposition === (step === BulkStep.DONE ? 'FINISHED' : step === BulkStep.DRY_RUN ? 'REVIEW' : 'ACTIVE'))
+    ) return false;
+    byBatch.set(g.batch_id, g);
+    sizes.set(g.batch_id, (sizes.get(g.batch_id) ?? 0) + 1);
   }
-  return BULK_FINISH_ORDER.find((st) => owed.has(st)) ?? null;
+  return rows.every((r) => sizes.get(r.batch_id) === _i(r.parallel_degree))
+    && [...byBatch.values()].filter((g) => _b(g.batch_recommended)).length <= 1;
 }
 
-/**
- * One rollup row per `batch_id` (parallel batches only; `blocked_from_parallel` excluded).
- *
- * Joins each group row to its `wave_status` row on `(plan_run_id, wave_id)` and aggregates
- * per batch. A missing wave_status row coalesces to an empty PLANNED-style state (no queue ==
- * not ready); a missing `open_freeze` entry coalesces to 0. Deterministic; sorted by
- * `(batch_order, batch_id)`.
- */
 /**
  * Backend `parallelism.dry_run_filters`: `[catalog_filter, schema_filter]` for one wave's group
  * key — a schema for `catalog.schema`, the catalog (`*`) for a catalog-grain key, and null for a
@@ -403,17 +415,19 @@ export function dryRunFilters(groupKey: string | null | undefined): [string, str
 export function batchReadiness(
   groupRows: BulkGroupRow[],
   waveStatusRows: WaveStatusRow[],
-  openFreezeByBatch?: Record<string, number>,
+  _openFreezeByBatch?: Record<string, number>,
+  focus?: string,
 ): BatchRollup[] {
-  const freezeMap = openFreezeByBatch ?? {};
   const statusByKey = new Map<string, WaveStatusRow>();
   for (const s of waveStatusRows) {
     statusByKey.set(joinKey(s.plan_run_id, s.wave_id), s);
   }
 
+  const complete = groupRows.length === waveStatusRows.length && validPublication(groupRows, statusByKey, focus);
   const batches = new Map<string, BulkGroupRow[]>();
   for (const g of groupRows) {
-    if (g.blocked_from_parallel) continue;
+    if (_b(g.blocked_from_parallel) && (!streaming(g) ||
+      (_b(g.batch_explicit_start) && g.batch_id !== focus))) continue;
     const list = batches.get(g.batch_id);
     if (list) list.push(g);
     else batches.set(g.batch_id, [g]);
@@ -426,9 +440,8 @@ export function batchReadiness(
     );
     const head = members[0];
 
-    const memberRows: WaveStatusRow[] = [];
     const memberStates: string[] = [];
-    const memberValidated: boolean[] = [];
+    let deferred = 0;
     let openPre = 0;
     let openPost = 0;
     let openBlocking = 0;
@@ -455,9 +468,8 @@ export function batchReadiness(
       estCopyMin += _f(g.est_copy_min);
       maxDowntimeMin = Math.max(maxDowntimeMin, _f(g.max_downtime_min));
       const s = statusByKey.get(joinKey(g.plan_run_id, g.wave_id));
-      if (s) memberRows.push(s);
       memberStates.push(String(s?.wave_state ?? ''));
-      memberValidated.push(String(s?.wave_state ?? '') === DONE || _b(s?.fully_migrated));
+      deferred += _i(s?.deferred_post_convert);
       const pre = _i(s?.open_pre_convert);
       openPre += pre;
       openPost += _i(s?.open_post_convert);
@@ -494,27 +506,19 @@ export function batchReadiness(
 
     const readyCount = memberStates.filter((st) => st === READY).length;
     const totalCount = members.length;
-    const convertReady = totalCount > 0 && memberStates.every((st) => st === READY);
-    const allValidated = totalCount > 0 && memberValidated.every(Boolean);
-    const openFreeze = _i(freezeMap[batchId] ?? 0);
-    const anyBlocked = memberStates.some((st) => st === BLOCKED);
-    const started = memberRows.some(waveStarted);
-    const resumeConvert =
-      started && !anyBlocked && memberRows.some((s) => _i(s.dry_run_ok) + _i(s.converting) > 0);
-    const finishStep = allValidated ? batchFinishStep(memberRows, openFreeze) : null;
-
-    let rollupState: BatchRollupState;
-    if (anyBlocked) rollupState = 'BLOCKED';
-    else if (rolledBackWaveIds.length > 0) rollupState = 'ROLLED_BACK';
-    else if (openPre > 0) rollupState = 'AWAITING_ACTIONS';
-    // A finish step is still owed: never show DONE beside paused compaction or an un-re-shared table.
-    else if (allValidated && finishStep) rollupState = 'AWAITING_ACTIONS';
-    else if (allValidated) rollupState = 'DONE';
-    else if (convertReady) rollupState = 'READY';
-    else rollupState = 'IN_PROGRESS';
+    const step = complete && stepCell(head.batch_next_step) ? head.batch_next_step : null;
+    const started = complete && _b(head.batch_started);
 
     out.push({
       plan_run_id: head.plan_run_id,
+      next_step: step,
+      disposition: complete ? head.batch_disposition as BatchRollup['disposition'] : 'UNKNOWN',
+      evidence_complete: complete && _b(head.batch_evidence_complete),
+      plan_finished: complete && _b(head.batch_plan_finished),
+      recommended: complete && _b(head.batch_recommended),
+      as_of: complete ? String(head.batch_as_of) : null,
+      remaining_reasons: complete ? String(head.batch_remaining_reasons) : 'Review incomplete or stale batch evidence.',
+      deferred_post_convert: deferred,
       batch_id: batchId,
       batch_order: _i(head.batch_order),
       parallel_degree: _i(head.parallel_degree),
@@ -524,85 +528,51 @@ export function batchReadiness(
       size_bytes: sizeBytes,
       est_copy_min: round2(estCopyMin),
       max_downtime_min: maxDowntimeMin,
-      ready_count: readyCount,
+      ready_count: complete ? readyCount : 0,
       total_count: totalCount,
       open_pre_convert: openPre,
-      open_pre_convert_freeze: openPreFreeze,
-      open_pre_convert_lease: openPreLease,
+      observed: { freeze: openPreFreeze, lease: openPreLease, permissions: openLeaseToConvert, converted: convertedUnvalidated },
+      // BatchCard's existing gates read these as actionable counts.
+      open_pre_convert_freeze: step === BulkStep.FREEZE ? openPreFreeze : 0,
+      open_pre_convert_lease: step === BulkStep.LEASE ? openPreLease : 0,
       open_pre_convert_lease_unverified: openLeaseUnverified,
       open_post_convert: openPost,
       open_blocking: openBlocking,
       open_lease: openLease,
-      open_lease_to_convert: openLeaseToConvert,
-      converted_unvalidated: convertedUnvalidated,
+      open_lease_to_convert: step === BulkStep.LEASE ? openLeaseToConvert : 0,
+      converted_unvalidated: step === BulkStep.VALIDATE ? convertedUnvalidated : 0,
       waves_need_freeze: wavesNeedFreeze,
-      convert_ready: convertReady,
-      all_validated: allValidated,
-      open_freeze: openFreeze,
+      convert_ready: step === BulkStep.CONVERT && !started,
+      all_validated: step !== null && _b(head.batch_all_validated),
+      open_freeze: complete ? _i(head.batch_open_freeze) : 0,
       started,
-      resume_convert: resumeConvert,
-      finish_step: finishStep,
+      resume_convert: step === BulkStep.CONVERT && started,
+      finish_step: step && BULK_FINISH_ORDER.includes(step) ? step : null,
       rolled_back_wave_ids: rolledBackWaveIds,
       rolled_back_tables: rolledBackTables,
-      dry_run_scopes: dryRunScopes,
+      dry_run_scopes: step === BulkStep.DRY_RUN ? dryRunScopes : [],
       readers_undecided: readersUndecided,
       readers_fgac_required: readersFgac,
       readers_attention: readersUndecided + readersFgac,
       batch_writer_verdict: sched.verdict,
       batch_next_scheduled_write_at: sched.nextAt,
-      rollup: rollupState,
+      rollup: complete ? head.batch_rollup as BatchRollupState : 'BLOCKED',
     });
   }
   out.sort((a, b) => a.batch_order - b.batch_order || cmpStr(a.batch_id, b.batch_id));
   return out;
 }
 
-/**
- * Order batch rollups for the single recommended next launch — a faithful mirror of the backend
- * `parallelism.order_batches_for_recommendation`. Risk tiers win first (the same sequence
- * `batch_order` encodes), so a schedule-safe normal batch never jumps ahead of a riskier pilot
- * batch. WITHIN a tier the schedule-SAFEST batch is recommended first via `scheduleSafetySortKey`
- * (applied AFTER the tier key); `batch_order` then `batch_id` are the final deterministic
- * tiebreak. Recommendation ORDER only — it never re-maps wave→batch membership.
- */
+/** Display the published winner first, preserving plan order otherwise. */
 export function orderBatchesForRecommendation(rollups: BatchRollup[]): BatchRollup[] {
-  return [...rollups].sort((a, b) => {
-    const tierA = TIER_RANK[a.bucket ?? ''] ?? 99;
-    const tierB = TIER_RANK[b.bucket ?? ''] ?? 99;
-    if (tierA !== tierB) return tierA - tierB;
-    const [ra, sa] = scheduleSafetySortKey(a.batch_writer_verdict, a.batch_next_scheduled_write_at);
-    const [rb, sb] = scheduleSafetySortKey(b.batch_writer_verdict, b.batch_next_scheduled_write_at);
-    if (ra !== rb) return ra - rb;
-    if (sa !== sb) return sa - sb;
-    return a.batch_order - b.batch_order || cmpStr(a.batch_id, b.batch_id);
-  });
+  const winner = recommendedBatch(rollups);
+  return winner ? [winner, ...rollups.filter((r) => r !== winner)] : [...rollups];
 }
 
-/**
- * The next-step recommendation for ONE `batchReadiness` rollup — backend `next_bulk_step`.
- * The one-wave journey applied to the batch: freeze → lease → convert (or resume) → validate →
- * unfreeze → re-share → Compat → optimize. Only `open_pre_convert_freeze` routes to the freeze: an
- * open LEASE_OWNERSHIP action also holds a wave in AWAITING_ACTIONS, but `03d` closes it, not the
- * freeze, so it routes to the lease. Manual-only holds still route to the freeze (no bulk actions
- * step; the operator attests them). A rollup without the split falls back to `open_pre_convert`.
- * A BLOCKED batch never leases or converts. A rolled-back member comes first: its tables are
- * EXTERNAL again and need the existing per-schema `03` dry run (`dry_run_scopes`). Never
- * auto-sequences.
- */
+/** Non-launching review marker for the fixed, non-null stepper interface. */
 export function nextBulkStep(batchRollup: BatchRollup): BulkStepValue {
-  if ((batchRollup.rolled_back_wave_ids ?? []).length > 0) return BulkStep.DRY_RUN;
-  const freeze = batchRollup.open_pre_convert_freeze ?? batchRollup.open_pre_convert;
-  if (_i(freeze) > 0) return BulkStep.FREEZE;
-  if (
-    batchRollup.rollup !== BLOCKED &&
-    (_i(batchRollup.open_lease_to_convert) > 0 || _i(batchRollup.open_pre_convert_lease) > 0)
-  ) {
-    return BulkStep.LEASE;
-  }
-  if (batchRollup.convert_ready || batchRollup.resume_convert) return BulkStep.CONVERT;
-  // batchFinishStep already owes the unfreeze whenever open_freeze > 0.
-  if (batchRollup.all_validated) return batchRollup.finish_step || BulkStep.DONE;
-  return BulkStep.VALIDATE;
+  return batchRollup.evidence_complete && batchRollup.next_step
+    ? batchRollup.next_step : `review:${batchRollup.disposition ?? 'UNKNOWN'}`;
 }
 
 /**
@@ -629,8 +599,11 @@ export function readerStepNote(batchRollup: BatchRollup): string | null {
   return preconvertReaderWarning(_i(batchRollup.readers_undecided), _i(batchRollup.readers_fgac_required)) || null;
 }
 
-/** Backend `parallelism.rolled_back_step_note`: which member(s) were rolled back, or null. */
+/** The existing card's note slot also carries non-launching reviews and advisory deferrals. */
 export function rolledBackStepNote(batchRollup: BatchRollup): string | null {
+  if (batchRollup.next_step === null) return batchRollup.remaining_reasons || 'Review the batch before advancing.';
+  if (batchRollup.plan_finished && batchRollup.deferred_post_convert)
+    return `Finished with ${batchRollup.deferred_post_convert} deferred advisory action(s).`;
   const ids = (batchRollup.rolled_back_wave_ids ?? []).map(String);
   if (ids.length === 0) return null;
   const one = ids.length === 1;
@@ -641,32 +614,9 @@ export function rolledBackStepNote(batchRollup: BatchRollup): string | null {
   );
 }
 
-/** Backend `parallelism._has_work_to_validate`: a member still has tables in state CONVERTED. */
-function hasWorkToValidate(batchRollup: BatchRollup): boolean {
-  return _i(batchRollup.converted_unvalidated) > 0;
-}
-
-/** Backend `parallelism._in_flight`. */
-function inFlight(batchRollup: BatchRollup): boolean {
-  if (!batchRollup.started || batchRollup.rollup === 'BLOCKED') return false;
-  const step = nextBulkStep(batchRollup);
-  // A rollback is a deliberate operator choice: it never holds the recommendation.
-  if (step === BulkStep.DONE || step === BulkStep.DRY_RUN) return false;
-  return step !== BulkStep.VALIDATE || hasWorkToValidate(batchRollup);
-}
-
-/**
- * The one batch to launch next — backend `parallelism.recommended_batch`. Finish the started
- * batch first: the lowest-ordered in-flight batch (started, not BLOCKED, and its next step is a
- * real step — freeze, lease, convert/resume, a finish step, or a validate with tables in state
- * CONVERTED to validate). A started batch whose step is a no-op validate, or the dry run a
- * rolled-back member owes, is not held, so it never hides a READY batch. Otherwise the first READY batch in `orderBatchesForRecommendation` order.
- * Recommendation only.
- */
+/** Display order never selects a substitute when the winner is absent. */
 export function recommendedBatch(rollups: BatchRollup[]): BatchRollup | null {
-  const inFlightBatches = rollups
-    .filter(inFlight)
-    .sort((a, b) => a.batch_order - b.batch_order || cmpStr(a.batch_id, b.batch_id));
-  if (inFlightBatches.length > 0) return inFlightBatches[0];
-  return orderBatchesForRecommendation(rollups).find((r) => r.rollup === READY) ?? null;
+  const selected = rollups.filter((r) => r.recommended === true);
+  const [r] = selected;
+  return selected.length === 1 && r.disposition === 'ACTIVE' && r.evidence_complete && r.next_step ? r : null;
 }

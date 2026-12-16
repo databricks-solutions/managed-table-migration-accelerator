@@ -324,17 +324,24 @@ def test_rollback_window():
     assert jo.rollback_window_outcome(now - 1 * DAY, now)[0] == jo.PASS
     assert jo.rollback_window_outcome(now - 13 * DAY, now)[0] == jo.WARN
     assert jo.rollback_window_outcome(now - 15 * DAY, now)[0] == jo.FAIL
-    assert jo.rollback_window_outcome(now - 14 * DAY, now)[0] == jo.FAIL  # boundary: zero left is past
+    assert jo.rollback_window_outcome(now - 14 * DAY, now)[0] == jo.FAIL
     assert jo.rollback_window_outcome(now - 14 * DAY + 1, now)[0] == jo.WARN
+    assert jo.rollback_window_outcome(now - 14 * DAY - 1, now)[0] == jo.FAIL
 
 
-def test_rollback_window_degrades_on_a_missing_or_seconds_convert_time():
+@pytest.mark.parametrize("bad_ms", [
+    None, 0, "", "0", "invalid", 1_789_000_000, 1_789_000_000_000.5, float("inf"), 10**20,
+])
+def test_rollback_window_requires_proven_epoch_milliseconds(bad_ms):
+    # The journey drivers proceed on WARN; only FAIL stops a rollback.
     now = 1_790_000_000_000
-    for missing in (None, 0, "", "0"):
-        verdict, msg = jo.rollback_window_outcome(missing, now)
-        assert verdict == jo.WARN and "no convert time" in msg
-    verdict, msg = jo.rollback_window_outcome(1_789_000_000, now)
-    assert verdict == jo.WARN and "seconds" in msg
+    assert jo.rollback_window_outcome(bad_ms, now)[0] == jo.FAIL
+    assert jo.rollback_window_outcome(now, bad_ms)[0] == jo.FAIL
+
+
+def test_rollback_window_refuses_future_conversion():
+    now = 1_790_000_000_000
+    assert jo.rollback_window_outcome(now + 1, now)[0] == jo.FAIL
 
 
 def test_rollback_outcome():

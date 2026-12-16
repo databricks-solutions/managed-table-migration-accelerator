@@ -101,15 +101,15 @@ export function convertPrechecks(p: PreflightLike | null | undefined): ConvertPr
         : 'Dry-run readiness could not be determined from the preflight.';
   const freezeDetail =
     freeze === 'pass'
-      ? 'Compaction paused and attributed streams/writers stopped.'
+      ? 'Recorded pauses for compaction, streams and writers: verified or not required. This is not live status.'
       : freeze === 'blocked'
-        ? 'Compaction or an attributed stream/writer is not yet frozen for this scope.'
+        ? 'A required pause was not verified. Inspect compaction, streams and writers in their workspaces.'
         : 'Freeze coverage could not be determined from the preflight.';
   const locationDetail =
     location === 'pass'
-      ? 'A managed storage location is configured for this scope.'
+      ? 'No location blocker was reported. This is not proof that managed storage is configured.'
       : location === 'blocked'
-        ? 'No managed storage location is configured for this scope.'
+        ? 'The managed storage location is missing or unresolved. Check configuration and access.'
         : 'Managed-location status could not be determined from the preflight.';
 
   const checks: Precheck[] = [

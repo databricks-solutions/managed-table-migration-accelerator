@@ -34,7 +34,8 @@ export function buildRunSummary(active: ActiveRunLike[], recent: RecentRunLike[]
       const scope = r.scope ? ` [${r.scope}]` : '';
       return `${r.alias}: ${r.result_state ?? 'UNKNOWN'}${scope}`;
     });
-    return `No migration jobs running. Most recent outcomes — ${parts.join(', ')}.`;
+    return `No migration jobs running. Recent Jobs states, not operation outcomes — ${parts.join(', ')}. ` +
+      'Use mtm_get_run_status with the exact alias and run_id for receipts.';
   }
   return 'No migration jobs are running and no recent completed runs were found for the selected stages.';
 }

@@ -4,8 +4,7 @@ This is the **trust surface** — anything the tooling can do, an operator can a
 It UNIONs, per ``catalog.schema`` (and wave), the exact statements from three sources:
 
 - open ``migration_actions`` — their generator-owned ``remediation_sql`` / ``remediation_api``,
-- ``freeze_ledger`` PLANNED/FROZEN ops — the exact freeze statement (and, when a restore is
-  warranted, the exact POST_CONVERT restore statement), from :mod:`executor`,
+- ``freeze_ledger`` — preview statements, verified freezes and inspection of unresolved effects,
 - dry-run / managed-location **blockers** carried on the manifest ``blockers`` CSV — with a
   precise remediation hint per known blocker code,
 - ACTIVE path-based redirect **opt-ins** on the manifest — a non-blocking POST_CONVERT note to
@@ -198,17 +197,71 @@ def entries_from_actions(action_rows: Iterable[dict]) -> list[dict]:
     return out
 
 
-def entries_from_ledger(ledger_rows: Iterable[dict]) -> list[dict]:
-    """Freeze (PRE) + restore (POST) statements from PLANNED/FROZEN ledger rows.
+_INSPECT = "Inspect the original intent and live workload before acting. Do not replay an uncertain operation."
+_RESTORE = "Check shared claims and restore through 05b using the original configuration."
+_LEGACY = "LEGACY_FROZEN"
+_UNKNOWN = "UNKNOWN"
 
-    A PLANNED (dry-run) or FROZEN row yields the exact freeze statement it would/did run;
-    the paired POST_CONVERT restore statement is emitted only when the ledger's recorded
-    prior state warrants acting (never blanket re-enable PO, etc.).
-    """
+
+def ledger_status(row: dict) -> str:
+    """Read-only display label. Never rewrite a legacy row or use its age as verification."""
+    status = row.get("status") or _UNKNOWN
+    if status == _ex.LEDGER_FROZEN:
+        if any(row.get(k) is None for k in ("verified_at", "resource_key", "operation_id")):
+            return _LEGACY
+        if not _ex.verified_freeze(row):
+            return _UNKNOWN
+    return status
+
+
+def _ledger_status_sql() -> str:
+    """Mirror stored proof in the app's freeze_ledger_open query; never infer live coverage."""
+    return """CASE
+    WHEN status <> 'FROZEN' THEN status
+    WHEN verified_at IS NULL OR resource_key IS NULL OR operation_id IS NULL THEN 'LEGACY_FROZEN'
+    WHEN dry_run = false AND trim(operation_id) = operation_id AND operation_id <> ''
+      AND trim(`catalog`) <> '' AND trim(`schema`) <> ''
+      AND instr(`catalog`, '.') = 0 AND instr(`schema`, '.') = 0
+      AND ((plan_run_id IS NULL AND wave_id IS NULL)
+        OR (trim(plan_run_id) <> '' AND trim(wave_id) <> ''))
+      AND (
+        (op_kind = 'DISABLE_PO' AND scope = 'SCHEMA' AND target_kind = 'NONE'
+          AND full_name IS NULL AND target_id IS NULL
+          AND ledger_key = 'DISABLE_PO|' || `catalog` || '.' || `schema` || '|-'
+          AND resource_key = to_json(array('PO', `catalog`, `schema`)))
+        OR (scope = 'TABLE' AND trim(target_id) <> '' AND target_id = trim(target_id)
+          AND instr(full_name, `catalog` || '.' || `schema` || '.') = 1
+          AND length(trim(full_name)) > length(`catalog`) + length(`schema`) + 2
+          AND instr(substr(full_name, length(`catalog`) + length(`schema`) + 3), '.') = 0
+          AND ledger_key = op_kind || '|' || full_name || '|' || target_id
+          AND try_cast(workspace AS BIGINT) > 0
+          AND cast(try_cast(workspace AS BIGINT) AS STRING) = workspace
+          AND resource_key = to_json(array(workspace, target_kind, target_id))
+          AND ((op_kind = 'STOP_PIPELINE' AND target_kind = 'PIPELINE')
+            OR (op_kind IN ('PAUSE_JOB','PAUSE_WRITER_JOB','STOP_STREAM_JOB') AND target_kind = 'JOB'
+              AND try_cast(target_id AS BIGINT) > 0 AND cast(try_cast(target_id AS BIGINT) AS STRING) = target_id)))
+      ) THEN 'FROZEN'
+    ELSE 'UNKNOWN'
+  END"""
+
+
+def entries_from_ledger(ledger_rows: Iterable[dict]) -> list[dict]:
+    """Only previews describe a fresh dispatch. Real work belongs to its original operation."""
     out: list[dict] = []
     for lr in ledger_rows or []:
-        status = (lr.get("status") or "").strip().upper()
-        if status not in (_ex.LEDGER_PLANNED, _ex.LEDGER_FROZEN):
+        status = ledger_status(lr)
+        if lr.get("status") in _ex._RESTORE_OBLIGATIONS:
+            post = status in (_ex.LEDGER_FROZEN, _ex.LEDGER_RESTORE_PENDING)
+            note = _RESTORE if status == _ex.LEDGER_FROZEN else _INSPECT
+            target = lr.get("target_id") or f"{lr.get('catalog')}.{lr.get('schema')}"
+            out.append(_entry(
+                phase=PHASE_POST_CONVERT if post else PHASE_PRE_CONVERT, blocking=not post,
+                scope=lr.get("scope"), catalog=lr.get("catalog"), schema=lr.get("schema"),
+                full_name=lr.get("full_name"), source_kind=SOURCE_FREEZE, item_kind=lr.get("op_kind"),
+                title=f"{status}: {lr.get('op_kind')}", statement=f"{target}: {note}", status=status,
+                plan_run_id=lr.get("plan_run_id"), wave_id=lr.get("wave_id")))
+            continue
+        if status != _ex.LEDGER_PLANNED:
             continue
         freeze_stmt = _ex.statement_text(_ex.op_statement(lr))
         if freeze_stmt:
@@ -399,9 +452,21 @@ def build_runbook(
 ) -> list[dict]:
     """The full, phase-ordered runbook from actions + freeze ledger + ownership ledger + blockers
     + path-based redirect opt-ins (pure)."""
-    entries: list[dict] = []
-    entries.extend(entries_from_actions(action_rows))
-    entries.extend(entries_from_ledger(ledger_rows or []))
+    ledger = list(ledger_rows or [])
+    # The generated action can carry a blanket ALTER SCHEMA. Once a real
+    # operation exists, that template is not a safe substitute for recovery.
+    actions = list(action_rows or [])
+    try:
+        protected = _ac.protected_bracket_keys(ledger)
+    except ValueError:
+        # Keep a damaged legacy ledger visible. Without reliable identities
+        # the export cannot safely offer executable bracket templates.
+        protected = {a["action_key"] for a in actions if a.get("action_kind") in _ac._FREEZE_BRACKET_KINDS
+                     and a.get("action_key")}
+    entries = entries_from_actions(
+        dict(a, remediation_sql=None, remediation_api=_INSPECT) if a.get("action_key") in protected else a
+        for a in actions)
+    entries.extend(entries_from_ledger(ledger))
     entries.extend(entries_from_ownership_ledger(ownership_ledger_rows or []))
     entries.extend(entries_from_blockers(blocker_rows or []))
     entries.extend(entries_from_redirect_optins(redirect_rows or []))
@@ -510,7 +575,7 @@ def _blocker_remediation_case_sql(code_col: str = "code") -> str:
 
 
 def create_runbook_view_sql(manifest_catalog: str, manifest_schema: str) -> str:
-    """A phase-ordered view UNIONing open actions + PLANNED/FROZEN freeze-ledger ops + blockers.
+    """A phase-ordered view UNIONing open actions + freeze-ledger obligations + blockers.
 
     Statements are computed in SQL (CASE) mirroring :func:`executor.op_statement` /
     :func:`executor.restore_statement` and :data:`_BLOCKER_REMEDIATION`, so the view is
@@ -529,6 +594,10 @@ def create_runbook_view_sql(manifest_catalog: str, manifest_schema: str) -> str:
     pre, post = PHASE_PRE_CONVERT, PHASE_POST_CONVERT
     blocker_case = _blocker_remediation_case_sql("code")
     act_statuses = ", ".join(f"'{s}'" for s in _ac.RUNBOOK_ACTION_STATUSES)
+    obligations = ", ".join(f"'{s}'" for s in _ex._RESTORE_OBLIGATIONS)
+    bracket_match = " OR ".join(
+        f"(l.op_kind = '{op}' AND a.action_kind IN ('{kind}', '{_ac.FREEZE_KIND_PAIRS[kind]}'))"
+        for op, kind in _ex._OP_FREEZE_ACTION_KIND.items())
     return f"""CREATE OR REPLACE VIEW {view} AS
 WITH act AS (
   SELECT
@@ -540,9 +609,15 @@ WITH act AS (
     CASE WHEN action_kind = '{_ac.KIND_ENABLE_COMPAT}' AND status = '{_ac.STATUS_DEFERRED}'
               AND {_compat.open_apis_resolution_sql("resolution")}
          THEN '{_compat.OPEN_APIS_NOT_NEEDED_TITLE}' ELSE title END AS title,
-    COALESCE(remediation_sql, remediation_api) AS statement,
+    CASE WHEN EXISTS (
+      SELECT 1 FROM {ledger_tbl} l
+      WHERE l.status IN ({obligations}) AND coalesce(l.dry_run, false) = false
+        AND l.scope = a.scope AND l.catalog = a.catalog AND l.schema = a.schema
+        AND l.full_name <=> a.full_name AND l.target_id <=> a.target_id
+        AND ({bracket_match})
+    ) THEN '{_INSPECT}' ELSE COALESCE(remediation_sql, remediation_api) END AS statement,
     status, plan_run_id, wave_id
-  FROM {actions_tbl}
+  FROM {actions_tbl} a
   WHERE status IN ({act_statuses})
     AND COALESCE(remediation_sql, remediation_api) IS NOT NULL
 ),
@@ -563,7 +638,25 @@ freeze AS (
     END AS statement,
     status, plan_run_id, wave_id
   FROM {ledger_tbl}
-  WHERE status IN ('{_ex.LEDGER_PLANNED}', '{_ex.LEDGER_FROZEN}')
+  WHERE status = '{_ex.LEDGER_PLANNED}'
+  UNION ALL
+  SELECT
+    CASE WHEN label IN ('FROZEN', 'RESTORE_PENDING') THEN '{post}' ELSE '{pre}' END AS phase,
+    label NOT IN ('FROZEN', 'RESTORE_PENDING') AS blocking,
+    scope, catalog, schema, full_name, '{SOURCE_FREEZE}' AS source_kind, op_kind AS item_kind,
+    CONCAT(label, ': ', op_kind) AS title,
+    CONCAT(COALESCE(target_id, CONCAT(catalog, '.', schema)), ': ',
+           CASE WHEN label = 'FROZEN' THEN '{_RESTORE}' ELSE '{_INSPECT}' END) AS statement,
+    label AS status, plan_run_id, wave_id
+  FROM (
+    SELECT scope, catalog, schema, full_name, op_kind, target_id, plan_run_id, wave_id,
+      {_ledger_status_sql()} AS label
+    FROM (
+      SELECT *, get_json_object(resource_key, '$[0]') AS workspace
+      FROM {ledger_tbl}
+      WHERE status IN ({obligations})
+    ) work
+  )
 ),
 own AS (
   SELECT

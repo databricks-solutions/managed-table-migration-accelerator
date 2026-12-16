@@ -3,7 +3,8 @@ import { cn } from '@databricks/appkit-ui/react';
 import { useInView } from '../../../hooks/useInView';
 import { CommandBlock } from './CommandBlock';
 import { ModuleHeading } from './ModuleHeading';
-import { SECTION_COPY } from '../../../lib/sectionCopy';
+import { HOW_SECTIONS } from '../howCopy';
+import { ReviewLinks } from './ReviewLinks';
 import { GUIDES, getGuide, type Guide, type GuideId } from '../directGuides.pure';
 
 /**
@@ -19,11 +20,11 @@ export function StepGuides() {
 
   return (
     <section ref={ref} className="how-reveal rounded-xl border border-border bg-card p-5" data-inview={inView}>
-      <ModuleHeading copy={SECTION_COPY.how.stepGuides} className="mb-3" />
+      <ModuleHeading copy={HOW_SECTIONS.stepGuides} className="mb-3" />
 
       <div
         role="tablist"
-        aria-label={SECTION_COPY.how.stepGuides.title}
+        aria-label={HOW_SECTIONS.stepGuides.title}
         className="flex flex-wrap items-center gap-0.5 rounded-lg border border-border bg-background p-0.5"
       >
         {GUIDES.map((g) => {
@@ -79,6 +80,7 @@ function GuideBody({ guide }: { guide: Guide }) {
                 ) : null}
               </div>
               <p className="text-[11px] leading-relaxed text-muted-foreground">{step.body}</p>
+              {step.review && <ReviewLinks review={step.review} />}
               {step.code ? <CommandBlock className="mt-0.5" command={step.code} /> : null}
             </div>
           </li>

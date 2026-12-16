@@ -1,5 +1,5 @@
 import { useState, type ReactNode } from 'react';
-import { Link, useSearchParams } from 'react-router';
+import { Link } from 'react-router';
 import {
   AreaChart,
   Button,
@@ -12,41 +12,34 @@ import {
   ArrowRight,
   Check,
   ChevronDown,
-  CircleCheck,
-  CircleDashed,
   Copy,
   ExternalLink,
-  History,
   Layers,
-  ListTree,
   Loader2,
   Snowflake,
   Terminal,
   TriangleAlert,
 } from 'lucide-react';
 import { useMigrationQuery, type Workstream } from '../../hooks/useMigrationQuery';
+import { useIssueLinkOrigin, useIssueOrigin } from '../../hooks/useIssueOrigin';
 import { DataSurface } from '../../components/DataSurface';
-import { Disclosure } from '../../components/Disclosure';
 import { InfoHint } from '../../components/InfoHint';
 import { CopyableName, CopyIconButton } from '../../components/CopyableName';
 import { FIELD_HINTS } from '../../lib/fieldHints';
 import { formatMinutes } from '../../lib/formatMinutes';
-import { coverageForWave } from '../../lib/coverage';
-import { ownershipForWave } from '../../lib/ownershipCoverage.pure';
-import { readinessProvenance } from '../../lib/readiness.pure';
-import { computeConvertImpact, convertImpactSentence, RUNNABLE_MEMBER_STATES } from '../../lib/impact';
-import { parseValidateScope } from '../../lib/validateScope.pure';
-import { parsePrepScope } from '../../lib/prepScope.pure';
-import { prepWavesView, waveBreakdownView, type BreakdownScope } from '../../lib/waveBreakdown.pure';
+import { issueHref, type IssueOrigin } from '../../lib/issueOrigin.pure';
+import { prepWavesView } from '../../lib/waveBreakdown.pure';
 import { recentActivity } from '../../lib/recentActivity.pure';
+import { useConvertPreflight } from '../../hooks/useConvertPreflight';
+import { preconvertReaderWarning } from '../../lib/compatOpenApis.pure';
 import { JobTriggerDialog } from '../../components/JobTriggerDialog';
 import { FinishStepCta } from '../../components/FinishStepCta';
+import { reviewWorkloads, workloadPin } from '../../components/workloadReview.pure';
+import { WORKLOAD_COPY } from '../../components/workloadCopy';
 import { OUTLINE_ON_DARK, PRIMARY_ON_DARK } from '../../components/outlineOnDark';
-import { finishScope, isFinishKind } from '../../lib/finishScope.pure';
+import { finishScope } from '../../lib/finishScope.pure';
 import { ConvertGateDialog } from '../../components/ConvertGateDialog';
-import { appliedFreezeForScope } from '../../components/appliedFreeze.pure';
 import { LocationPlanForScope } from '../../components/LocationPlanForScope';
-import { Stepper, type StepperStep } from '../../components/Stepper';
 import { RederiveAction } from '../../components/RederiveAction';
 import { SectionHeader } from '../../components/SectionHeader';
 import {
@@ -54,91 +47,113 @@ import {
   DIALOG_COPY,
   FOCUS_COPY,
   LABEL_COPY,
+  PAGE_COPY,
   SECTION_COPY,
   WORKSTREAM_COPY,
   dialogProps,
   fillCopy,
-  nextStepSubtitle,
-  stepBadge,
-  stepTitle,
 } from '../../lib/sectionCopy';
 import { useActiveRuns } from '../../context/ActiveRunsProvider';
-import { type TriggerParams } from '../../hooks/useJobTrigger';
-import { activeRunForJobToken, type ActiveRun } from '../../context/activeRuns.pure';
+import type { ActiveRun } from '../../context/activeRuns.pure';
 import { useCatalog } from '../../context/CatalogProvider';
 import { useNowEveryMinute } from '../../hooks/useNowEveryMinute';
 import { formatAgo } from '../../lib/relativeTime';
-import {
-  cardLayout,
-  cardSpine,
-  detailsSummary,
-  isConvertStep,
-  journeyNow,
-  journeySteps,
-  mutationBadge,
-  stepPresentation,
-} from './journey.pure';
+import { EvidenceDetails, GuidedProgress, GuidedSummary, ReviewEntry } from './GuidedSummary';
+import { GUIDED_COPY as copy } from './guidedCopy';
 import { burndownSeries, type BurndownRow } from './burndown.pure';
-import { readinessVerdict, type ReadinessVerdict } from './readinessVerdict.pure';
-import { guidedConvertScope } from './guidedConvertScope.pure';
+import { readinessVerdict } from './readinessVerdict.pure';
+import { currentPlanId, exactSchemaScope, guidedConvertScope, memberScopes, reviewCount } from './guidedConvertScope.pure';
+import { REVIEW_ENTRY } from './reviewEntryCopy';
 import {
-  parseScopeSelector,
-  freezeDowntimeSummary,
+  isRestoreAction,
+  isUnknownAction,
+  isWorkloadOrManualAction,
+  pauseImpact,
+  scopedWorkloadRows,
   whatPausesGroups,
   whatPausesItemLabel,
-  willPauseAffected,
   headsUpNotes,
   freezePlanHref,
-  freezeCardPosture,
-  freezeCtaModel,
+  freezeRowsForWave,
 } from './freezeCard.pure';
-import { convertCtaMode, isConvertRecommendationStale } from './convertCta.pure';
-import { estateSubline, scopeChipLabel, situationTiles } from './estateSubline.pure';
-import { manualPreConvertActions, actionsWavePin, runbookHref, consciousSkipConvertParams } from './actionsCard.pure';
-import { actionKindLabel } from './actionCopy.pure';
-import { actionNextMove, requiresRecencyAck } from './actionNextMove.pure';
-import { useOverviewLanding } from './useOverviewLanding';
+import { convertCtaMode } from './convertCta.pure';
+import { estateSubline, situationTiles } from './estateSubline.pure';
+import { manualPreConvertActions, runbookHref } from './actionsCard.pure';
+import {
+  WorkloadActions, WorkloadInspection, WorkloadRecords,
+  type WorkloadAction, type WorkloadRecord,
+} from './OverviewWorkload';
+import { OverviewEvidence, PublishedWork, type Evidence } from './OverviewEvidence';
+import { HistoricalGates } from './HistoricalGates';
+import { count, remainingView } from './remainingWork.pure';
 import { OverviewBridge } from './OverviewBridge';
-import { FocusEntry, FocusHeader, FocusMissing, FocusModeProvider } from './FocusMode';
+import { FocusDetails, FocusEntry, FocusHeader, FocusModeProvider } from './FocusMode';
 import { useFocusMode } from './focusModeContext';
 import { TeamPinsPanel } from './TeamPins';
-import { focusDoneCopy, focusHref, num, parseFocus, pickScopedRow, selectorDisplay } from '../../lib/focus.pure';
-import type { OverviewLanding } from './overviewLanding.pure';
+import { focusHref, num } from '../../lib/focus.pure';
 import { sql } from '@databricks/appkit-ui/js';
 
-/**
- * Overview — the guided landing. Situation tiles come from migration_progress; the
- * journey rail from next_step_kind (freeze is skippable); the recommended next step from
- * migration_next_actions. Every kind with a job fires in place through a component that
- * hardcodes one already-bound alias (the GUIDED-LAUNCH CONTRACT on NextStep); `actions` renders
- * its guided card in place; only replan / blocked / done, or a step with no scope, navigate to
- * Waves. Convert (expert) is the hand-scoped on-ramp, not the guided path — see
- * docs/design-deltas.md T5.
- */
 export function OverviewPage() {
   return (
-    <div className="flex flex-col gap-6">
-      <OverviewBridge />
-      <div data-tour="overview-situation">
-        <SituationAndJourney />
-      </div>
-      <div data-tour="overview-next">
-        <NextStep />
-      </div>
-      <div className="grid gap-6 lg:grid-cols-2">
-        <Burndown />
-        <EffortBands />
-      </div>
-      <ParallelWork />
+    <div className="flex min-w-0 flex-col gap-4 [overflow-wrap:anywhere]">
+      <h1 className="text-xl font-semibold tracking-tight text-balance sm:text-2xl">{copy.purpose}</h1>
+      <OverviewEvidence>{(evidence) => <OverviewContent evidence={evidence} />}</OverviewEvidence>
     </div>
   );
 }
 
-function SituationAndJourney() {
-  const nextQ = useMigrationQuery('migration_next_actions', {});
-  const wavesQ = useMigrationQuery('wave_plan_status', {});
-  const { landing, loading } = useOverviewLanding();
+function OverviewContent({ evidence }: { evidence: Evidence }) {
+  const { landing, estate, row, waves, focused } = evidence;
+  const origin = useIssueLinkOrigin({ plan: row.plan_run_id, wave: row.next_wave_id, focus: focused?.focus });
+  const { runs } = useActiveRuns();
+  const paused = evidence.records.filter((record) => record.status === 'FROZEN' && record.dry_run === false
+    && (!focused || focused.focus === record.catalog || focused.focus === `${record.catalog}.${record.schema}`));
+  const reasons = evidence.decision.reasons;
+  const step = <NextStep evidence={evidence} />;
+  return (
+    <>
+      <div className="flex min-w-0 flex-wrap items-start justify-between gap-3">
+        {focused ? <FocusHeader {...focused} estate={estate} waves={waves} /> : null}
+        <GuidedProgress row={row} />
+        {!focused && Number(estate.estate_discovered_tables) > 0 && <EstateFocusEntry estate={estate} />}
+      </div>
+      <div data-tour="overview-next" className="flex min-w-0 flex-col gap-3">
+        {runs.map((run) => <RunningStrip key={`${run.alias}:${run.run_id}`} run={run} />)}
+        {(paused.length > 0 || reasons.includes('PENDING_RESTART')) &&
+          <div role="status" className="flex flex-wrap gap-x-4 gap-y-1 rounded-lg border border-[var(--warning-border)] bg-[var(--warning-bg)] px-4 py-3 text-sm text-[var(--warning-foreground)]">
+            {paused.length > 0 && <span>{copy.pauseCount(paused.length)}</span>}
+            {reasons.includes('PENDING_RESTART') && <strong>{copy.unresolved}</strong>}
+            <Link to={issueHref('/freeze', origin)} className="font-medium underline">{WORKLOAD_COPY.inspectLink}</Link>
+          </div>}
+        {focused ? <FocusModeProvider focus={focused.focus} status={focused.row.scope_status}>
+          {step}
+        </FocusModeProvider> : step}
+        {evidence.decision.disposition !== 'ACTIVE' && <PublishedWork evidence={evidence} />}
+        {evidence.decision.disposition === 'REVIEW' && row.plan_run_id && row.next_wave_id &&
+          <EvidenceDetails layer="details" title={copy.technical}>
+            <HistoricalGates plan={row.plan_run_id} wave={row.next_wave_id} />
+          </EvidenceDetails>}
+      </div>
+      <OverviewBridge landing={landing} />
+      {focused ? <FocusDetails key={focused.focus} {...focused} waves={waves} /> : <TeamPinsPanel />}
+      <div data-tour="overview-situation" className="min-w-0 space-y-4">
+        {waves.length && Number(estate.estate_total_tables) > 0 ? (
+          <EvidenceDetails layer="metrics" title={copy.metrics}>
+            <EstateSituation n={estate} origin={origin} />
+            <div className="grid items-start gap-4 lg:grid-cols-2">
+              <Burndown />
+              <EffortBands />
+            </div>
+          </EvidenceDetails>
+        ) : <ReadLocationFooter />}
+        {Number(estate.estate_discovered_tables) > 0 && <ParallelWork origin={origin} />}
+      </div>
+    </>
+  );
+}
 
+function EstateSituation({ n, origin }: { n: NextAction; origin: IssueOrigin }) {
+  const tiles = situationTiles(n);
   return (
     <Card>
       {/* Estate rescan (full · slow): re-run the profiler across everything to refresh
@@ -148,116 +163,38 @@ function SituationAndJourney() {
         actions={<RederiveAction alias="profiler" copy={ACTION_COPY.rescanEstate} scopeLabel="the whole estate" />}
       />
       <CardContent className="flex flex-col gap-6">
-        <DataSurface
-          result={nextQ}
-          skeletonRows={2}
-          emptyTitle="Not profiled yet"
-          emptyDescription="Run the profiler to see progress."
-          emptyRender={() => {
-            // Hold until the landing-driving reads (discovery/coverage) resolve, so a poll
-            // before the real facts arrive never flashes the NEVER_PROFILED first-run card.
-            if (loading) return null;
-            return landingSituation(landing);
-          }}
-        >
-          {(rows) => {
-            // A row written before any profile is not a situation to report (overviewLanding).
-            if (landing.kind !== 'READY') return loading ? null : landingSituation(landing);
-            // The estate rollup is precomputed by the conductor (summarize_estate) and read
-            // straight off the latest migration_next_actions row — NO client-side aggregation,
-            // matching how the AI/BI dashboard reads estate_pct_*. This row is the whole planned
-            // estate (wave_plan ⋈ manifest), not one schema, so the tiles + journey never
-            // under-report. The blocked tile counts SCHEMAS with lifecycle-BLOCKED tables that
-            // ENTERED the plan — labelled "(in-plan)" to disambiguate it from eligibility
-            // held-back tables (estate_ineligible_tables) that never entered the plan and live on
-            // Blocked & review. Mirrors the dashboard's own KPI.
-            const n = rows[0];
-            // Every count says what it is out of (situationTiles, pure); labels keep the e2e words.
-            const tiles = situationTiles(n);
-            const waveState = n.next_wave_id
-              ? wavesQ.data?.find((w) => w.wave_id === n.next_wave_id)?.wave_state
-              : undefined;
-            // Monotone funnel (journey.pure): each stage carries a REAL cumulative estate count so
-            // the numbers only move forward and never regress after an action. Converting reads
-            // estate_migrated_tables (CUMULATIVE converted) — NOT estate_converted (the transient
-            // CONVERTED-only bucket, which drops as tables validate and could show < Validated).
-            const journey = journeySteps({
-              kind: n.next_step_kind,
-              waveState,
-              discovered: n.estate_discovered_tables,
+        <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+          {tiles.map((t) => (
+            <div key={t.label} className="flex flex-col gap-1 rounded-lg border border-border p-4">
+              <span className="text-xs font-medium text-muted-foreground">{t.label}</span>
+              <span className="text-2xl font-semibold tabular-nums">
+                {t.value}
+                {t.unit && <span className="ml-1.5 text-sm font-normal text-muted-foreground">{t.unit}</span>}
+              </span>
+              {t.caption && <span className="text-xs tabular-nums text-muted-foreground">{t.caption}</span>}
+            </div>
+          ))}
+        </div>
+        <div className="flex flex-wrap items-center justify-between gap-2 text-sm">
+          <p className="text-muted-foreground">
+            {estateSubline({
               planned: n.estate_total_tables,
-              frozenOwed: n.estate_open_pre_convert,
-              converted: n.estate_migrated_tables,
-              validated: n.estate_validated_tables,
-            });
-            return (
-              <>
-                <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
-                  {tiles.map((t) => (
-                    <div key={t.label} className="flex flex-col gap-1 rounded-lg border border-border p-4">
-                      <span className="text-[9px] font-medium uppercase tracking-[0.12em] text-muted-foreground">
-                        {t.label}
-                      </span>
-                      <span className="font-mono text-2xl font-semibold tabular-nums text-foreground">
-                        {t.value}
-                        {t.unit ? (
-                          <span className="ml-1.5 font-sans text-sm font-normal text-muted-foreground">{t.unit}</span>
-                        ) : null}
-                      </span>
-                      {t.caption ? (
-                        <span className="text-xs tabular-nums text-muted-foreground">{t.caption}</span>
-                      ) : null}
-                    </div>
-                  ))}
-                </div>
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <p className="text-xs text-muted-foreground">
-                    {estateSubline({
-                      planned: n.estate_total_tables,
-                      discovered: n.estate_discovered_tables,
-                      schemas: n.estate_total_schemas,
-                      migrated: n.estate_migrated_tables,
-                      remaining: n.estate_remaining_tables,
-                      heldBack: n.estate_ineligible_tables,
-                    })}
-                    {/* Reconcile the discovered-vs-planned gap: the held-back tables are the
-                        exact Blocked & review rows, so the count links straight there. */}
-                    {n.estate_ineligible_tables > 0 && (
-                      <>
-                        {' — '}
-                        <Link to="/blocked" className="font-medium text-primary hover:underline">
-                          see Blocked &amp; review
-                        </Link>
-                      </>
-                    )}
-                  </p>
-                  <Link
-                    to="/waves"
-                    className="inline-flex items-center gap-1 text-xs font-medium text-primary hover:underline"
-                  >
-                    {LABEL_COPY.allWaves} <ArrowRight className="size-3" aria-hidden />
-                  </Link>
-                </div>
-                {/* The schema list and, beside it, the way into focus mode for one of them. */}
-                <div className="flex flex-col gap-3 lg:flex-row lg:items-start">
-                  <div className="min-w-0 flex-1">
-                    <SchemaBreakdown heldBack={num(n.estate_ineligible_tables)} />
-                  </div>
-                  <EstateFocusEntry />
-                </div>
-                {/* Closed by default; the closed row names the highlighted stage. */}
-                <Disclosure
-                  layer="journey"
-                  title={SECTION_COPY.overview.journey.title}
-                  meta={journeyNow(journey)}
-                >
-                  <p className="text-xs text-muted-foreground">{SECTION_COPY.overview.journey.subtitle}</p>
-                  <Stepper variant="phases" steps={journey} className="py-2" />
-                </Disclosure>
-              </>
-            );
-          }}
-        </DataSurface>
+              discovered: n.estate_discovered_tables,
+              schemas: n.estate_total_schemas,
+              migrated: n.estate_migrated_tables,
+              remaining: n.estate_remaining_tables,
+              heldBack: n.estate_ineligible_tables,
+            })}
+          </p>
+          <Link to={issueHref('/waves', origin)} className="inline-flex items-center gap-1 font-medium text-primary hover:underline">
+            {LABEL_COPY.allWaves} <ArrowRight className="size-3" aria-hidden />
+          </Link>
+        </div>
+        <div className="flex flex-col gap-3 lg:flex-row lg:items-start">
+          <div className="min-w-0 flex-1">
+            <SchemaBreakdown heldBack={num(n.estate_ineligible_tables)} origin={origin} />
+          </div>
+        </div>
       </CardContent>
     </Card>
   );
@@ -272,7 +209,7 @@ function SituationAndJourney() {
  * estate row's `estate_ineligible_tables`) adds a footer row for the tables that never entered
  * the plan, so the listing reconciles with "N discovered" instead of silently omitting them.
  */
-function SchemaBreakdown({ heldBack }: { heldBack: number }) {
+function SchemaBreakdown({ heldBack, origin }: { heldBack: number; origin: IssueOrigin }) {
   const [open, setOpen] = useState(false);
   const q = useMigrationQuery('migration_progress', {});
   const rows = q.data ?? [];
@@ -289,7 +226,7 @@ function SchemaBreakdown({ heldBack }: { heldBack: number }) {
           {SECTION_COPY.overview.schemaBreakdown.title} ({rows.length})
         </span>
         <ChevronDown
-          className={`size-4 text-muted-foreground transition-transform ${open ? 'rotate-180' : ''}`}
+          className={`size-4 text-muted-foreground motion-safe:transition-transform ${open ? 'rotate-180' : ''}`}
           aria-hidden
         />
       </button>
@@ -348,7 +285,7 @@ function SchemaBreakdown({ heldBack }: { heldBack: number }) {
                   </td>
                   <td className="px-3 py-2 text-right">
                     <Link
-                      to="/blocked"
+                      to={issueHref('/blocked', origin)}
                       className="inline-flex items-center gap-1 whitespace-nowrap font-medium hover:underline"
                     >
                       {LABEL_COPY.review} <ArrowRight className="size-3" aria-hidden />
@@ -364,348 +301,98 @@ function SchemaBreakdown({ heldBack }: { heldBack: number }) {
   );
 }
 
-/**
- * First-run SITUATION (control_plane §3.1 empty-state + CUJ-1): a never-profiled estate is
- * unknown, not zero. Every KPI reads a dash with "unknown until the profiler runs" — NEVER a
- * fabricated 0 — under a one-line Complication. The Resolution card below carries the one
- * next step (run the profiler).
- */
-function FreshSituation() {
-  const labels = ['Migrated', 'Validated', 'Remaining', 'Blocked'];
-  return (
-    <div className="flex flex-col gap-4">
-      <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
-        {labels.map((label) => (
-          <div key={label} className="flex flex-col gap-1 rounded-lg border border-dashed border-border p-4">
-            <span className="text-[9px] font-medium uppercase tracking-[0.12em] text-muted-foreground">
-              {label}
-            </span>
-            <span className="font-mono text-2xl font-semibold tabular-nums text-muted-foreground">—</span>
-          </div>
-        ))}
-      </div>
-      <p className="text-xs text-muted-foreground">Unknown until the profiler runs — no numbers are guessed.</p>
-      <div className="flex items-start gap-2 rounded-lg border border-[var(--warning-border)] bg-[var(--warning-bg)] p-3 text-[var(--warning-foreground)]">
-        <TriangleAlert className="mt-0.5 size-4 shrink-0" aria-hidden />
-        <div className="text-sm">
-          <span className="font-semibold">The estate is unknown.</span> Nothing can be planned or
-          converted until the profiler inventories every external table.
-        </div>
-      </div>
-    </div>
-  );
-}
-
-/**
- * RESOLUTION — the one next step (control_plane §3.1). The app's thesis: the whole
- * Situation→Complication→Resolution structure exists to render THIS card. It surfaces every
- * field of `migration_next_actions` for the current directive, not a summary of it.
- *
- * GUIDED-LAUNCH CONTRACT — the sanctioned in-place kinds. Each fires through a component that
- * hardcodes ONE already-bound alias; never a TS kind→alias map (a copy drifts and fires the WRONG
- * mutating job), and never a new alias (the app is at its job-binding cap).
- *   - convert / resume → ConvertGateDialog (scope fixed by the recommendation).
- *   - validate / prep → read-only triggers (`validate`; `campaign` = dry-run + GO/NO-GO, converts
- *     nothing — jobs.md §17).
- *   - freeze / lease → their guided cards (`freeze` / `lease_ownership`).
- *   - unfreeze / reshare / compat / optimize → the shared FinishStepCta, scoped by finishScope.
- *   - actions → its guided card, navigate-only (no job alias); replan / blocked / done → Waves.
- * A selector that yields no scope falls back to Waves — never fire unscoped.
- *
- * The `job` fact + the "Run it yourself" notebook path are read DISPLAY-ONLY from the
- * backend-authored `exact_command` (its own `databricks bundle run <alias>`), never used to
- * fire anything — so they cannot name a different job than the backend intends.
- */
-function NextStep() {
-  const [searchParams] = useSearchParams();
-  const focus = parseFocus(searchParams);
-  return focus ? <FocusedNextStep focus={focus} /> : <EstateNextStep />;
-}
-
-/** The estate view: the recommended step for everyone (unchanged), then the team's priorities.
- *  The way into focus mode sits beside the schema list (EstateFocusEntry). */
-function EstateNextStep() {
-  return (
-    <div className="flex flex-col gap-3">
-      <RecommendedNextStep />
-      <TeamPinsPanel />
-    </div>
-  );
-}
-
-/**
- * The estate view's way into focus mode, beside the schema list. Hidden in focus mode, where the
- * focus header carries its own picker (one `focus-picker` anchor for the tour). A missing or
- * unreadable per-scope table only hides it; the cards are unaffected.
- */
-function EstateFocusEntry() {
-  const [searchParams] = useSearchParams();
-  const scopedQ = useMigrationQuery('migration_next_actions_by_scope', {});
-  if (parseFocus(searchParams)) return null;
-  return <FocusEntry rows={scopedQ.error ? [] : (scopedQ.data ?? [])} />;
-}
-
-/**
- * Focus mode: ONE schema's own next step — the conductor's per-scope row (the same decision over
- * that schema's waves), rendered by the same ResolutionCard. Convert and freeze are pinned to the
- * scope's selected wave (FocusModeProvider). Every other step, trigger and gate is unchanged.
- */
-function FocusedNextStep({ focus }: { focus: string }) {
-  const scopedQ = useMigrationQuery('migration_next_actions_by_scope', {});
-  const estateQ = useMigrationQuery('migration_next_actions', {});
-  const estate = estateQ.data?.[0] ?? null;
-  return (
-    <DataSurface
-      result={scopedQ}
-      skeletonRows={4}
-      emptyTitle={SECTION_COPY.overview.focusMissing.title}
-      emptyDescription={SECTION_COPY.overview.focusMissing.subtitle}
-      emptyRender={() => <FocusMissing rows={[]} focus={focus} />}
-    >
-      {(rows) => {
-        const row = pickScopedRow(rows, focus);
-        if (!row) return <FocusMissing rows={rows} focus={focus} />;
-        return (
-          <div className="flex flex-col gap-4">
-            <FocusHeader row={row} rows={rows} estate={estate} focus={focus} />
-            <FocusModeProvider focus={focus} status={row.scope_status}>
-              <ResolutionCard n={row} />
-            </FocusModeProvider>
-          </div>
-        );
-      }}
-    </DataSurface>
-  );
-}
-
-function RecommendedNextStep() {
-  const q = useMigrationQuery('migration_next_actions', {});
-  const { landing, loading } = useOverviewLanding();
-
-  return (
-    <DataSurface
-      result={q}
-      skeletonRows={4}
-      emptyTitle={SECTION_COPY.overview.nextStepEmpty.title}
-      emptyDescription={SECTION_COPY.overview.nextStepEmpty.subtitle}
-      emptyRender={() => {
-        // Hold until the landing-driving reads (discovery/coverage) resolve, so a poll
-        // before the real facts arrive never flashes the NEVER_PROFILED first-run card.
-        if (loading) return null;
-        return landingResolution(landing);
-      }}
-    >
-      {(rows) =>
-        // A replan row written before any profile would say "plan the waves"; the landing knows better.
-        landing.kind !== 'READY' ? (loading ? null : landingResolution(landing)) : <ResolutionCard n={rows[0]} />
+/** Only an actionable publication reaches a launch surface. Inspection and
+ * completion are rendered by PublishedWork, never inferred from the step token. */
+export function NextStep({ evidence }: { evidence: Evidence }) {
+  const { decision, row, estate, landing } = evidence;
+  switch (remainingView(decision)) {
+    case 'review':
+    case 'active': {
+      if (decision.disposition === 'REVIEW' && row.next_step_kind !== 'actions') return null;
+      const related = decision.disposition === 'ACTIVE' ? <PublishedWork evidence={evidence} /> : null;
+      if (row.next_step_kind === 'resume' || row.resume_needed
+        || (row.next_step_kind === 'optimize' && decision.reasons.includes('PENDING_RESTART'))) {
+        return <><WorkloadInspection message={`${WORKLOAD_COPY.uncertain} ${WORKLOAD_COPY.pending}`} />{related}</>;
       }
-    </DataSurface>
-  );
+      const wave = guidedConvertScope({
+        plan_run_id: row.plan_run_id, wave_id: row.next_wave_id, bucket: row.next_bucket, group_key: row.next_selector,
+      }, currentPlanId(evidence.plans), evidence.waves);
+      if (!wave) return <><StaleRecommendation />{related}</>;
+      if (decision.disposition === 'REVIEW') return (
+        <Card className="min-w-0 items-start gap-3 bg-[var(--surface-deep)] p-4 text-[var(--fg-on-dark)] sm:p-6">
+          <h2 className="text-lg font-semibold">{LABEL_COPY.outstanding} · {wave.group_key}</h2>
+          <p className="text-sm text-[var(--fg-on-dark-2)]">
+            <code>{wave.wave_id}</code> · {copy.tables(Number(wave.total_tables))}. {copy.manual}
+          </p>
+          <ReviewEntry key={JSON.stringify([row.snapshot_id, wave.plan_run_id, wave.wave_id])} label={copy.reviewActions}>
+            <GuidedActionsCta wave={wave} />
+          </ReviewEntry>
+        </Card>
+      );
+      return <ResolutionCard key={JSON.stringify([row.snapshot_id, row.scope_key, row.plan_run_id, row.next_wave_id, row.next_step_kind])}
+        n={row} wave={wave} waves={evidence.waves} related={related} pinned={estate.pin_applied_scope === wave.group_key} />;
+    }
+    case 'not_assessed': return <FirstRunResolution />;
+    case 'needs_plan': return <PlanTheWavesResolution tables={Number(estate.estate_discovered_tables)} />;
+    case 'empty': return <ZeroDiscoveryResolution scopeLabel={landing.kind === 'ZERO_DISCOVERY'
+      ? landing.scopeLabel : 'the active inventory'} />;
+    default: return null;
+  }
 }
 
-/** The situation for a landing with no usable recommendation (overviewLanding.pure). */
-function landingSituation(landing: OverviewLanding) {
-  if (landing.kind === 'PROFILED_UNPLANNED') return <ProfiledUnplannedSituation landing={landing} />;
-  if (landing.kind === 'ZERO_DISCOVERY') return <ZeroDiscoverySituation scopeLabel={landing.scopeLabel} />;
-  return <FreshSituation />; // NEVER_PROFILED
+function StaleRecommendation() {
+  const { bumpRefresh } = useCatalog();
+  const origin = useIssueOrigin();
+  return <div className="space-y-3 rounded-lg border bg-card p-4 text-sm">
+    <p role="status">{copy.stale}</p>
+    <div className="flex flex-wrap items-center gap-3">
+      <Button onClick={bumpRefresh}>{LABEL_COPY.refreshStatus}</Button>
+      <Link className="underline" to={issueHref('/waves', origin)}>{copy.planLink}</Link>
+      <Link className="underline" to={issueHref('/runs', origin)}>{copy.activity}</Link>
+    </div>
+    <RederiveAction alias="conductor" copy={ACTION_COPY.recompute} scopeLabel="the whole estate" />
+  </div>;
 }
 
-/** The next step for a landing with no usable recommendation (overviewLanding.pure). */
-function landingResolution(landing: OverviewLanding) {
-  if (landing.kind === 'PROFILED_UNPLANNED') return <PlanTheWavesResolution landing={landing} />;
-  if (landing.kind === 'ZERO_DISCOVERY') return <ZeroDiscoveryResolution scopeLabel={landing.scopeLabel} />;
-  return <FirstRunResolution />; // NEVER_PROFILED (and the readiness-softened first run)
+/** One shared read for the picker. A selection still needs a checked focused publication. */
+function EstateFocusEntry({ estate }: { estate: NextAction }) {
+  const scopedQ = useMigrationQuery('migration_next_actions_by_scope', {});
+  if (scopedQ.loading !== false || scopedQ.error !== null || !Array.isArray(scopedQ.data)) return null;
+  return <FocusEntry rows={scopedQ.data.filter((row) => row?.snapshot_id === estate.snapshot_id
+    && row.as_of === estate.as_of && row.plan_run_id === estate.plan_run_id)} />;
 }
 
-/**
- * First-run RESOLUTION (control_plane §3.1 + CUJ-1): before the conductor has written any
- * recommendation, the one next step is always the profiler. Unlike ResolutionCard this is an
- * app-owned bootstrap affordance — not a fabricated `migration_next_actions` row — so its
- * facts are the profiler's fixed, non-mutating character (CHANGES NO TABLES · ~40 min · all
- * catalogs), and its CTA REALLY fires `job_00_profiler` (a single, safe, well-known
- * non-mutating entrypoint — NOT the drift-prone kind→alias map T5 forbids for the recommended
- * step). The server 409 de-dup + the running strip guard against a double launch.
- */
+/** Only NOT_ASSESSED targets the profiler; an absent publication does not. */
 function FirstRunResolution() {
-  const { runs, refetch } = useActiveRuns();
-  const activeRun = activeRunForJobToken(runs, 'job_00_profiler');
   return (
-    <Card
-      className="border border-white/10 border-l-4 bg-[var(--surface-deep)] text-[var(--fg-on-dark)]"
-      style={{ borderLeftColor: 'var(--success-border)' }}
-    >
-      <SectionHeader
-        variant="eyebrow"
-        onDark
-        copy={SECTION_COPY.overview.nextStep}
-        badges={
-          <>
-            <StepChip>Profile</StepChip>
-            <MutationBadge mutates={false} />
-          </>
-        }
-        dynamicTitle={SECTION_COPY.overview.firstRun.title}
-      >
-        {SECTION_COPY.overview.firstRun.subtitle}
-      </SectionHeader>
-      <CardContent className="flex flex-col gap-5">
-        {activeRun ? <RunningStrip run={activeRun} message="The profiler is running now" /> : null}
-
-        <div className="rounded-lg border border-white/15 bg-black/20 p-3">
-          <SectionHeader variant="label" onDark copy={SECTION_COPY.overview.directive} />
-          <p className="mt-1 text-sm leading-relaxed text-[var(--fg-on-dark)]">
-            {SECTION_COPY.overview.firstRun.detail}
-          </p>
-        </div>
-
-        <div className="grid grid-cols-2 gap-x-6 gap-y-3 sm:grid-cols-4">
-          <DarkStat label="Job" value="job_00_profiler" mono />
-          <DarkStat label="Scope" value="All catalogs" />
-          <DarkStat label="Time" value="~40 min" />
-          <DarkStat label="Tables changed" value="None — read-only" />
-        </div>
-
-        <div className="flex flex-col gap-3">
-          <JobTriggerDialog alias="profiler" {...dialogProps(DIALOG_COPY.runProfiler)} triggerClassName={PRIMARY_ON_DARK} onSuccess={() => refetch()} />
-          <p className="text-[11px] text-[var(--fg-on-dark-2)]">
-            You approve the step. You never assemble one. All logic runs in the backend jobs.
-          </p>
-        </div>
-      </CardContent>
+    <Card className="items-start gap-3 bg-[var(--surface-deep)] p-5 text-[var(--fg-on-dark)]">
+      <h2 className="text-xl font-semibold">{copy.assessment}</h2>
+      <p className="text-sm">{copy.assessHelp}</p>
+      <JobTriggerDialog alias="profiler" {...dialogProps(DIALOG_COPY.runProfiler)} triggerClassName={PRIMARY_ON_DARK} />
     </Card>
   );
 }
 
-/**
- * PROFILED_UNPLANNED situation: the profiler ran and found tables, but no wave plan exists yet,
- * so planned/converted are genuinely unknown. Discovered N / M schemas are REAL (estate_discovery);
- * the remaining tiles render "—" with "unknown until the waves are planned" — no fabricated 0.
- */
-function ProfiledUnplannedSituation({ landing }: { landing: Extract<OverviewLanding, { kind: 'PROFILED_UNPLANNED' }> }) {
-  const tiles = [
-    { label: 'Discovered', value: String(landing.tables), known: true },
-    { label: 'Schemas', value: String(landing.schemas), known: true },
-    { label: 'Planned', value: '—', known: false },
-    { label: 'Converted', value: '—', known: false },
-  ];
+function PlanTheWavesResolution({ tables }: { tables: number }) {
   return (
-    <div className="flex flex-col gap-4">
-      <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
-        {tiles.map((t) => (
-          <div key={t.label} className={`flex flex-col gap-1 rounded-lg border p-4 ${t.known ? 'border-border' : 'border-dashed border-border'}`}>
-            <span className="text-[9px] font-medium uppercase tracking-[0.12em] text-muted-foreground">{t.label}</span>
-            <span className={`font-mono text-2xl font-semibold tabular-nums ${t.known ? 'text-foreground' : 'text-muted-foreground'}`}>{t.value}</span>
-          </div>
-        ))}
-      </div>
-      <p className="text-xs text-muted-foreground">Planned and converted are unknown until the waves are planned — no numbers are guessed.</p>
-      <div className="flex items-start gap-2 rounded-lg border border-[var(--success-border)] bg-[var(--success-bg)] p-3 text-[var(--success-foreground)]">
-        <CircleCheck className="mt-0.5 size-4 shrink-0" aria-hidden />
-        <div className="text-sm">
-          <span className="font-semibold">Estate profiled.</span> {landing.tables} external{' '}
-          {landing.tables === 1 ? 'table' : 'tables'} across {landing.schemas}{' '}
-          {landing.schemas === 1 ? 'schema' : 'schemas'} discovered. Plan the waves to sequence them.
-        </div>
-      </div>
-      <ReadLocationFooter />
-    </div>
-  );
-}
-
-/**
- * PROFILED_UNPLANNED resolution: the one next step is to plan the waves. Fires wave_planner
- * (non-mutating), which now tails the conductor (Task 5) so this single click leaves a
- * recommendation. The from-scratch redo is the two-step profiler → wave planner flow (the
- * one-click rescan+plan orchestrator was un-app-bound to free the 20-cap slot for job_08c).
- */
-function PlanTheWavesResolution({ landing }: { landing: Extract<OverviewLanding, { kind: 'PROFILED_UNPLANNED' }> }) {
-  const { runs, refetch } = useActiveRuns();
-  const activeRun = activeRunForJobToken(runs, 'job_02_wave_planner');
-  return (
-    <Card className="border border-white/10 border-l-4 bg-[var(--surface-deep)] text-[var(--fg-on-dark)]" style={{ borderLeftColor: 'var(--success-border)' }}>
-      <SectionHeader
-        variant="eyebrow"
-        onDark
-        copy={SECTION_COPY.overview.nextStep}
-        badges={
-          <>
-            <StepChip>Plan</StepChip>
-            <MutationBadge mutates={false} />
-          </>
-        }
-        dynamicTitle={SECTION_COPY.overview.planWaves.title}
-      >
-        {fillCopy(SECTION_COPY.overview.planWaves.subtitle, { tables: landing.tables })}
-      </SectionHeader>
-      <CardContent className="flex flex-col gap-5">
-        {activeRun ? <RunningStrip run={activeRun} message="The wave planner is running now" /> : null}
-        <div className="grid grid-cols-2 gap-x-6 gap-y-3 sm:grid-cols-4">
-          <DarkStat label="Job" value="job_02_wave_planner" mono />
-          <DarkStat label="Scope" value="Whole planned estate" />
-          <DarkStat label="Time" value="~a few min" />
-          <DarkStat label="Tables changed" value="None — read-only" />
-        </div>
-        <div className="flex flex-col gap-3">
-          <JobTriggerDialog alias="wave_planner" {...dialogProps(DIALOG_COPY.planWaves)} triggerClassName={PRIMARY_ON_DARK} onSuccess={() => refetch()} />
-          <ReadLocationFooter onDark />
-        </div>
-      </CardContent>
+    <Card className="items-start gap-3 bg-[var(--surface-deep)] p-5 text-[var(--fg-on-dark)]">
+      <h2 className="text-xl font-semibold">{copy.planning}</h2>
+      <p className="text-sm">{fillCopy(SECTION_COPY.overview.planWaves.subtitle, {
+        tables: `${tables} active table${tables === 1 ? '' : 's'}`,
+      })}</p>
+      <p className="text-sm">{copy.planHelp}</p>
+      <JobTriggerDialog alias="wave_planner" {...dialogProps(DIALOG_COPY.planWaves)} triggerClassName={PRIMARY_ON_DARK} />
     </Card>
   );
 }
 
-/**
- * ZERO_DISCOVERY situation: the profiler completed but discovered no external tables in the
- * scanned scope. Explicit "no external tables in <scope>" — never "estate unknown".
- */
-function ZeroDiscoverySituation({ scopeLabel }: { scopeLabel: string }) {
-  return (
-    <div className="flex flex-col gap-4">
-      <div className="flex items-start gap-2 rounded-lg border border-[var(--info-border)] bg-[var(--info-bg)] p-3 text-[var(--info-foreground)]">
-        <TriangleAlert className="mt-0.5 size-4 shrink-0" aria-hidden />
-        <div className="text-sm">
-          <span className="font-semibold">No external tables found.</span> The profiler completed
-          but discovered no external tables in <span className="font-mono">{scopeLabel}</span>.
-          There is nothing to migrate in that scope.
-        </div>
-      </div>
-      <ReadLocationFooter />
-    </div>
-  );
-}
-
-/**
- * ZERO_DISCOVERY resolution: the profiler ran clean but empty. The next step is to widen the
- * scan scope (a targeted run may have excluded the tables). Reuses the estate rescan affordance.
- */
 function ZeroDiscoveryResolution({ scopeLabel }: { scopeLabel: string }) {
+  const origin = useIssueOrigin();
   return (
-    <Card className="border border-white/10 border-l-4 bg-[var(--surface-deep)] text-[var(--fg-on-dark)]" style={{ borderLeftColor: 'var(--info-border)' }}>
-      <SectionHeader
-        variant="eyebrow"
-        onDark
-        copy={SECTION_COPY.overview.nextStep}
-        badges={
-          <>
-            <StepChip>Profile</StepChip>
-            <MutationBadge mutates={false} />
-          </>
-        }
-        dynamicTitle={SECTION_COPY.overview.zeroDiscovery.title}
-      >
-        {fillCopy(SECTION_COPY.overview.zeroDiscovery.subtitle, { scope: scopeLabel })}
-      </SectionHeader>
-      <CardContent className="flex flex-col gap-5">
-        <div className="flex flex-col gap-3">
-          <RederiveAction
-            alias="profiler"
-            copy={ACTION_COPY.rescanWider}
-            triggerVariant="default"
-            scopeLabel="the whole estate"
-          />
-          <ReadLocationFooter onDark />
-        </div>
-      </CardContent>
+    <Card className="items-start gap-3 p-5">
+      <h2 className="text-xl font-semibold">{SECTION_COPY.overview.zeroDiscovery.title}</h2>
+      <p className="text-sm">{fillCopy(SECTION_COPY.overview.zeroDiscovery.subtitle, { scope: scopeLabel })}</p>
+      <Button asChild><Link to={issueHref('/coverage', origin)}>{LABEL_COPY.reviewCoverage}</Link></Button>
     </Card>
   );
 }
@@ -720,420 +407,199 @@ function ReadLocationFooter({ onDark = false }: { onDark?: boolean }) {
   const { catalog, schema } = useCatalog();
   const discoveryQ = useMigrationQuery('estate_discovery', {});
   const loc = `${catalog}.${schema}`;
-  const rows = discoveryQ.data?.[0]?.tables_discovered ?? 0;
-  const cls = onDark ? 'text-[10px] text-[var(--label-on-dark)]' : 'text-[10px] text-muted-foreground';
+  const rows = !discoveryQ.loading && discoveryQ.error === null && discoveryQ.data?.length === 1
+    ? count(discoveryQ.data[0].tables_discovered) : null;
+  const cls = onDark ? 'text-xs text-[var(--label-on-dark)]' : 'text-xs text-muted-foreground';
   return (
     <p className={cls}>
-      Reading <span className="font-mono">{loc}</span> — {rows} discovered {rows === 1 ? 'row' : 'rows'}.
+      Reading <span className="font-mono">{loc}</span> — {rows ?? 'Unknown'} discovered {rows === 1 ? 'row' : 'rows'}.
       {rows === 0 ? ' If the jobs wrote elsewhere, this must match the manifest_catalog/manifest_schema they use.' : ''}
     </p>
   );
 }
 
 type NextAction = QueryRegistry['migration_next_actions']['result'][number];
+type WaveRow = Evidence['waves'][number];
 
-// Advisory sizing tooltip, shared by the live (convert) and preview (prep) renderings so the
-// serverless caveat is stated identically wherever the figure appears.
-const RECOMMENDED_COMPUTE_TITLE =
-  "Advisory sizing from the Databricks convert docs, based on the largest table in this step. " +
-  "The convert job runs on serverless (auto-scaled), so this is not a job parameter — it's " +
-  'guidance for running the conversion yourself on a classic cluster or SQL warehouse. ' +
-  'Serverless meets or exceeds it automatically.';
+type GroupProps = { n: NextAction; wave: WaveRow; waves: Evidence['waves'] };
 
-function ResolutionCard({ n }: { n: NextAction }) {
-  // Display-only: the job alias and its stage notebook, read from the backend's own command.
-  const jobAlias = n.exact_command?.match(/job_[0-9a-z_]+/)?.[0] ?? null;
-  const notebook = jobAlias ? `backend/notebooks/${jobAlias.replace(/^job_/, '')}.py` : null;
+function useGroupOrigin(wave: WaveRow): IssueOrigin {
+  const { focus } = useFocusMode();
+  return useIssueLinkOrigin({ plan: wave.plan_run_id, wave: wave.wave_id, focus: focus ?? undefined });
+}
 
-  // Card-local run strip: is THIS recommended step's job running right now? Read from the
-  // shared active-runs surface (same poll that feeds the header pill), matched by resource
-  // suffix so a substring collision never lights the strip for the wrong job.
+/** Only the matching ACTIVE publication supplies a step. The review panel is
+ * deliberately mounted on demand for workload, permission and finish reads. */
+function ResolutionCard({ n, wave, waves, related, pinned }: GroupProps & { related: ReactNode; pinned: boolean }) {
   const { runs } = useActiveRuns();
-  const activeRun = activeRunForJobToken(runs, jobAlias);
+  const origin = useGroupOrigin(wave);
+  const step = n.next_step_kind;
+  const target = step === 'convert' ? reviewCount(wave) : null;
+  if (step === 'convert' && !target) return <><StaleRecommendation />{related}</>;
+  if (step === 'convert' && runs.some((r) => r.alias === 'convert' || r.alias === 'bulk_convert')) {
+    return <><Link to={issueHref('/runs', origin)} className="font-medium underline">{copy.activity}</Link>{related}</>;
+  }
+  const render = (kind: keyof typeof copy.steps, action: ReactNode) => (
+    <>
+      <GuidedSummary step={kind} row={n} wave={wave} target={target} pinned={pinned}
+        verdict={readinessVerdict(step, wave)}
+        safety={<GroupImpact n={n} wave={wave} waves={waves} />}
+        action={action}
+        related={related}
+        technical={<TechnicalDetails n={n} wave={wave} waves={waves} />}
+      />
+      <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
+        <span>Recommendation as of <time>{n.as_of}</time></span>
+        <RederiveAction alias="conductor" copy={ACTION_COPY.recompute} scopeLabel="the whole estate" />
+      </div>
+    </>
+  );
+  switch (step) {
+    case 'convert': return render(step, <GuidedConvertCta n={n} wave={wave} />);
+    case 'validate': return render(step, <GuidedValidateCta wave={wave} />);
+    case 'prep': return render(step, <GuidedPrepCta wave={wave} />);
+    case 'freeze': return render(step, <ReviewEntry label={copy.reviews.freeze}><GuidedFreezeCta wave={wave} /></ReviewEntry>);
+    case 'lease': return render(step, <ReviewEntry label={copy.reviews.lease}><GuidedLeaseCta n={n} /></ReviewEntry>);
+    case 'unfreeze': return render(step,
+      <ReviewEntry label={copy.reviews.unfreeze}>
+        <GuidedWorkloadScope wave={wave}>{(work) => <GuidedRestoreCard {...work} />}</GuidedWorkloadScope>
+      </ReviewEntry>,
+    );
+    case 'reshare':
+    case 'compat':
+    case 'optimize': return render(step,
+      <ReviewEntry label={copy.reviews[step]}>
+        <FinishStepCta
+          kind={step}
+          scope={finishScope({ planRunId: wave.plan_run_id, waveId: wave.wave_id, selector: waveSchema(wave)?.label })}
+          fallback={<ReviewInWavesButton wave={wave} />}
+        />
+      </ReviewEntry>,
+    );
+    default: return <><StaleRecommendation />{related}</>;
+  }
+}
 
-  // PREVIOUSLY, audit half: the last few COMPLETED migration actions (the event log that
-  // complements prev_summary's current-state census). Read-only; ages tick live.
-  // Focus mode reads a wider window and keeps only the focused schema's tables.
-  const { focus, status } = useFocusMode();
+function GroupImpact({ n, wave, waves }: GroupProps) {
+  if (n.next_step_kind === 'prep' || n.next_step_kind === 'validate') {
+    if (!waveSchema(wave)) return <p>{copy.schemaUnknown}</p>;
+    const siblings = waves.filter((w) => w.group_key === wave.group_key && w.wave_id !== wave.wave_id);
+    return <>
+      <p>{REVIEW_ENTRY.schemaWarning}</p>
+      {siblings.length > 0 && <p>{copy.sharedScope(siblings.length)}</p>}
+    </>;
+  }
+  return <>
+    {n.next_step_kind === 'lease' && <p>{REVIEW_ENTRY.guided.lease.subtitle}</p>}
+    {n.next_step_kind === 'freeze' && <p>{REVIEW_ENTRY.guided.freeze.subtitle}</p>}
+    {n.needs_reshare === true && n.next_step_kind !== 'reshare' && <p>{copy.recipients}</p>}
+    {n.needs_compat === true && n.next_step_kind !== 'compat' && <p>{copy.readers}</p>}
+    {Number(n.below_floor_consumers) > 0 && <p>{n.below_floor_consumers} consumers below the recommended runtime.</p>}
+    {n.next_step_kind === 'reshare' && <p>{copy.shareCheck}</p>}
+    {n.next_step_kind === 'compat' && <p>{copy.location}</p>}
+  </>;
+}
+
+function TechnicalDetails({ n, wave, waves }: GroupProps) {
+  const schema = waveSchema(wave);
+  // Only offer the alternate preparation command if it names exactly the same schema and job.
+  const prepCommand = n.next_step_kind === 'prep' && schema?.campaign && n.next_bucket !== 'streaming'
+    && /^databricks bundle run job_10_campaign -t [\w-]+ --params target_schema=[\w.-]+$/.test(n.exact_command)
+    && n.exact_command.endsWith(`target_schema=${schema.campaign}`) ? n.exact_command : null;
+
+  const { focus } = useFocusMode();
   const activityQ = useMigrationQuery('audit_log_feed', { row_limit: sql.int(focus ? 200 : 25) });
   const now = useNowEveryMinute();
-  const activityRows = activityQ.data ?? [];
+  const activityRows = activityQ.loading === false && activityQ.error === null ? activityQ.data ?? [] : [];
   const activity = recentActivity(
     focus ? activityRows.filter((r) => (r.full_name ?? '').startsWith(`${focus}.`)) : activityRows,
     now,
   );
 
-  const toConvert = isConvertStep(n.next_step_kind);
-  // Per-step-kind presentation: which wave-level convert facts are live now, a convert preview,
-  // or N/A for this step (pure). Keeps a read-only step (prep/validate/…) from rendering
-  // convert sizing / "Reversible: No" as if they applied now.
-  const present = stepPresentation(n.next_step_kind);
-  // Which blocks show on the card's face and which wait in its closed Details (pure, derived from
-  // `present`): the same blocks as before, only the layer changes.
-  const layout = cardLayout(n.next_step_kind);
-  const face = new Set(layout.face);
-  const inDetails = new Set(layout.details);
-  const prevSummary = n.prev_summary && n.prev_summary.trim() ? n.prev_summary : null;
-  // Focus mode, nothing to advance: say why for this schema, never the estate's "Migration complete".
-  const doneHere = focusDoneCopy(focus, n.next_step_kind, status);
-
-  // Convert/resume: resolve the true scope + willAct ONCE (shared with the CTA + breakdown), so the
-  // face `Tables` count can never under-report a SET MANAGED — the pilot stays 15, a chunked
-  // multi-wave schema shows the true total. Hook is called unconditionally (hooks rule) and only
-  // consumed for convert/resume; every other kind keeps the conductor's remaining_tables. While
-  // the plan is still loading we fall back to remaining_tables rather than flashing 0.
-  const convertScope = useConvertScope(n);
-  const anchorTables =
-    toConvert && !convertScope.planQ.loading ? convertScope.impact.willAct : n.remaining_tables;
-  // The progress bar and the Ready line (Milestone 6): both restate what the card already reads.
-  // The line is advisory, from the same convert-scope counts as Tables; the gate re-checks all.
-  const spine = face.has('spine') ? cardSpine(n.next_step_kind) : null;
-  const verdict = face.has('verdict')
-    ? readinessVerdict(n.next_step_kind, {
-        loading: convertScope.planQ.loading,
-        error: convertScope.planQ.error,
-        impact: convertScope.impact,
-      })
-    : null;
-
+  const estimates = ['convert', 'prep', 'freeze'].includes(n.next_step_kind);
   return (
-    <Card
-      className="border border-white/10 border-l-4 bg-[var(--surface-deep)] text-[var(--fg-on-dark)]"
-      style={{ borderLeftColor: n.mutates ? 'var(--warning-border)' : 'var(--success-border)' }}
-    >
-      <SectionHeader
-        variant="eyebrow"
-        onDark
-        copy={SECTION_COPY.overview.nextStep}
-        subtitle={doneHere?.subtitle ?? nextStepSubtitle(n.next_step_kind)}
-        dynamicTitle={doneHere?.title ?? stepTitle(n.next_step_kind, n.next_step_title)}
-        // Refresh recommendation: recompute this recommendation. Fast, non-mutating — it never
-        // changes the plan or a table, only which step is recommended next.
-        actions={
-          <RederiveAction
-            alias="conductor"
-            copy={ACTION_COPY.refreshRecommendation}
-            triggerVariant="secondary"
-            scopeLabel="the recommendation"
-          />
-        }
-        badges={
-          <>
-          <StepChip>{stepBadge(n.next_step_kind)}</StepChip>
-          <MutationBadge mutates={n.mutates} kind={n.next_step_kind} />
-          {/* Scope chip (Phase A): this card is ONE wave/schema, never the estate. The chip
-              names that scope so its counts (remaining_tables) never read as an estate figure.
-              Read from next_selector_kind; omitted for navigate-only / done states. */}
-          {scopeChipLabel(n.next_selector_kind) ? (
-            <span className="rounded-md border border-white/15 px-2 py-0.5 text-[10px] font-medium uppercase tracking-[0.12em] text-[var(--fg-on-dark-2)]">
-              {scopeChipLabel(n.next_selector_kind)}
-            </span>
-          ) : null}
-          </>
-        }
-      >
-        {/* Per-kind, step-specific description (STEP_COPY via journey.pure) so a read-only step
-            says what it does. The optional prep-bracket steps say so in the eyebrow subtitle. */}
-        {doneHere?.description ?? present.description}
-      </SectionHeader>
-      <CardContent className="flex flex-col gap-5">
-        {/* RUNNING STRIP — appears only while this step's own job is active. Deep-links to the
-            live run; screens re-read automatically when it finishes (ActiveRunsProvider). */}
-        {activeRun ? <RunningStrip run={activeRun} message="This step is running now" /> : null}
-
-        {/* WHERE THIS STEP SITS, AND IS IT READY — the lifecycle bar (none on a freeze step, whose
-            card draws the same one) and the Ready line (nothing while loading, failed or N/A). */}
-        {spine ? <Stepper variant="bracket" steps={spine} /> : null}
-        {verdict ? <ReadinessLine verdict={verdict} /> : null}
-
-        {/* FACE — the decision facts, shown without opening anything (cardLayout.face): the scope,
-            how many tables, whether it can be undone and, on a convert, the downtime. Everything
-            else waits in Details below. */}
-        <div className="grid grid-cols-2 gap-x-6 gap-y-3 sm:grid-cols-4">
-          {face.has('scope') ? (
-            <DarkStat
-              label="Scope"
-              value={selectorDisplay(focus, n) || '—'}
-              mono
-              copyValue={selectorDisplay(focus, n) || undefined}
-              hint={FIELD_HINTS.selector}
-            />
-          ) : null}
-          {/* The Tables anchor is the recommended (pilot) WAVE's remaining count. On a prep step
-              that under-scopes the SCHEMA-wide dry-run — the campaign re-checks EVERY table in the
-              schema, which can span several waves (verified: pilot 15 + domain 19 = 34 for one
-              bronze schema). Omit the bare anchor on prep so the card carries ONE authoritative,
-              correctly-scoped table count — PrepWavesBreakdown below (per-wave + a schema total)
-              — instead of a context-free "15" contradicting the breakdown's "34". */}
-          {face.has('tables') ? <DarkStat label="Tables" value={anchorTables} hint={FIELD_HINTS.tables} /> : null}
-          {face.has('reversible') ? (
-            <DarkStat
-              label="Reversible"
-              value={toConvert ? '14 days (UNSET MANAGED)' : 'Reversible metadata'}
-              hint={FIELD_HINTS.reversible}
-            />
-          ) : null}
-          {face.has('maxDowntime') ? (
-            <DarkStat label="Max downtime" value={formatMinutes(n.max_downtime_min)} hint={FIELD_HINTS.maxDowntime} />
-          ) : null}
+    <>
+      <div className="space-y-4 rounded-lg bg-[var(--surface-deep)] p-4 text-[var(--fg-on-dark)]">
+        <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+          <DarkStat label="Job" value={n.next_job_alias} mono hint={FIELD_HINTS.job} />
+          <DarkStat label="Plan" value={wave.plan_run_id} mono copyValue={wave.plan_run_id} />
+          <DarkStat label="Wave" value={wave.wave_id} mono copyValue={wave.wave_id} />
+          <DarkStat label="Snapshot" value={n.snapshot_id} mono copyValue={n.snapshot_id} />
         </div>
-
-        {/* WAVES IN THIS DRY-RUN — the dry-run is schema-scoped and a schema can span several
-            waves; surface each wave + its table count so "which wave" is answered here. It carries
-            prep's table count, so it stays on the face. Prep only. */}
-        {face.has('prepWaves') ? <PrepWavesBreakdown n={n} /> : null}
-
-        {/* THE STEP — convert/resume: the gate in place. validate + prep: read-only trigger in place. Finish steps (unfreeze/reshare/compat/optimize): FinishStepCta, wave-pinned. Everything else: Waves. */}
-        <div className="flex flex-col gap-3">
-          {toConvert ? (
-            <GuidedConvertCta n={n} />
-          ) : n.next_step_kind === 'validate' ? (
-            <GuidedValidateCta selector={n.next_selector} />
-          ) : n.next_step_kind === 'prep' ? (
-            <GuidedPrepCta n={n} />
-          ) : n.next_step_kind === 'freeze' ? (
-            <GuidedFreezeCta n={n} />
-          ) : isFinishKind(n.next_step_kind) ? (
-            <FinishStepCta
-              kind={n.next_step_kind}
-              scope={finishScope({ planRunId: n.plan_run_id, waveId: n.next_wave_id, selector: n.next_selector })}
-              fallback={<ReviewInWavesButton />}
-            />
-          ) : n.next_step_kind === 'lease' ? (
-            <GuidedLeaseCta n={n} />
-          ) : n.next_step_kind === 'actions' ? (
-            <GuidedActionsCta n={n} />
-          ) : (
-            <ReviewInWavesButton />
-          )}
-          {/* AND THEN */}
-          {n.next_next_preview ? (
-            <div className="flex items-start gap-2 text-sm text-[var(--fg-on-dark-2)]">
-              <SectionHeader variant="label" onDark copy={SECTION_COPY.overview.andThen} className="mt-0.5 shrink-0" />
-              <span className="text-[var(--fg-on-dark)]">{n.next_next_preview}</span>
-            </div>
-          ) : null}
-          <p className="text-[11px] text-[var(--fg-on-dark-2)]">
-            You approve the step. You never assemble one. All logic runs in the backend jobs.
-          </p>
-          <p className="text-[10px] text-[var(--label-on-dark)]">as of {fmtAsOf(n.as_of)}</p>
-        </div>
-
-        {/* CLOSED SECTIONS — native <details>, closed by default; their content stays mounted, so
-            every read below fires as before. */}
-        <div className="flex flex-col gap-2">
-          {/* PREVIOUSLY — the conductor's narrative of prior activity (prev_summary) plus the last
-              few completed migration actions. Display-only — the engine writes it; the app never
-              edits it. The census line is the closed row's hint. */}
-          {prevSummary || activity.length > 0 ? (
-            <Disclosure
-              layer="previously"
-              onDark
-              icon={<History className="size-3.5" aria-hidden />}
-              title={SECTION_COPY.overview.previously.title}
-              meta={prevSummary}
-            >
-              {/* Census (distinct current state) — the conductor's prev_summary. */}
-              {prevSummary ? (
-                <p className="text-sm leading-relaxed text-[var(--fg-on-dark-2)]">{prevSummary}</p>
-              ) : null}
-              {/* Event log (audit) — the last few completed migration actions with wave/scope,
-                  so the census reads alongside "what actually ran, where, and when". */}
-              {activity.length > 0 ? (
-                <ul className={`flex flex-col gap-1 ${prevSummary ? 'mt-2 border-t border-white/10 pt-2' : ''}`}>
-                  {activity.map((a) => (
-                    <li
-                      key={a.key}
-                      className="flex flex-wrap items-baseline gap-x-1.5 text-xs text-[var(--fg-on-dark-2)]"
-                    >
-                      <span
-                        className="font-semibold"
-                        style={{ color: a.failed ? 'var(--warning-border)' : 'var(--fg-on-dark)' }}
-                      >
-                        {a.verb}
-                        {a.failed ? ' (failed)' : ''}
-                      </span>
-                      {a.object && a.object !== '—' ? (
-                        <CopyableName
-                          value={a.object}
-                          onDark
-                          className="font-mono text-[11px] text-[var(--fg-on-dark)]"
-                        />
-                      ) : (
-                        <span className="font-mono text-[11px] text-[var(--fg-on-dark)]">{a.object}</span>
-                      )}
-                      {a.wave ? <span className="text-[var(--label-on-dark)]">· {a.wave}</span> : null}
-                      <span className="text-[var(--label-on-dark)]">· {a.ageLabel}</span>
-                    </li>
-                  ))}
-                </ul>
-              ) : null}
-            </Disclosure>
-          ) : null}
-
-          {/* DETAILS — the job, owners, sizing, waves and follow-ups (cardLayout.details). The
-              same blocks and rules as before; presentation comes from stepPresentation so a
-              read-only step never shows convert sizing as if it applied now. */}
-          <Disclosure
-            layer="details"
-            onDark
-            icon={<ListTree className="size-3.5" aria-hidden />}
-            title={SECTION_COPY.overview.details.title}
-            meta={detailsSummary(layout)}
-          >
-            <div className="flex flex-col gap-5">
-              <div className="grid grid-cols-2 gap-x-6 gap-y-3 sm:grid-cols-3">
-                {inDetails.has('job') ? <DarkStat label="Job" value={jobAlias ?? '—'} mono hint={FIELD_HINTS.job} /> : null}
-                {inDetails.has('owners') ? <DarkStat label="Owners" value={n.owners || '—'} hint={FIELD_HINTS.owners} /> : null}
-                {inDetails.has('time') ? (
-                  <DarkStat label="Time" value={formatMinutes(n.eta_copy_min)} hint={FIELD_HINTS.time} />
-                ) : null}
-                {inDetails.has('recommendedCompute') ? (
-                  <DarkStat label="Recommended compute" value={n.recommended_warehouse || '—'} title={RECOMMENDED_COMPUTE_TITLE} />
-                ) : null}
-                {inDetails.has('blastRadius') ? (
-                  <DarkStat label="Blast radius" value={`~${n.downstream_count} downstream`} hint={FIELD_HINTS.blastRadius} />
-                ) : null}
-              </div>
-
-              {/* WAVES IN THIS CONVERT — which wave(s) this SET MANAGED covers, the tables it will act
-                  on (willAct, matching the anchor + gate), and where the data moves. Scoped by
-                  guidedConvertScope: one wave for the pilot / single-wave schema, the whole schema for a
-                  chunked multi-wave schema. convert/resume only. */}
-              {inDetails.has('convertWaves') ? <ConvertWavesBreakdown n={n} /> : null}
-
-              {/* UPCOMING CONVERT (preview) — wave-level convert facts shown as look-ahead on a
-                  read-only step (e.g. prep). Same real values, framed so they never read as "needed
-                  for this step now". */}
-              {inDetails.has('upcomingConvert') ? (
-                <div className="flex flex-col gap-2 rounded-lg border border-white/10 bg-black/10 p-3">
-                  <SectionHeader variant="label" onDark copy={SECTION_COPY.overview.upcomingConvert} />
-                  <div className="grid grid-cols-2 gap-x-6 gap-y-3 sm:grid-cols-3">
-                    {present.recommendedCompute === 'preview' ? (
-                      <DarkStat
-                        label="Recommended compute"
-                        value={n.recommended_warehouse || '—'}
-                        title={`${RECOMMENDED_COMPUTE_TITLE} Applies to the upcoming convert, not this read-only step.`}
-                      />
-                    ) : null}
-                    {present.downtime === 'preview' ? (
-                      <>
-                        <DarkStat label="Time" value={formatMinutes(n.eta_copy_min)} title="Estimated copy time for the upcoming convert — not this read-only step." />
-                        <DarkStat label="Max downtime" value={formatMinutes(n.max_downtime_min)} title="Max downtime during the upcoming convert — not this read-only step." />
-                      </>
-                    ) : null}
-                    {present.blastRadius === 'preview' ? (
-                      <DarkStat label="Blast radius" value={`~${n.downstream_count} downstream`} title="Downstream consumers affected by the upcoming convert — not this read-only step." />
-                    ) : null}
-                  </div>
-                  {/* Where the upcoming convert will move the data (scope roots, not per-table
-                      paths). Source is known now; the managed root is NOT_EVALUATED until the
-                      dry-run resolves it — which is exactly what this prep step runs. */}
-                  <LocationPlanForScope
-                    waveId={n.next_wave_id || undefined}
-                    schema={n.next_wave_id ? undefined : n.next_selector || undefined}
-                    onDark
-                    bare
-                  />
-                </div>
-              ) : null}
-
-              {/* POST-CONVERT FOLLOW-UPS — hollow-amber when OWED, filled-green when clear. When
-                  nothing is owed we collapse to one "all clear" line so a row of green checks can't
-                  be misread as "these four actions are enabled". Only for step kinds with follow-ups
-                  to speak to (present.followUps); on a preview step (prep/freeze) the heading marks
-                  them as the upcoming convert's. */}
-              {inDetails.has('followUps') ? (
-                <div className="flex flex-col gap-2">
-                  <SectionHeader
-                    variant="label"
-                    onDark
-                    copy={present.followUps === 'preview' ? SECTION_COPY.overview.followUpsPreview : SECTION_COPY.overview.followUps}
-                  />
-                  {!n.needs_streaming_restart &&
-                  !n.needs_reshare &&
-                  !n.needs_compat &&
-                  n.below_floor_consumers <= 0 ? (
-                    <span className="inline-flex items-center gap-1.5 text-xs text-[var(--fg-on-dark)]">
-                      <CircleCheck className="size-4 text-[var(--success-foreground)]" aria-hidden />
-                      All clear — nothing owed after this step for this scope.
-                    </span>
-                  ) : (
-                    <div className="flex flex-wrap gap-x-5 gap-y-2">
-                      <FlagCheck label="Streaming restart" owed={n.needs_streaming_restart} hint={FIELD_HINTS.streamingRestart} />
-                      <FlagCheck label="Re-share" owed={n.needs_reshare} hint={FIELD_HINTS.reshare} />
-                      <FlagCheck label="Enable Compat" owed={n.needs_compat} hint={FIELD_HINTS.compat} />
-                      <FlagCheck
-                        label={
-                          n.below_floor_consumers > 0
-                            ? `Below-floor consumers (${n.below_floor_consumers})`
-                            : 'Below-floor consumers'
-                        }
-                        owed={n.below_floor_consumers > 0}
-                        hint={FIELD_HINTS.belowFloor}
-                      />
-                    </div>
-                  )}
-                </div>
-              ) : null}
-
-              {/* Advisory convert window (Part 2.10) — head-room, never a schedule or a lock */}
-              {inDetails.has('convertWindow') && n.min_slack_min > 0 ? (
-                <div className="flex items-center gap-2 text-xs text-[var(--fg-on-dark-2)]">
-                  <span className="rounded border border-white/15 px-1.5 py-0.5">
-                    <SectionHeader variant="label" onDark copy={SECTION_COPY.overview.convertWindow} />
-                  </span>
-                  ~{formatMinutes(n.min_slack_min)} of quiet time
-                </div>
-              ) : null}
-
-              {/* TECHNICAL SUMMARY — the conductor's own directive, verbatim. The card's description
-                  says the same in plain words, so it sits here, labelled. */}
-              {inDetails.has('technicalSummary') && n.directive ? (
-                <div className="rounded-lg border border-white/15 bg-black/20 p-3">
-                  <SectionHeader variant="label" onDark copy={SECTION_COPY.overview.technicalSummary} />
-                  <p className="mt-1 text-sm leading-relaxed text-[var(--fg-on-dark)]">{n.directive}</p>
-                </div>
-              ) : null}
-            </div>
-          </Disclosure>
-
-          {/* Run it yourself instead — collapsed by default */}
-          {n.exact_command ? <RunItYourself command={n.exact_command} notebook={notebook} /> : null}
-        </div>
-      </CardContent>
-    </Card>
+        {activity.length > 0 && <>
+          <p className="text-sm font-medium">{copy.history}</p>
+          <ul className="flex flex-col gap-1">
+            {activity.map((a) => (
+              <li key={a.key} className="flex flex-wrap items-baseline gap-x-1.5 text-xs text-[var(--fg-on-dark-2)]">
+                <span className="font-semibold" style={{ color: a.failed ? 'var(--warning-border)' : 'var(--fg-on-dark)' }}>
+                  {a.verb}{a.failed ? ' (failed)' : ''}
+                </span>
+                {a.object && a.object !== '—'
+                  ? <CopyableName value={a.object} onDark className="font-mono text-xs text-[var(--fg-on-dark)]" />
+                  : <span>{a.object}</span>}
+                {a.wave && <span className="text-[var(--label-on-dark)]">· {a.wave}</span>}
+                <span className="text-[var(--label-on-dark)]">· {a.ageLabel}</span>
+              </li>
+            ))}
+          </ul>
+        </>}
+        {activityQ.error && <p>{copy.noHistory}</p>}
+        {estimates && <>
+          <SectionHeader variant="label" onDark copy={SECTION_COPY.overview.upcomingConvert} />
+          <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+            <DarkStat label="Recommended compute" value={n.recommended_warehouse || '—'} title={copy.sizing} />
+            <DarkStat label="Time" value={formatMinutes(n.eta_copy_min)} title="Estimated copy time for the conversion." />
+            <DarkStat label="Max downtime" value={formatMinutes(n.max_downtime_min)} title="Estimated table switch, not the full workload pause." />
+            <DarkStat label="Blast radius" value={count(n.downstream_count) === null ? 'Unknown' : `${n.downstream_count} downstream`} title="Recorded downstream consumers. Lineage can miss dependencies." />
+          </div>
+          {n.min_slack_min > 0 && <p>Estimated quiet time: {formatMinutes(n.min_slack_min)}. This is not a reservation or safety check.</p>}
+        </>}
+        {n.next_step_kind === 'prep' && schema && <>
+          <PrepWavesBreakdown n={n} waves={waves} />
+          <LocationPlanForScope waveId={wave.wave_id} onDark bare />
+        </>}
+        {n.next_step_kind === 'convert' && <ConvertWavesBreakdown wave={wave} waves={waves} />}
+        {prepCommand && <PreparationCommand command={prepCommand} />}
+      </div>
+      <HistoricalGates plan={wave.plan_run_id} wave={wave.wave_id} />
+    </>
   );
 }
 
-/**
- * Guided validate — fires the READ-ONLY validate stage in place (advances CONVERTED→VALIDATED,
- * touches no data), scoped by the recommendation's selector when it is a `catalog.schema`
- * (else estate-wide). A single explicit hardcoded alias, not a kind→alias map (see the
- * contract note on NextStep). JobTriggerDialog gates itself while a validate run is active.
- */
-function GuidedValidateCta({ selector }: { selector: string | null }) {
-  const vs = parseValidateScope(selector);
+/** The selector is a planner group, which can be a catalog. Never send it as a glob. */
+function waveSchema(wave: WaveRow) {
+  const scope = exactSchemaScope(wave.group_key);
+  return count(wave.schema_count) === 1 && scope?.label.split('.')[1] === wave.wave_schema ? scope : null;
+}
+
+function GuidedValidateCta({ wave }: { wave: WaveRow }) {
+  const scope = waveSchema(wave);
+  if (!scope) return <ReviewInWavesButton wave={wave} />;
   return (
-    <JobTriggerDialog
-      alias="validate"
-      {...dialogProps(DIALOG_COPY.checkConverted, { scope: vs.label })}
-      triggerClassName={PRIMARY_ON_DARK}
-      params={vs.params}
-    />
+    <>
+      <JobTriggerDialog
+        alias="validate"
+        {...dialogProps(REVIEW_ENTRY.validate, { scope: scope.label })}
+        triggerClassName={PRIMARY_ON_DARK}
+        params={scope.params}
+      />
+    </>
   );
 }
 
 /** The navigate-to-Waves CTA — the fallback for any step the app can't (yet) fire in place. */
-function ReviewInWavesButton() {
+function ReviewInWavesButton({ wave }: { wave?: WaveRow }) {
+  const { focus } = useFocusMode();
+  const query = wave ? new URLSearchParams({ plan: wave.plan_run_id, wave: wave.wave_id }) : null;
+  if (focus) query?.set('focus', focus);
   return (
     <Button
       asChild
-      className={`group w-fit gap-2 transition-colors ${PRIMARY_ON_DARK}`}
+      className={`group w-fit gap-2 motion-safe:transition-colors ${PRIMARY_ON_DARK}`}
     >
-      <Link to="/waves">
-        Review in Waves
-        <ArrowRight className="size-4 transition-transform group-hover:translate-x-0.5" aria-hidden />
+      <Link to={query ? `/waves?${query}` : '/waves'}>
+        {copy.planLink}
+        <ArrowRight className="size-4 motion-safe:transition-transform motion-safe:group-hover:translate-x-0.5" aria-hidden />
       </Link>
     </Button>
   );
@@ -1152,287 +618,198 @@ function ReviewInWavesButton() {
  * the GO/NO-GO evaluation includes its streaming waves. JobTriggerDialog gates itself while a
  * campaign run is active.
  */
-function GuidedPrepCta({ n }: { n: NextAction }) {
-  const ps = parsePrepScope(n.next_selector);
-  if (!ps.canPrep) return <ReviewInWavesButton />;
+function GuidedPrepCta({ wave }: { wave: WaveRow }) {
+  const scope = waveSchema(wave);
+  if (!scope?.campaign) return <>
+    {scope && <p>{REVIEW_ENTRY.campaignUnavailable}</p>}
+    <ReviewInWavesButton wave={wave} />
+  </>;
   return (
-    <JobTriggerDialog
-      alias="campaign"
-      {...dialogProps(DIALOG_COPY.checkReady, { scope: ps.label })}
-      triggerClassName={PRIMARY_ON_DARK}
-      params={{
-        target_schema: ps.targetSchema,
-        ...(n.next_bucket === 'streaming' ? { include_streaming: true } : {}),
-      }}
-    />
+    <>
+      <p className="text-sm">Streaming waves are {wave.bucket === 'streaming'
+        ? 'included in' : 'excluded from'} the campaign verdict.</p>
+      <JobTriggerDialog
+        alias="campaign"
+        {...dialogProps(REVIEW_ENTRY.campaign, { scope: scope.label })}
+        triggerClassName={PRIMARY_ON_DARK}
+        params={{ target_schema: scope.campaign, ...(wave.bucket === 'streaming' ? { include_streaming: true } : {}) }}
+      />
+    </>
   );
 }
 
-/**
- * Guided freeze-step card (northstar Screen 4) — the twin of the convert card and the first
- * natural sighting of the freeze. Summary-first downtime read, three facts, a "What pauses"
- * disclosure, and `Freeze first` whose confirm itemizes exactly what will be paused. Fires
- * job_03c (alias `freeze`, confirm_execute=true) in place; `Review freeze plan →` navigates to
- * the Freeze page (allowed dashboard nav — not a mid-modal hop). Reversible metadata only.
- *
- * Rules-of-hooks split: the wrapper does the scope guard (no hook); the inner GuidedFreezeCard
- * always calls the scoped query, so the hook is never conditionally called.
- */
-function GuidedFreezeCta({ n }: { n: NextAction }) {
-  const { focus } = useFocusMode();
-  const s = parseScopeSelector(n.next_selector);
-  const wavePinned = focus !== null && Boolean(n.plan_run_id) && Boolean(n.next_wave_id);
-  if (!s.ok) return <ReviewInWavesButton />;
-  return wavePinned ? (
-    <FocusedFreezeCard n={n} scopeCatalog={s.scopeCatalog} scopeSchema={s.scopeSchema} label={s.label} />
-  ) : (
-    <GuidedFreezeCard n={n} scopeCatalog={s.scopeCatalog} scopeSchema={s.scopeSchema} label={s.label} />
-  );
-}
+type WorkloadScope = { wave: WaveRow; labels: string[]; members: QueryRegistry['wave_members']['result'] };
+type WorkloadEvidence = WorkloadScope & {
+  onlyTables: ReadonlySet<string>; queue: WorkloadAction[]; records: WorkloadRecord[]; estateRecords: WorkloadRecord[];
+};
+type WorkloadChild = { children: (evidence: WorkloadEvidence) => ReactNode };
 
-/** Focus mode's freeze: pinned to the scope's selected wave, and "What pauses" lists only that
- *  wave's tables (the schema-wide freeze plan filtered to the wave's members). */
-function FocusedFreezeCard(props: { n: NextAction; scopeCatalog: string; scopeSchema: string; label: string }) {
-  const { n } = props;
-  const members = useMigrationQuery('wave_members', { wave_id: sql.string(n.next_wave_id) });
-  if (members.loading) return null;
-  const onlyTables = new Set((members.data ?? []).map((m) => m.full_name).filter((f): f is string => !!f));
+function GuidedFreezeCta({ wave }: { wave: WaveRow }) {
   return (
-    <GuidedFreezeCard
-      {...props}
-      wavePin={{ planRunId: n.plan_run_id, waveId: n.next_wave_id }}
-      onlyTables={members.error ? undefined : onlyTables}
-    />
+    <GuidedWorkloadScope wave={wave}>
+      {(work) => work.labels.length === 1 ? <GuidedFreezeCard {...work} /> : <>
+        <p role="status">This wave spans schemas. Inspect every schema plan before approving a pause in Jobs.</p>
+        <GuidedActionsCard {...work} />
+      </>}
+    </GuidedWorkloadScope>
   );
 }
 
-/**
- * Guided STEP_ACTIONS — the conductor routes here when the ONLY open pre-convert hold is
- * MANUAL (freeze can't clear it). We name the exact action(s) from action_queue_open_for_wave,
- * scoped to the SPECIFIC wave the conductor routed on (next_wave_id + plan_run_id) so the count
- * matches the recommendation — with a schema-scoped fallback (actionsWavePin) when no complete
- * wave pin is present (schema-grain waves, stale rows). One-click to the runbook for the exact
- * remediation, plus the conscious-skip convert-gate override and its guardrail. Navigate-only:
- * STEP_ACTIONS has no job alias (job_alias_for_step -> null).
- */
-function GuidedActionsCta({ n }: { n: NextAction }) {
-  const s = parseScopeSelector(n.next_selector);
-  if (!s.ok) return <ReviewInWavesButton />;
-  const pin = actionsWavePin(n.next_wave_id, n.plan_run_id);
-  return (
-    <GuidedActionsCard
-      n={n}
-      scopeCatalog={s.scopeCatalog}
-      scopeSchema={s.scopeSchema}
-      label={s.label}
-      planRunId={pin.planRunId}
-      waveId={pin.waveId}
-    />
-  );
+function GuidedActionsCta({ wave }: { wave: WaveRow }) {
+  return <GuidedWorkloadScope wave={wave}>{(work) => <GuidedActionsCard {...work} />}</GuidedWorkloadScope>;
 }
 
-function GuidedActionsCard({
-  n,
-  scopeCatalog,
-  scopeSchema,
-  label,
-  planRunId,
-  waveId,
-}: {
-  n: NextAction;
-  scopeCatalog: string;
-  scopeSchema: string;
-  label: string;
-  planRunId: string;
-  waveId: string;
-}) {
+/** Mount detail only for the active workload step. An incomplete roster never
+ * becomes a wider queue or a schema-only launch. */
+function GuidedWorkloadScope({ wave, children }: { wave: WaveRow } & WorkloadChild) {
+  const members = useMigrationQuery('wave_members', { wave_id: sql.string(wave.wave_id) });
+  if (members.loading !== false) return <WorkloadInspection message="Checking wave membership…" />;
+  const scopes = members.error === null && !members.errorCode && Array.isArray(members.data) ? memberScopes(wave, members.data) : null;
+  if (!scopes?.length || !members.data) return <>
+    <WorkloadInspection message="Cannot verify workload status for this wave. Check the current plan and membership." />
+    <ReviewInWavesButton wave={wave} />
+  </>;
+  const labels = scopes.map((s) => s.label);
+  // Validate the complete roster first. A historical pause on a dropped table
+  // must not authorize restoration for the surviving members.
+  const active = members.data.filter((m) => m.state !== 'DROPPED');
+  return <GuidedWorkloadQueue key={JSON.stringify(labels)} wave={wave} labels={labels} members={active}>
+    {children}
+  </GuidedWorkloadQueue>;
+}
+
+function GuidedWorkloadQueue({ wave, labels, members, children }: WorkloadScope & WorkloadChild) {
+  const { plan_run_id: planRunId, wave_id: waveId } = wave;
+  const [scopeCatalog, scopeSchema] = labels[0].split('.');
   const q = useMigrationQuery('action_queue_open_for_wave', {
     scope_catalog: sql.string(scopeCatalog),
-    scope_schema: sql.string(scopeSchema),
+    scope_schema: sql.string(labels.length === 1 ? scopeSchema : ''),
     plan_run_id: sql.string(planRunId),
     wave_id: sql.string(waveId),
     batch_id: sql.string(''),
   });
-  const manual = manualPreConvertActions((q.data ?? []));
-  const requireRecencyAck = requiresRecencyAck(manual);
+  const ledger = useMigrationQuery('freeze_ledger_open', {});
+  if (q.loading !== false || ledger.loading !== false) return <WorkloadInspection message={WORKLOAD_COPY.checking} />;
+  const schemas = new Set(labels);
+  const onlyTables = new Set(members.map((m) => m.full_name));
+  const queue = q.error === null && !q.errorCode ? scopedWorkloadRows(q.data, onlyTables, schemas) : null;
+  const records = ledger.error === null && !ledger.errorCode ? scopedWorkloadRows(ledger.data, onlyTables, schemas) : null;
+  if (!ledger.data || !records || !queue || queue.length !== count(wave.open_actions)
+    || queue.filter((a) => a.phase === 'PRE_CONVERT').length !== count(wave.open_pre_convert)
+    || queue.filter((a) => a.phase === 'POST_CONVERT').length !== count(wave.open_post_convert)
+    || queue.some((a) => typeof a.action_key !== 'string' || !a.action_key.trim()
+      || typeof a.action_kind !== 'string' || !a.action_kind.trim() || !['OPEN', 'IN_PROGRESS'].includes(a.status))
+    || new Set(queue.map((a) => a.action_key)).size !== queue.length) {
+    return <WorkloadInspection message="Cannot verify workload status. The wave and its open actions are incomplete or disagree." />;
+  }
+  const evidence = { wave, labels, members, onlyTables, queue, records, estateRecords: ledger.data };
+  if (queue.some(isUnknownAction)) return <>
+    <p role="status">{WORKLOAD_COPY.unavailable}. An open action is not recognized. Inspect it with the owner.</p>
+    <GuidedActionsCard {...evidence} />
+  </>;
+  return children(evidence);
+}
 
+function GuidedActionsCard({ wave, labels, queue, records }: WorkloadEvidence) {
+  const origin = useGroupOrigin(wave);
+  const manual = manualPreConvertActions(queue);
   return (
     <div className="flex flex-col gap-3">
-      <div className="rounded-lg border border-[var(--warning-border)] bg-[var(--warning-bg)] p-3 text-sm text-[var(--warning-foreground)]">
+      <div role="status" className="rounded-lg border border-[var(--warning-border)] bg-[var(--warning-bg)] p-3 text-sm text-[var(--warning-foreground)]">
         <span className="font-semibold">
-          {manual.length === 1 ? '1 item to handle' : `${manual.length} items to handle`} before converting {label}.
+          {manual.length ? `${manual.length} manual item${manual.length === 1 ? '' : 's'} for ${wave.wave_id}.`
+            : `Check the open actions for ${wave.wave_id}.`}
         </span>{' '}
-        Freezing won’t clear these — they can’t be paused automatically. Handle each one (or
-        consciously skip at the convert gate), then convert.
+        Inspect each workload with its owner. A stopped stream needs a separate restart and verification.
       </div>
-
-      {manual.length > 0 ? (
-        <ul className="flex flex-col gap-2">
-          {manual.slice(0, 8).map((a) => {
-            const hint = actionNextMove(a);
-            return (
-              <li
-                key={a.full_name + a.action_kind + (a.target_id ?? '')}
-                className="rounded-md border border-[var(--border-on-dark)] bg-[var(--surface-deep-2)] p-2.5 text-sm text-[var(--fg-on-dark)]"
-              >
-                <div className="font-medium">{a.title ?? actionKindLabel(a.action_kind)}</div>
-                {a.full_name ? (
-                  <div className="text-[11px] text-[var(--fg-on-dark-2)]">
-                    <CopyableName value={a.full_name} onDark />
-                  </div>
-                ) : null}
-                {a.remediation_sql ? (
-                  <div className="mt-1 font-mono text-[11px] text-[var(--label-on-dark)]">{a.remediation_sql}</div>
-                ) : null}
-                <div className="mt-1 text-[11px] text-[var(--fg-on-dark-2)]">
-                  <span className="font-semibold text-[var(--fg-on-dark)]">Next: {hint.label}.</span>{' '}
-                  {hint.guidance}
-                </div>
-              </li>
-            );
-          })}
-        </ul>
-      ) : null}
-
-      <div className="flex flex-wrap gap-2">
-        {manual.length > 0 ? (
-          <GuidedConvertGate n={n} skip={{ openCount: manual.length, requireRecencyAck }} />
-        ) : null}
-        <Link
-          to={runbookHref(label)}
-          className={`inline-flex items-center rounded-md px-3 py-1.5 text-sm font-medium ${PRIMARY_ON_DARK}`}
-        >
-          Do by hand (runbook)
+      <WorkloadRecords records={records} />
+      <WorkloadActions actions={queue.filter(isWorkloadOrManualAction)} />
+      {labels.map((label) => <div key={label} className="flex flex-wrap items-center gap-3 text-sm [overflow-wrap:anywhere]">
+        <Link to={issueHref(runbookHref(label), origin)} className={`min-w-0 rounded-md px-3 py-2 font-medium ${labels.length === 1 ? PRIMARY_ON_DARK : OUTLINE_ON_DARK}`}>
+          Runbook for {label}
         </Link>
+        <Link className="underline" to={issueHref(freezePlanHref(label), origin)}>Schema pause plan for {label}</Link>
+      </div>)}
+      <div className="flex flex-wrap items-center gap-3">
         <Link
-          to="/blocked"
+          to={issueHref('/blocked', origin)}
           className="inline-flex items-center rounded-md border border-white/20 bg-transparent px-3 py-1.5 text-sm font-medium text-[var(--fg-on-dark)] hover:bg-white/10"
         >
-          Blocked &amp; review
+          Needs attention
         </Link>
+        <WorkloadInspection />
       </div>
-
-      <p className="text-[11px] text-[var(--fg-on-dark-2)]">
-        Conscious skip: converting despite an open item is possible from the Convert gate with
-        <span className="font-mono"> require_pre_convert_actions_cleared=false</span> /
-        <span className="font-mono"> require_compaction_frozen=false</span>. Skipping does not stop
-        a writer. A manual OPTIMIZE or VACUUM running at the same time can still fail the convert.
-        Stop it first, or convert in a quiet window.
-      </p>
     </div>
   );
 }
 
-function GuidedFreezeCard({
-  n,
-  scopeCatalog,
-  scopeSchema,
-  label,
-  wavePin,
-  onlyTables,
-}: {
-  n: NextAction;
-  scopeCatalog: string;
-  scopeSchema: string;
-  label: string;
-  /** Focus mode: freeze exactly this wave (plan_run_id + wave_id) instead of the schema. */
-  wavePin?: { planRunId: string; waveId: string };
-  /** Focus mode: list only these tables' actors under "What pauses". */
-  onlyTables?: ReadonlySet<string>;
-}) {
-  // The first app-side SCOPED read: freeze_plan_for_scope is filtered to one catalog.schema
-  // (scope_catalog/scope_schema), unlike every other Overview read which is estate-wide. The
-  // hook binds an empty sentinel by default; here we pass the real scope as SQL markers.
+function GuidedFreezeCard({ wave, labels: [label], members, onlyTables, queue, records, estateRecords }: WorkloadEvidence) {
+  const origin = useGroupOrigin(wave);
+  const [scopeCatalog, scopeSchema] = label.split('.');
   const plan = useMigrationQuery('freeze_plan_for_scope', {
     scope_catalog: sql.string(scopeCatalog),
     scope_schema: sql.string(scopeSchema),
   });
-  const rows = (plan.data ?? []).filter((r) => !onlyTables || onlyTables.has(r.full_name ?? ''));
-  // What the confirm names: the schema, plus the wave when focus mode pins one.
-  const scopeLabel = wavePin ? `${label} · ${wavePin.waveId}` : label;
-  const summary = freezeDowntimeSummary(rows, n.max_downtime_min);
-  const groups = whatPausesGroups(rows);
-  const affected = willPauseAffected(rows);
-  const headsUp = headsUpNotes(rows);
-  const posture = freezeCardPosture(rows);
-  const cta = freezeCtaModel(posture);
-  const freezeDemoted = cta.freezeDemoted; // preserve existing ghost-styling references below
-  const nManualLike = rows.length - willPauseAffected(rows).count;
-
-  const { runs, refetch } = useActiveRuns();
-  const conductorRun = runs.find((r) => r.alias === 'conductor') ?? null;
-
-  // The same bar the next-step card draws on every other step (journey.pure), so they can't drift.
-  const spine: StepperStep[] = cardSpine('freeze') ?? [];
-
-  // A failed read is not an empty plan: never derive "nothing to freeze" from it.
-  if (plan.error !== null) {
-    return (
-      <div className="flex flex-col gap-3">
-        <Stepper variant="bracket" steps={spine} />
-        <DataSurface
-          result={plan}
-          emptyTitle={`The freeze plan for ${label} isn't ready yet`}
-          emptyDescription="It appears after the next scan. Don't assume nothing needs pausing."
-        >
-          {() => null}
-        </DataSurface>
-        {n.exact_command ? <RunItYourself command={n.exact_command} notebook="backend/notebooks/03c_freeze.py" /> : null}
-      </div>
-    );
-  }
+  const rows = plan.error === null && !plan.errorCode && plan.loading === false ? freezeRowsForWave(plan.data, onlyTables, label) : null;
+  if (!rows) return <>
+    <WorkloadInspection message={plan.loading ? 'Checking workloads…' : 'Cannot verify workload status for this wave.'} />
+    <Link className="underline" to={issueHref(freezePlanHref(label), origin)}>Inspect the schema pause plan</Link>
+  </>;
+  const scope = finishScope({ planRunId: wave.plan_run_id, waveId: wave.wave_id, selector: label });
+  const pin = workloadPin('freeze', { ...scope.params, confirm_execute: true });
+  if (scope.grain !== 'wave' || !pin) return <ReviewInWavesButton wave={wave} />;
+  const review = reviewWorkloads(pin, members, queue, estateRecords, [rows]);
+  const impact = pauseImpact(review);
+  const groups = whatPausesGroups(impact.details);
+  const existing = records.some((r) => r.status !== 'PLANNED' || r.dry_run !== true);
+  const issue = existing ? WORKLOAD_COPY.pending : impact.issue;
+  const headsUp = headsUpNotes(impact.details);
 
   return (
-    <div className="flex flex-col gap-3">
-      <Stepper variant="bracket" steps={spine} />
-
-      {conductorRun ? (
-        <RunningStrip run={conductorRun} message={ACTION_COPY.refreshRecommendation.running} />
-      ) : null}
-
-      {/* Verdict = the downtime read (summary-first headline). */}
-      <div className="rounded-lg border border-[var(--warning-border)] bg-[var(--warning-bg)] p-3 text-sm text-[var(--warning-foreground)]">
-        <span className="font-semibold">Downtime read</span> — freeze window ≈{' '}
-        {formatMinutes(summary.windowMin ?? 0)} · <span className="font-semibold">{summary.nSafe + summary.nWontRun} safe</span>
-        {summary.nHeadsUp > 0 ? (
-          <>
-            {' '}· <span className="font-semibold">{summary.nHeadsUp} need a heads-up</span> — {headsUp.join(' and ')} run
-            continuously, so they’re stopped until unfreeze. <span className="font-semibold">Tell their consumers.</span>
-          </>
-        ) : summary.nUnknown === 0 ? (
-          <> · nothing runs continuously in this scope.</>
-        ) : null}
-        {summary.nUnknown > 0 ? (
-          <>
-            {' '}· <span className="font-semibold">{summary.nUnknown} unclassified</span> — review these by hand. They are not assumed safe.
-          </>
-        ) : null}
+    <div className="flex min-w-0 flex-col gap-3 text-sm [overflow-wrap:anywhere]">
+      <div role="status" aria-atomic="true" className="space-y-1 rounded-lg border border-[var(--warning-border)] bg-[var(--warning-bg)] p-3 text-[var(--warning-foreground)]">
+        {issue ? <p><strong>Cannot verify workload status.</strong> {issue}</p> : (
+          <p>{onlyTables.size} {onlyTables.size === 1 ? 'table' : 'tables'} in this wave.
+            Open pause actions are recorded obligations, not unique resources.
+            Jobs: {impact.jobs} · Pipelines: {impact.pipelines} · Schema settings: {impact.schemas}.</p>
+        )}
+        <p>Shared jobs and pipelines can affect other tables. Confirm the workspace with each owner.</p>
+        {impact.details.some((r) => r.entity_kind === 'WRITER_JOB' || r.entity_kind === 'STREAM') &&
+          <p>Pausing writer and streaming jobs can cancel active runs. Verify every trigger and run.</p>}
+        {impact.details.some((r) => r.entity_kind === 'PIPELINE') && <p>Running pipelines will stop.</p>}
+        {(impact.schemas > 0 || impact.details.some((r) => r.entity_kind === 'PO' && !r.contextOnly)) &&
+          <p>Predictive Optimization affects the entire schema {label}, including other waves.</p>}
+        {headsUp.length > 0 && <p>Warn consumers about downtime until restoration: {headsUp.join(', ')}.</p>}
       </div>
+      <WorkloadRecords records={records} />
+      {issue && <WorkloadActions actions={queue.filter(isWorkloadOrManualAction)} />}
+      {!existing && impact.details.some((r) => r.entity_kind === 'COMPACTION_JOB') && <p>
+        Wait for active maintenance runs to finish. {WORKLOAD_COPY.maintenance}{' '}
+        <a href={`${WORKLOAD_COPY.guide}#verify-the-workspace-before-freezing`} className="underline" target="_blank" rel="noreferrer">
+          Using <code>confirm_maintenance_workspace</code> in Jobs
+        </a>
+      </p>}
 
-      {/* Three decision facts (mirror the convert card fact grid). */}
-      <div className="grid grid-cols-3 gap-3">
-        <DarkStat label="Schema" value={label} copyValue={label} hint="The freeze runs on one catalog.schema at a time." />
-        <DarkStat label="Will pause" value={`${affected.count} · auto-resumed`} hint="Jobs, streams, and Predictive Optimization pause now and restart after convert." />
-        <DarkStat label="Reversible" value="Exact" hint="Each item goes back to how it was. A job resumes only if it was running." />
-      </div>
-
-      {/* Collapsed "What pauses" — ordered detail on demand. */}
+      {/* This panel mounts only on explicit review. Name workloads before consent. */}
       {groups.length > 0 ? (
-        <details className="rounded-lg border border-[var(--border-on-dark)] bg-[var(--surface-deep-2)] p-3">
-          <summary className="cursor-pointer text-[11px] font-semibold uppercase tracking-[0.12em] text-[var(--label-on-dark)]">
-            What pauses · compaction → Predictive Optimization → pipelines → streams → writer jobs
-          </summary>
+        <div className="rounded-lg border border-[var(--border-on-dark)] bg-[var(--surface-deep-2)] p-3">
+          <p className="font-semibold text-[var(--fg-on-dark)]">
+            Inspect planned workloads and schema effects
+          </p>
           <div className="mt-2 flex flex-col gap-2">
             {groups.map((g) => (
               <div key={g.kind} className="text-xs">
                 <div className="font-semibold text-[var(--fg-on-dark)]">{g.kind}</div>
-                <ul className="mt-0.5 flex flex-col gap-0.5 font-mono text-[11px] text-[var(--fg-on-dark-2)]">
+                <ul className="mt-1 flex flex-col gap-1 font-mono text-[var(--fg-on-dark-2)]">
                   {g.items.map((it) => (
                     <li
-                      key={`${g.kind}:${it.full_name}:${it.entity_id ?? it.entity_name}`}
+                      key={JSON.stringify(it)}
                       className="flex items-start gap-1"
                     >
-                      <span className="min-w-0">{whatPausesItemLabel(it)}</span>
+                      <span className="min-w-0">{whatPausesItemLabel({ ...it, op_kind: null })}
+                        {it.entity_id && it.entity_id !== it.entity_name && <> · ID {it.entity_id}</>}
+                        {!onlyTables.has(it.full_name) && ' · outside this wave'}
+                      </span>
                       {it.full_name ? <CopyIconButton value={it.full_name} onDark /> : null}
                     </li>
                   ))}
@@ -1440,93 +817,83 @@ function GuidedFreezeCard({
               </div>
             ))}
           </div>
-        </details>
-      ) : null}
-
-      <div className="text-sm text-[var(--fg-on-dark-2)]">
-        <span className="text-[9px] font-semibold uppercase tracking-[0.12em] text-[var(--label-on-dark)]">After the freeze holds</span>{' '}
-        → Convert {label} · then unfreeze auto-restores every item at 05b.
-      </div>
-
-      {n.exact_command ? <RunItYourself command={n.exact_command} notebook="backend/notebooks/03c_freeze.py" /> : null}
-
-      {posture !== 'FREEZABLE' ? (
-        <div className="rounded-lg border border-[var(--warning-border)] bg-[var(--warning-bg)] p-3 text-sm text-[var(--warning-foreground)]">
-          {posture === 'MANUAL_ONLY' ? (
-            <>
-              <span className="font-semibold">Freeze is a no-op for {label}.</span> Nothing here can
-              be auto-paused — the only attributed work is {nManualLike} manual item
-              {nManualLike === 1 ? '' : 's'} you must stop yourself (see “What pauses” above).
-              Freezing changes nothing; resolve those, then convert.
-            </>
-          ) : (
-            <>
-              <span className="font-semibold">Nothing is attributed to {label}.</span> Freezing
-              changes nothing here — you can move straight to the convert gate.
-            </>
-          )}
         </div>
       ) : null}
 
-      <div className="flex items-center gap-3">
-        {cta.primary === 'RESOLVE_ACTIONS' ? (
-          <Button asChild className={PRIMARY_ON_DARK}>
-            <Link to="/runbook">Resolve open actions →</Link>
-          </Button>
-        ) : null}
-        {cta.primary === 'CONTINUE' ? (
-          <Button asChild className={PRIMARY_ON_DARK}>
-            <Link to="/waves">Continue to the convert gate →</Link>
-          </Button>
-        ) : null}
+      <div className="text-sm text-[var(--fg-on-dark-2)]">
+        Verify the pause before reviewing conversion. Restart and verify workloads separately afterward.
+      </div>
 
-        {cta.showFreeze ? (
+      <div className="flex flex-wrap items-center gap-3">
+        {issue && (
+          <Button asChild className={PRIMARY_ON_DARK}>
+            <Link to={issueHref(runbookHref(label), origin)}>Resolve open actions →</Link>
+          </Button>
+        )}
+
+        {!existing && <JobTriggerDialog
+          alias="freeze"
+          {...dialogProps(REVIEW_ENTRY.pausePreview, { scope: scope.label })}
+          triggerVariant="outline"
+          triggerClassName={OUTLINE_ON_DARK}
+          params={{ ...scope.params, confirm_execute: false }}
+        />}
+        {!issue && (
           <JobTriggerDialog
             alias="freeze"
-            triggerVariant={freezeDemoted ? 'outline' : 'default'}
-            triggerClassName={
-              freezeDemoted
-                ? 'border-white/20 bg-transparent text-[var(--fg-on-dark)] hover:bg-white/10 hover:text-[var(--fg-on-dark)]'
-                : PRIMARY_ON_DARK
-            }
+            triggerClassName={PRIMARY_ON_DARK}
             icon={<Snowflake className="size-4" aria-hidden />}
-            {...dialogProps(freezeDemoted ? DIALOG_COPY.pauseAnyway : DIALOG_COPY.pauseFirst, { scope: scopeLabel })}
+            {...dialogProps(REVIEW_ENTRY.pause, { scope: scope.label })}
             affected={{
-              count: affected.count,
-              scope: scopeLabel,
-              names: affected.names.slice(0, 12),
-              // Freeze pauses jobs/streams/PO — it does not change tables. Override the default
-              // convert wording so the confirm never claims "Tables this will change".
-              heading: 'What this freeze will pause',
-              unit: 'attributed entity',
-              unitPlural: 'attributed entities',
+              count: impact.names.length, scope: scope.label, names: impact.names.slice(0, 12),
+              heading: 'Planned pauses, including shared workloads', unit: 'recorded obligation',
             }}
-            notes={
-              headsUp.length > 0 ? (
-                <span>
-                  <strong>{headsUp.length} continuous writer(s)</strong> go into downtime until unfreeze —{' '}
-                  <span className="font-mono">{headsUp.join(', ')}</span>. Tell their consumers.
-                </span>
-              ) : null
-            }
-            params={
-              wavePin
-                ? { plan_run_id: wavePin.planRunId, wave_id: wavePin.waveId, confirm_execute: true }
-                : { target_schema: label, confirm_execute: true }
-            }
-            // job_03c_freeze tails the read-only conductor (recompute_next_step, run_if ALL_DONE),
-            // so the recommendation refreshes when the freeze FINISHES — no launch-time kick.
-            onSuccess={() => refetch()}
+            notes={headsUp.length ? `Warn consumers about downtime until restoration: ${headsUp.join(', ')}.` : undefined}
+            params={{ ...scope.params, confirm_execute: true }}
+            confirmText={wave.wave_id}
           />
-        ) : null}
+        )}
         <Button
           variant="outline"
           asChild
           className={OUTLINE_ON_DARK}
         >
-          <Link to={freezePlanHref(label)}>Review freeze plan →</Link>
+          <Link to={issueHref(freezePlanHref(label), origin)}>Review schema pause plan →</Link>
         </Button>
       </div>
+      <WorkloadInspection />
+    </div>
+  );
+}
+
+function GuidedRestoreCard({ wave, labels, members, queue, records, estateRecords }: WorkloadEvidence) {
+  const scope = finishScope({ planRunId: wave.plan_run_id, waveId: wave.wave_id,
+    selector: labels.length === 1 ? labels[0] : undefined });
+  const pin = workloadPin('unfreeze_verify', { ...scope.params, confirm_execute: true });
+  if (scope.grain !== 'wave' || !pin) return <ReviewInWavesButton wave={wave} />;
+  const review = reviewWorkloads(pin, members, queue, estateRecords, []);
+  const consistent = review.kind === 'ready';
+  return (
+    <div className="space-y-3 text-sm [overflow-wrap:anywhere]">
+      <p role="status" aria-atomic="true">
+        <strong>{WORKLOAD_COPY.restart}.</strong> Table validation and a restored schedule do not prove a workload started.
+        {!consistent && ` ${review.problems.join(' ')} ${WORKLOAD_COPY.pending}`}
+      </p>
+      <WorkloadRecords records={records} />
+      <WorkloadActions actions={queue.filter(isRestoreAction)} />
+      <p>Preserve prior pauses. {WORKLOAD_COPY.forward} Check that no trigger can run VACUUM
+        inside any table’s 14-day rollback window.</p>
+      <p>Restart all affected streaming readers and writers from their checkpoints, never with a full refresh.
+        Verify each new run after this conversion. {WORKLOAD_COPY.rollback}</p>
+      {consistent && <div className="flex flex-wrap gap-3">
+        <JobTriggerDialog alias="unfreeze_verify" triggerVariant="outline" triggerClassName={OUTLINE_ON_DARK}
+          {...dialogProps(REVIEW_ENTRY.restartPreview, { scope: scope.label })}
+          params={{ ...scope.params, confirm_execute: false }} />
+        <JobTriggerDialog alias="unfreeze_verify" triggerClassName={PRIMARY_ON_DARK}
+          {...dialogProps(REVIEW_ENTRY.restart, { scope: scope.label })}
+          params={{ ...scope.params, confirm_execute: true }} confirmText={wave.wave_id} />
+      </div>}
+      <WorkloadInspection />
     </div>
   );
 }
@@ -1536,35 +903,80 @@ function GuidedFreezeCard({
  * identity only the privileges it can grant itself (recorded in ownership_ledger, revoked at
  * cleanup) and leaves the rest MANUAL with a grant script. Ownership never changes.
  * Pinned to the routed wave (plan_run_id + wave_id), so it never grants on a table the plan holds
- * back; schema scope only when no plan is pinned; neither falls back to Waves.
+ * back. Never fall back to a schema grant.
  */
 function GuidedLeaseCta({ n }: { n: NextAction }) {
-  const scope = finishScope({ planRunId: n.plan_run_id, waveId: n.next_wave_id, selector: n.next_selector });
-  if (!scope.ok) return <ReviewInWavesButton />;
+  const { focus } = useFocusMode();
+  const origin = useIssueLinkOrigin({ plan: n.plan_run_id, wave: n.next_wave_id, focus: focus ?? undefined });
+  const ownership = issueHref('/workstreams/ownership', origin);
+  const review = useConvertPreflight({ plan_run_id: n.plan_run_id, wave_id: n.next_wave_id, bucket: n.next_bucket });
+  const scope = finishScope({ planRunId: n.plan_run_id, waveId: n.next_wave_id });
+  if (scope.grain !== 'wave') return <ReviewInWavesButton />;
+  if (!review) return <p role="status">{copy.checkingAuthority}</p>;
+  if (review.kind === 'inspect' && review.reason === 'operation') return <WorkloadInspection message={copy.interrupted} />;
+  const report = review.report;
+  if (review.kind !== 'inspect' || review.reason !== 'verdict' || report?.verdict !== 'NEEDS_PERMISSION'
+    || report.wave_id !== n.next_wave_id || report.plan_run_id !== n.plan_run_id || report.bucket !== n.next_bucket) {
+    return <p role="status">{copy.authorityUnknown}{' '}
+      <Link className="underline" to={ownership}>{LABEL_COPY.review}</Link>
+    </p>;
+  }
+  // The service, not this page, decides whether Authorize can close the gap.
+  // Missing membership evidence still leaves its requests available to relay.
+  const { authority, external_readers: readers } = report.impacts;
+  const warning = preconvertReaderWarning(readers.undecided.length, readers.fgac_required.length);
+  const members = new Map(report.members?.map((member) => [member.full_name, member]));
+  const targets = new Set(report.actionable_members?.map((member) => member.full_name));
+  const matched = review.locations.length > 0 && targets.size === count(n.remaining_tables)
+    && targets.size === authority.total && targets.size === report.actionable_members?.length
+    && report.actionable_members.every((target) => {
+      const member = members.get(target.full_name);
+      return member?.state === 'DRY_RUN_OK' && member.eligibility === 'ELIGIBLE'
+        && member.state_revision === target.state_revision && member.full_name.startsWith(`${n.next_group_key}.`);
+    }) && authority.not_authorized === authority.tables.length
+    && authority.tables.every((t) => targets.delete(t.full_name));
+  const actionable = matched && authority.authorize_can_close && !authority.unverified && !authority.unevaluated
+    && authority.not_authorized > 0 && authority.tables.every((t) => t.status === 'SELF_AUTHORIZABLE' && t.missing.length > 0);
   return (
-    <JobTriggerDialog
-      alias="lease_ownership"
-      {...dialogProps(DIALOG_COPY.leaseOwnership, { scope: scope.label })}
-      triggerClassName={PRIMARY_ON_DARK}
-      params={{ ...scope.params, confirm_execute: true }}
-    />
+    <div className="flex flex-col gap-3">
+      {warning && <p>{warning}</p>}
+      {!matched && <p role="status">{copy.authorityUnknown}</p>}
+      <p>Job identity: <code>{authority.actor ?? 'Unknown'}</code> · {authority.text}</p>
+      <ul className="space-y-2">
+        {authority.tables.map((p) => <li key={p.full_name} className="space-y-1">
+          <p><code>{p.full_name}</code> · Missing: {p.missing.join(', ') || 'Unknown'}</p>
+          {p.reason && <p>{p.reason}</p>}
+          {p.grant_requests.map((request) => <p key={request.statement} className="select-text whitespace-pre-wrap">
+            {request.ask_text}
+          </p>)}
+        </li>)}
+      </ul>
+      <div className="flex flex-wrap gap-2">
+        {matched && authority.actor && <JobTriggerDialog
+          alias="lease_ownership"
+          {...dialogProps(DIALOG_COPY.leasePlan, { scope: scope.label })}
+          triggerVariant="outline"
+          triggerClassName={OUTLINE_ON_DARK}
+          params={{ ...scope.params, confirm_execute: false }}
+        />}
+        {actionable && authority.actor ? <JobTriggerDialog
+          alias="lease_ownership"
+          {...dialogProps(DIALOG_COPY.leaseOwnership, { scope: scope.label })}
+          triggerLabel={copy.steps.lease.title}
+          affected={{ count: authority.tables.length, scope: scope.label, heading: copy.grants(authority.actor),
+            names: authority.tables.map((t) => `${t.full_name}: ${t.missing.join(', ')}`) }}
+          triggerClassName={PRIMARY_ON_DARK}
+          params={{ ...scope.params, confirm_execute: true }}
+          confirmText={n.next_wave_id}
+        /> : <Link className="underline" to={ownership}>{LABEL_COPY.recheckPermissions}</Link>}
+      </div>
+    </div>
   );
 }
 
-/**
- * Prep wave breakdown — which wave(s) the schema-scoped dry-run covers, each with its table
- * count, marking the wave the conductor starts from (next_wave_id). The dry-run (campaign) is
- * scoped by schema, and the planner can slice one schema into several waves, so this answers
- * "which wave?" in place. Self-fetches wave_plan_status (deduped by the hook, like
- * LocationPlanForScope self-fetches schema_locations) and filters to the recommendation's
- * group_key — the same filter convert scoping uses. Renders nothing until data is present.
- * Mounted by ResolutionCard for next_step_kind === 'prep' only.
- */
-function PrepWavesBreakdown({ n }: { n: NextAction }) {
-  const q = useMigrationQuery('wave_plan_status', {});
-  if (q.loading || q.error || !q.data) return null;
-
-  const view = prepWavesView(q.data, {
+/** Show siblings in the published group. The schema check can also cover unplanned tables. */
+function PrepWavesBreakdown({ n, waves }: { n: NextAction; waves: Evidence['waves'] }) {
+  const view = prepWavesView(waves, {
     groupKey: n.next_group_key,
     triggerWaveId: n.next_wave_id,
   });
@@ -1620,8 +1032,8 @@ function PrepWavesBreakdown({ n }: { n: NextAction }) {
       </div>
       <div className="text-[10px] text-[var(--label-on-dark)]">
         {view.multiWave
-          ? `Total: ${view.totalTables} table${view.totalTables === 1 ? '' : 's'} across ${view.waveCount} waves — the dry-run re-checks every table in this schema.`
-          : 'The dry-run re-checks every table in this wave. Counts are planned tables, not remaining.'}
+          ? `Plan: ${view.totalTables} table${view.totalTables === 1 ? '' : 's'} across ${view.waveCount} waves. The dry run checks the schema, not just these waves.`
+          : 'Counts are planned tables. A schema check can include other tables.'}
       </div>
       {view.spansSchemas ? (
         <div className="flex items-center gap-1 text-[10px] text-[var(--label-on-dark)]">
@@ -1633,412 +1045,61 @@ function PrepWavesBreakdown({ n }: { n: NextAction }) {
   );
 }
 
-/**
- * Shared convert-scope resolver — the single source of truth for "what will a guided convert
- * actually act on", consumed by BOTH the `ResolutionCard` anchor (so the face count matches) and
- * `GuidedConvertCta` (so the gate matches). Everything downstream — the `Tables` anchor, the
- * `ConvertWavesBreakdown`, the inline location scope, and the gate's "Convert N of M" — reads from
- * here, so they can never drift from each other or from the job.
- *
- * `scopeWaves` is filtered exactly as the gate filters: by `next_wave_id` when present (the normal
- * per-wave recommendation, incl. the pilot), else by `group_key` (the schema-scoped set). `impact`
- * is the truthful `willAct` over that set; `guided` resolves the wave-vs-schema selector the gate
- * sends. Self-fetches `wave_plan_status` (deduped by the hook), so every consumer can call it.
- */
-function useConvertScope(n: NextAction) {
-  const { focus } = useFocusMode();
-  const waveId = n.next_wave_id || '';
-  const selector = n.next_selector || '';
-  const isStreaming = n.next_bucket === 'streaming';
-  const planQ = useMigrationQuery('wave_plan_status', {});
-  const scopeWaves = (planQ.data ?? []).filter((r) => {
-    if (waveId) return r.wave_id === waveId;
-    if (selector) return r.group_key === selector;
-    return false;
-  });
-  const impact = computeConvertImpact(scopeWaves, isStreaming);
-  // Freeze needs the precise (plan_run_id, wave_id) pin — the 03c notebook rejects wave_id alone
-  // ("no implicit freeze-all"). Source it from the wave's own plan row (fall back to the single
-  // current plan); when absent (plan still loading), a wave freeze is not offered.
-  const planRunId = scopeWaves[0]?.plan_run_id ?? planQ.data?.[0]?.plan_run_id ?? null;
-  // Confirm-token unification: a single-wave schema recommendation (e.g. the pilot) confirms and
-  // sends the wave id; a genuinely multi-wave schema stays schema-scoped. Gate the decision on the
-  // plan being loaded so the token never flips mid-load (a >1 count keeps the schema path).
-  const wavesInSelector = selector ? (planQ.loading ? 2 : scopeWaves.length) : 0;
-  const guided = guidedConvertScope({
-    nextWaveId: waveId,
-    nextSelector: selector,
-    wavesInSelector,
-    nextBucket: n.next_bucket,
-    forceWave: focus !== null,
-  });
-  return { waveId, selector, isStreaming, planQ, scopeWaves, impact, planRunId, guided };
-}
-
-/** The resolved breakdown scope for a convert/resume step — what `ConvertWavesBreakdown` renders
- *  and what the inline location panel is scoped to. Mirrors `guidedConvertScope` exactly. */
-function convertBreakdownScope(guided: ReturnType<typeof guidedConvertScope>): BreakdownScope {
-  return guided.useWaveScope
-    ? { mode: 'wave', waveId: guided.confirmTarget }
-    : { mode: 'schema', groupKey: guided.confirmTarget };
-}
-
-/**
- * Convert wave breakdown — which wave(s) this `SET MANAGED` will cover, each with the tables it
- * will act on (willAct = DRY_RUN_OK, matching the anchor + gate), plus where the data moves. The
- * scope mirrors `guidedConvertScope` EXACTLY: one wave for the pilot / single-wave schema (a pilot
- * shows one line, never its schema's 34), the whole schema for a genuinely multi-wave non-pilot
- * schema (converted one wave at a time). Self-fetches `wave_plan_status` via the shared resolver
- * (deduped). Mounted by ResolutionCard for next_step_kind ∈ {convert, resume} only.
- */
-function ConvertWavesBreakdown({ n }: { n: NextAction }) {
-  const { planQ, guided, isStreaming, waveId, selector } = useConvertScope(n);
-  if (planQ.loading || planQ.error || !planQ.data) return null;
-
-  const scope = convertBreakdownScope(guided);
-  const view = waveBreakdownView(planQ.data, {
-    scope,
-    triggerWaveId: n.next_wave_id,
-    countMode: 'willAct',
-    includeStreaming: isStreaming,
-  });
-  if (view.waveCount === 0) return null;
-
-  // Pilot look-ahead (honest, OUTSIDE this convert): the rest of the pilot's schema converts in
-  // later wave(s) AFTER the pilot validates. Surface it so "what about the others?" is answered
-  // without implying they are in this launch.
-  const isPilot = guided.useWaveScope && n.next_bucket === 'pilot';
-  const siblings = isPilot
-    ? planQ.data.filter(
-        (r) =>
-          (r.group_key ?? '') === selector &&
-          (r.wave_id ?? '') !== waveId &&
-          (r.wave_id ?? '') !== '',
-      )
-    : [];
-  const siblingTables = siblings.reduce((s, r) => s + Number(r.total_tables ?? 0), 0);
-  const siblingWaveOrder = siblings.length === 1 ? Number(siblings[0].wave_order ?? 0) : null;
-
+function ConvertWavesBreakdown({ wave, waves }: { wave: WaveRow; waves: Evidence['waves'] }) {
+  const siblings = waves.filter((w) => w.group_key === wave.group_key && w.wave_id !== wave.wave_id);
   return (
-    <div className="flex flex-col gap-2 rounded-lg border border-white/10 bg-black/10 p-3">
-      <SectionHeader
-        variant="label"
-        onDark
-        icon={<Layers className="size-3.5" aria-hidden />}
-        copy={SECTION_COPY.overview.convertWaves}
-        title={`${SECTION_COPY.overview.convertWaves.title} (${view.waveCount})`}
-      />
-      <div className="flex flex-col divide-y divide-white/5">
-        {view.waves.map((w) => (
-          <div
-            key={w.waveId}
-            className="flex items-center justify-between gap-3 py-1.5 first:pt-0 last:pb-0"
-          >
-            <div className="flex min-w-0 items-center gap-2">
-              <span className="truncate font-mono text-[11px] text-[var(--fg-on-dark)]">
-                {w.waveLabel}
-              </span>
-              {w.copyValue ? <CopyIconButton value={w.copyValue} onDark /> : null}
-              <span className="shrink-0 text-[10px] tabular-nums text-[var(--label-on-dark)]">
-                #{w.waveOrder}
-              </span>
-              {w.isTrigger ? (
-                <span className="shrink-0 rounded border border-[var(--brand)]/50 px-1.5 py-0.5 text-[9px] font-semibold uppercase tracking-[0.1em] text-[var(--fg-on-dark-2)]">
-                  converts first
-                </span>
-              ) : null}
-              {view.spansSchemas && w.schema ? (
-                <span className="shrink-0 truncate font-mono text-[10px] text-[var(--label-on-dark)]">
-                  {w.schema}
-                </span>
-              ) : null}
-            </div>
-            <div className="flex shrink-0 items-center gap-2">
-              <span className="rounded border border-white/15 px-1.5 py-0.5 text-[9px] font-medium uppercase tracking-[0.1em] text-[var(--fg-on-dark-2)]">
-                {w.state || '—'}
-              </span>
-              <span
-                className="text-[11px] tabular-nums text-[var(--fg-on-dark)]"
-                title={`${w.willActCount} ready to convert (DRY_RUN_OK) · ${w.plannedCount} planned · ${w.remainingCount} remaining`}
-              >
-                {w.tableCount} table{w.tableCount === 1 ? '' : 's'}
-              </span>
-            </div>
-          </div>
-        ))}
-      </div>
-      <div className="text-[10px] text-[var(--label-on-dark)]">
-        {view.multiWave
-          ? `Total: ${view.totalTables} table${view.totalTables === 1 ? '' : 's'} across ${view.waveCount} waves — converted one wave at a time (concurrency 1, pilot order first).`
-          : 'Converts this wave. Counts are tables ready to convert (DRY_RUN_OK), matching the gate.'}
-      </div>
-      {isPilot && siblings.length > 0 ? (
-        <div className="text-[10px] text-[var(--label-on-dark)]">
-          The rest of <span className="font-mono">{selector}</span> ({siblingTables} table
-          {siblingTables === 1 ? '' : 's'}
-          {siblingWaveOrder !== null ? `, wave #${siblingWaveOrder}` : ` across ${siblings.length} waves`}
-          ) converts after the pilot validates — not in this launch.
-        </div>
-      ) : null}
-      {view.spansSchemas ? (
-        <div className="flex items-center gap-1 text-[10px] text-[var(--label-on-dark)]">
-          <TriangleAlert className="size-3" aria-hidden />
-          This wave spans several schemas. Convert runs one schema at a time.
-        </div>
-      ) : null}
-      {/* Where this convert moves the data — scope roots (not per-table paths), scoped exactly
-          like the convert (wave for the pilot/single; schema for a multi-wave schema). Renders
-          nothing until schema_locations has data, so no empty divider. */}
-      <LocationPlanForScope
-        waveId={guided.useWaveScope ? guided.confirmTarget : undefined}
-        schema={guided.useWaveScope ? undefined : guided.confirmTarget}
-        title={SECTION_COPY.overview.whereDataMoves.title}
-        onDark
-        bare
-      />
+    <div className="space-y-2 rounded-lg border border-white/10 bg-black/10 p-3 text-xs">
+      <SectionHeader variant="label" onDark copy={REVIEW_ENTRY.convertWaves} />
+      <p>
+        <CopyableName value={wave.wave_id} onDark /> · {wave.wave_label} · {wave.bucket} ·
+        {' '}{wave.total_tables} planned · plan <CopyableName value={wave.plan_run_id} onDark />
+      </p>
+      {siblings.length > 0 && <p>
+        {siblings.length} other wave{siblings.length === 1 ? '' : 's'} in {wave.group_key} outside this review:
+        {' '}{siblings.map((w) => w.wave_id).join(', ')}.
+      </p>}
+      <LocationPlanForScope waveId={wave.wave_id} title={SECTION_COPY.overview.whereDataMoves.title} onDark bare />
     </div>
   );
 }
 
-/**
- * Guided convert — the same ConvertGateDialog Waves uses for a GO non-streaming wave.
- * Scope is fixed by the recommendation (target_schema = next_selector). Convert (expert)
- * stays the hand-scoped on-ramp; this CTA must not dump the operator there.
- */
-function GuidedConvertGate({ n, skip }: { n: NextAction; skip?: { openCount: number; requireRecencyAck: boolean } }) {
-  const { runs, refetch } = useActiveRuns();
-  // The readiness (campaign) job the prep-first CTA fires — watched here so the button gates
-  // and a running-strip with a live deep link appears, exactly like the profiler/step strips.
-  const campaignRun = runs.find((r) => r.alias === 'campaign') ?? null;
-  // The conductor (Recalculate) run — watched for the stale-recompute running strip.
-  const conductorRun = runs.find((r) => r.alias === 'conductor') ?? null;
-  // The convert run itself (job_04_convert) — watched so the gate reflects an in-flight
-  // conversion. The server 409-de-dups a duplicate launch regardless, but a live button must
-  // not invite a click it will reject. The parent ResolutionCard already shows the "This step
-  // is running now" strip (matched on job_04_convert), so we only disable+relabel here.
-  const convertRun = runs.find((r) => r.alias === 'convert') ?? null;
-  // Scope/impact/guided come from the shared resolver so the gate can never disagree with the
-  // card's anchor + breakdown. gateQ/membersQ are gate-only reads and stay local.
-  const { waveId, selector, isStreaming, planQ, impact, planRunId, guided } = useConvertScope(n);
-  const gateQ = useMigrationQuery('wave_gate_latest', {});
-  const membersQ = useMigrationQuery('wave_members', { wave_id: sql.string(waveId || '_') });
-  // Convert-permission coverage (pre-convert): the stored convert_authority verdicts for this wave.
-  const ownQ = useMigrationQuery('convert_authority_for_wave', { wave_id: sql.string(waveId || '_') });
-
-  const members = waveId ? (membersQ.data ?? []) : [];
-  const convertible = members.filter((r) => (r.state ?? '').toUpperCase() !== 'BLOCKED');
-  // Runnable = what convert will ACTUALLY touch (DRY_RUN_OK / CONVERTING) — the truthful basis
-  // for both the count and the names list, so they agree with the "Convert N of M" headline.
-  const runnable = members.filter((r) => RUNNABLE_MEMBER_STATES.has((r.state ?? '').toUpperCase()));
-  const blocked = members.filter((r) => (r.state ?? '').toUpperCase() === 'BLOCKED');
-  const waitingOnMembers = Boolean(waveId) && membersQ.loading;
-
-  // Truthful count: reflect what convert will act on (willAct, from the shared resolver). While
-  // the plan is still loading impact is all-zeros, so fall back to the non-blocked membership to
-  // avoid flashing "0".
-  const count = waitingOnMembers ? 0 : planQ.loading ? convertible.length : impact.willAct;
-  const scope = selector || waveId || 'this step';
-  const sentence = convertImpactSentence(scope, impact);
-  const coverage = waveId ? coverageForWave(gateQ.data ?? [], waveId) : undefined;
-  const readiness = waveId ? readinessProvenance(gateQ.data ?? [], waveId, undefined, selector) : undefined;
-  // Applied-freeze continuity (gate-wide, mirrors ConvertPage): a freeze that already ran for
-  // this wave (freeze_ledger FROZEN rows). Per-wave, so single-wave scope only — a schema/bucket
-  // selector resolves to many waves at run time → undefined (unchanged multi-wave behavior).
-  const ledgerQ = useMigrationQuery('freeze_ledger_open', {});
-  const appliedFreeze = waveId
-    ? appliedFreezeForScope(ledgerQ.data ?? [], { waveId })
-    : undefined;
-  // Pass the raw rows (undefined while loading / soft-failed → UNEVALUATED, rendered as nothing).
-  const ownership = waveId ? ownershipForWave(ownQ.data) : undefined;
-
-  // Stale-recommendation backstop: next_step_kind is a stored snapshot. If the wave finished
-  // converting since the conductor last ran, the row still says "convert" while the live
-  // counts show nothing left to act on. Detect that and lead with Recalculate.
-  const recommendationStale = isConvertRecommendationStale({
-    isConvertStep: n.next_step_kind !== 'resume',
-    willAct: impact.willAct,
-    alreadyDone: impact.alreadyDone,
+function GuidedConvertGate({ n, wave }: { n: NextAction; wave: WaveRow }) {
+  const origin = useGroupOrigin(wave);
+  const { runs } = useActiveRuns();
+  const actionable = reviewCount(wave);
+  const mode = convertCtaMode({
+    kind: n.next_step_kind,
+    active: runs.some((run) => run.alias === 'convert' || run.alias === 'bulk_convert'),
+    bucket: wave.bucket,
+    actionable,
+    remaining: count(wave.remaining_tables),
   });
-  const ctaMode = convertCtaMode({
-    // Prep-first only makes sense before a conversion starts: a RESUME step is
-    // mid-conversion, so never demote it to "run readiness check first".
-    isConvertStep: n.next_step_kind !== 'resume',
-    readinessEvaluated: n.readiness_evaluated,
-    selector,
-    recommendationStale,
-  });
-
-  // A convert is already in flight for this control plane: disable the gate so the button
-  // matches the running strip above it. Re-launching would 409 server-side anyway; screens
-  // re-read automatically when the run finishes (ActiveRunsProvider), restoring the live CTA.
-  if (convertRun) {
-    return (
-      <Button variant="destructive" disabled aria-label="A conversion is already running">
-        Convert is running…
+  if (mode === 'inspect') return <Link to={issueHref('/runs', origin)} className="underline">{copy.activity}</Link>;
+  if (mode === 'stale-recompute' || !actionable) return <>
+    <p>Cannot confirm the remaining work. Refresh the recommendation or inspect the plan.</p>
+    <ReviewInWavesButton />
+  </>;
+  if (mode === 'select-streaming') {
+    const query = new URLSearchParams({ plan: wave.plan_run_id, wave: wave.wave_id });
+    return <>
+      <p>{REVIEW_ENTRY.streamWarning}</p>
+      <Button asChild className={PRIMARY_ON_DARK}>
+        <Link to={issueHref(`/workstreams/streaming?${query}`, origin)}>Select a streaming wave</Link>
       </Button>
-    );
+    </>;
   }
-
-  if (waitingOnMembers) {
-    return (
-      <Button variant="destructive" disabled>
-        Open the convert gate
-      </Button>
-    );
-  }
-
-  // Both non-default modes demote Convert to a quiet, on-dark "Convert anyway…" secondary
-  // (stock `outline` renders near-white and illegible on this dark card).
-  const demoted = ctaMode !== 'convert';
-  const convertGate = (
+  return (
     <ConvertGateDialog
-      triggerLabel={
-        skip ? (
-          fillCopy(LABEL_COPY.convertSkipping, { count: skip.openCount })
-        ) : demoted ? (
-          LABEL_COPY.convertAnyway
-        ) : (
-          <span className="inline-flex items-center gap-2">
-            {LABEL_COPY.openConvert}
-            <ArrowRight className="size-4" aria-hidden />
-          </span>
-        )
-      }
-      triggerVariant={demoted ? 'outline' : 'destructive'}
-      triggerClassName={
-        demoted
-          ? 'border-white/20 bg-transparent text-[var(--fg-on-dark)] hover:bg-white/10 hover:text-[var(--fg-on-dark)]'
-          : undefined
-      }
-      title={stepTitle(n.next_step_kind, n.next_step_title)}
-      description={sentence.headline}
-      affected={{
-        count,
-        scope,
-        names: runnable.map((r) => r.full_name).slice(0, 25),
-      }}
-      // Empty-state (willAct===0) only once the plan is loaded, so a mid-load zero never
-      // renders a false "nothing to convert".
-      impact={planQ.loading ? undefined : impact}
-      isStreaming={isStreaming}
-      coverage={coverage}
-      appliedFreeze={appliedFreeze}
-      readiness={readiness}
-      confirmTarget={guided.confirmTarget}
-      // Preflight keyed EXACTLY to the guided scope: the `wave:<id>` token for a wave-scoped
-      // convert (so a multi-wave schema never mis-resolves), else the schema selector.
-      preflightTarget={guided.useWaveScope && waveId ? `wave:${waveId}` : selector || undefined}
-      confirmKind={guided.kind}
-      convertParams={(() => {
-        const base: TriggerParams = guided.useWaveScope
-          ? {
-              wave_ids: waveId,
-              confirm_compaction_paused: true,
-              include_streaming: isStreaming ? true : undefined,
-            }
-          : {
-              target_schema: selector,
-              confirm_compaction_paused: true,
-              include_streaming: isStreaming ? true : undefined,
-            };
-        return skip ? consciousSkipConvertParams(base) : base;
-      })()}
-      openPreConvertActions={skip?.openCount}
-      compactionOverride={skip?.requireRecencyAck}
-      freezeParams={
-        guided.useWaveScope
-          ? planRunId
-            ? { plan_run_id: planRunId, wave_id: waveId }
-            : undefined
-          : { target_schema: selector }
-      }
-      ownership={ownership}
-      leaseParams={
-        guided.useWaveScope
-          ? planRunId
-            ? { plan_run_id: planRunId, wave_id: waveId }
-            : undefined
-          : { target_schema: selector }
-      }
-      locationSlot={
-        <LocationPlanForScope
-          waveId={guided.useWaveScope ? waveId : undefined}
-          schema={guided.useWaveScope ? undefined : selector}
-          bare
-        />
-      }
-      notes={
-        <>
-          <span>{sentence.disclosure}</span>
-          {blocked.length > 0 ? (
-            <span>
-              {blocked.length} member{blocked.length === 1 ? '' : 's'} in BLOCKED state will not
-              convert — the job skips them.
-            </span>
-          ) : null}
-        </>
-      }
-      onSuccess={() => refetch()}
+      planRunId={wave.plan_run_id}
+      waveId={wave.wave_id}
+      bucket={wave.bucket}
+      count={actionable}
     />
   );
-
-  if (ctaMode === 'stale-recompute') {
-    return (
-      <div className="flex flex-col gap-3">
-        {conductorRun ? (
-          <RunningStrip run={conductorRun} message={ACTION_COPY.refreshRecommendation.running} />
-        ) : null}
-        <div className="rounded-lg border border-[var(--warning-border)] bg-[var(--warning-bg)] px-3 py-2 text-sm text-[var(--warning-foreground)]">
-          This recommendation was computed before {scope} finished converting — all{' '}
-          {impact.alreadyDone} table{impact.alreadyDone === 1 ? '' : 's'} in this scope are
-          already migrated. Refresh the next step (it moves to the check or the next wave). Convert stays available below, but it would be a no-op here.
-        </div>
-        <RederiveAction
-          alias="conductor"
-          copy={ACTION_COPY.refreshNextStep}
-          triggerVariant="default"
-          triggerSize="default"
-          scopeLabel="the recommendation"
-        />
-        {convertGate}
-      </div>
-    );
-  }
-
-  if (ctaMode !== 'prep-first') {
-    return convertGate;
-  }
-
-  return (
-    <div className="flex flex-col gap-3">
-      {campaignRun ? (
-        <RunningStrip run={campaignRun} message="The readiness check is running now" />
-      ) : null}
-      <div className="rounded-lg border border-[var(--info-border)] bg-[var(--info-bg)] px-3 py-2 text-sm text-[var(--info-foreground)]">
-        No readiness check has evaluated this scope yet. Run it first — it dry-runs every
-        table and records the coverage verdict. Convert stays available below.
-      </div>
-      <JobTriggerDialog
-        alias="campaign"
-        {...dialogProps(DIALOG_COPY.readinessFirst, { scope: selector })}
-        triggerLabel={
-          <span className="inline-flex items-center gap-2">
-            {DIALOG_COPY.readinessFirst.label}
-            <ArrowRight className="size-4" aria-hidden />
-          </span>
-        }
-        triggerVariant="default"
-        triggerClassName={PRIMARY_ON_DARK}
-        params={{ target_schema: selector }}
-      />
-      {convertGate}
-    </div>
-  );
 }
 
-/** Guided convert CTA (normal mode) — the reused gate with no conscious-skip context. */
-function GuidedConvertCta({ n }: { n: NextAction }) {
-  return <GuidedConvertGate n={n} />;
+function GuidedConvertCta({ n, wave }: { n: NextAction; wave: WaveRow }) {
+  return <GuidedConvertGate n={n} wave={wave} />;
 }
 
 /**
@@ -2047,14 +1108,13 @@ function GuidedConvertCta({ n }: { n: NextAction }) {
  * Progress is deliberately coarse — the active-runs wire shape carries lifecycle + start time,
  * not a per-table count (delta O1) — so it reports what is real: running, how long, view run.
  */
-function RunningStrip({ run, message }: { run: ActiveRun; message: string }) {
+function RunningStrip({ run }: { run: ActiveRun }) {
   const now = useNowEveryMinute();
   const elapsed = run.start_time != null ? formatAgo(run.start_time, now) : null;
   return (
-    <div className="flex flex-wrap items-center gap-2 rounded-lg border border-[var(--info-border)] bg-[var(--info-bg)] px-3 py-2 text-[var(--info-foreground)]">
-      <Loader2 className="size-4 shrink-0 animate-spin" aria-hidden />
-      <span className="text-sm font-medium">{message}</span>
-      <span className="text-xs opacity-80">— screens refresh on their own when it finishes.</span>
+    <div role="status" className="flex flex-wrap items-center gap-2 rounded-lg border border-[var(--info-border)] bg-[var(--info-bg)] px-3 py-2 text-[var(--info-foreground)]">
+      <Loader2 className="size-4 shrink-0 motion-safe:animate-spin" aria-hidden />
+      <span className="text-sm font-medium">{run.state === 'RUNNING' ? 'Running' : 'Submitted'} · {run.alias} · {run.run_id}</span>
       {elapsed ? <span className="text-xs opacity-80">· started {elapsed}</span> : null}
       {run.run_page_url ? (
         <a
@@ -2071,67 +1131,7 @@ function RunningStrip({ run, message }: { run: ActiveRun; message: string }) {
   );
 }
 
-// Mutation badge. `kind` lets reversible-metadata steps (lease/freeze/unfreeze) read honestly as
-// "Reversible metadata change" rather than the misleading "Changes no tables" (== "does nothing").
-// `mutates` stays authoritative for the SET MANAGED case (journey.pure `mutationBadge`).
-function MutationBadge({ mutates, kind }: { mutates: boolean; kind?: string | null }) {
-  const { label, tone } = mutationBadge(kind, mutates);
-  const toneCls =
-    tone === 'mutates'
-      ? 'border-[var(--warning-border)] bg-[var(--warning-bg)] text-[var(--warning-foreground)]'
-      : tone === 'metadata'
-        ? 'border-[var(--info-border)] bg-[var(--info-bg)] text-[var(--info-foreground)]'
-        : 'border-[var(--success-border)] bg-[var(--success-bg)] text-[var(--success-foreground)]';
-  return (
-    <span
-      className={`rounded-md border px-2 py-0.5 text-[10px] font-semibold uppercase tracking-[0.1em] ${toneCls}`}
-    >
-      {label}
-    </span>
-  );
-}
-
-/** The next-step card's Ready line: advisory, never a gate (readinessVerdict.pure). */
-function ReadinessLine({ verdict }: { verdict: ReadinessVerdict }) {
-  const toneCls =
-    verdict.tone === 'success'
-      ? 'border-[var(--success-border)] bg-[var(--success-bg)] text-[var(--success-foreground)]'
-      : verdict.tone === 'warning'
-        ? 'border-[var(--warning-border)] bg-[var(--warning-bg)] text-[var(--warning-foreground)]'
-        : 'border-white/10 bg-black/10 text-[var(--fg-on-dark)]';
-  return (
-    <p data-verdict={verdict.tone} className={`rounded-lg border px-3 py-2 text-sm ${toneCls}`}>
-      {verdict.lead ? <strong className="font-semibold">{verdict.lead} </strong> : null}
-      {verdict.text}
-    </p>
-  );
-}
-
-/** The small outlined chip naming the step kind on the dark next-step card. */
-function StepChip({ children }: { children: ReactNode }) {
-  return (
-    <span className="rounded-md border border-white/15 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-[0.12em] text-[var(--fg-on-dark-2)]">
-      {children}
-    </span>
-  );
-}
-
-function FlagCheck({ label, owed, hint }: { label: string; owed: boolean; hint?: string }) {
-  return (
-    <span className="inline-flex items-center gap-1.5 text-xs text-[var(--fg-on-dark)]">
-      {owed ? (
-        <CircleDashed className="size-4 text-[var(--warning-foreground)]" aria-hidden />
-      ) : (
-        <CircleCheck className="size-4 text-[var(--success-foreground)]" aria-hidden />
-      )}
-      {label}
-      {hint ? <InfoHint text={hint} label={`${label}: ${hint}`} /> : null}
-      <span className="sr-only">{owed ? ' — owed' : ' — clear'}</span>
-    </span>
-  );
-}
-
-function RunItYourself({ command, notebook }: { command: string; notebook: string | null }) {
+function PreparationCommand({ command }: { command: string }) {
   const [open, setOpen] = useState(false);
   return (
     <div className="rounded-lg border border-white/10">
@@ -2139,13 +1139,13 @@ function RunItYourself({ command, notebook }: { command: string; notebook: strin
         type="button"
         onClick={() => setOpen((v) => !v)}
         aria-expanded={open}
-        className="flex w-full items-center justify-between gap-2 px-3 py-2 text-xs font-medium text-[var(--fg-on-dark-2)] transition-colors hover:text-[var(--fg-on-dark)]"
+        className="flex w-full items-center justify-between gap-2 px-3 py-2 text-xs font-medium text-[var(--fg-on-dark-2)] motion-safe:transition-colors hover:text-[var(--fg-on-dark)]"
       >
         <span className="inline-flex items-center gap-2">
           <Terminal className="size-3.5" aria-hidden />
           {SECTION_COPY.overview.runItYourself.title}
         </span>
-        <ChevronDown className={`size-4 transition-transform ${open ? 'rotate-180' : ''}`} aria-hidden />
+        <ChevronDown className={`size-4 motion-safe:transition-transform ${open ? 'rotate-180' : ''}`} aria-hidden />
       </button>
       {open ? (
         <div className="flex flex-col gap-3 border-t border-white/10 p-3">
@@ -2160,12 +1160,6 @@ function RunItYourself({ command, notebook }: { command: string; notebook: strin
               {command}
             </pre>
           </div>
-          {notebook ? (
-            <p className="text-[11px] text-[var(--fg-on-dark-2)]">
-              Or run the stage notebook <span className="font-mono">{notebook}</span> — the
-              <span className="font-mono"> --params</span> above are its widget values.
-            </p>
-          ) : null}
         </div>
       ) : null}
     </div>
@@ -2183,17 +1177,12 @@ function CopyButton({ text }: { text: string }) {
           setTimeout(() => setCopied(false), 1500);
         });
       }}
-      className="inline-flex items-center gap-1 rounded-md border border-white/15 px-2 py-1 text-[11px] text-[var(--fg-on-dark-2)] transition-colors hover:bg-white/10"
+      className="inline-flex items-center gap-1 rounded-md border border-white/15 px-2 py-1 text-[11px] text-[var(--fg-on-dark-2)] motion-safe:transition-colors hover:bg-white/10"
     >
       {copied ? <Check className="size-3" aria-hidden /> : <Copy className="size-3" aria-hidden />}
       {copied ? 'Copied' : 'Copy'}
     </button>
   );
-}
-
-function fmtAsOf(iso: string): string {
-  const ms = Date.parse(iso.includes('T') ? iso : iso.replace(' ', 'T'));
-  return Number.isNaN(ms) ? iso : new Date(ms).toLocaleString();
 }
 
 function DarkStat({
@@ -2393,43 +1382,47 @@ const PARALLEL: { key: Workstream; label: string }[] = (
   ['streaming', 'external_writer', 'path_access', 'compat_mode', 'below_floor', 'ownership'] as const
 ).map((key) => ({ key, label: WORKSTREAM_COPY[key].title }));
 
-function ParallelWork() {
-  const q = useMigrationQuery('workstream_counts', {});
-
+function ParallelWork({ origin }: { origin: IssueOrigin }) {
   return (
     <Card>
       <SectionHeader copy={SECTION_COPY.overview.parallelWork} />
       <CardContent>
-        <DataSurface
-          result={q}
-          skeletonRows={2}
-          emptyTitle="Not scanned yet"
-          emptyDescription="Run the source scan to populate the workstreams."
-        >
-          {(rows) => {
-            const counts = rows[0];
-            return (
-              <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
-                {PARALLEL.map((w) => (
-                  <Link
-                    key={w.key}
-                    to={`/workstreams/${w.key}`}
-                    className="group flex items-center justify-between gap-3 rounded-lg border border-border p-3 transition-colors hover:border-[var(--brand)]"
-                  >
-                    <span className="text-sm text-foreground">{w.label}</span>
-                    <span className="flex items-center gap-2">
-                      <span className="font-mono text-sm font-semibold tabular-nums text-foreground">
-                        {counts[w.key]}
-                      </span>
-                      <ArrowRight className="size-3.5 text-muted-foreground transition-transform group-hover:translate-x-0.5" aria-hidden />
-                    </span>
-                  </Link>
-                ))}
-              </div>
-            );
-          }}
-        </DataSurface>
+        <EvidenceDetails layer="workstreams" title={PAGE_COPY['/workstreams'].title}>
+          <WorkstreamCounts origin={origin} />
+        </EvidenceDetails>
       </CardContent>
     </Card>
+  );
+}
+
+function WorkstreamCounts({ origin }: { origin: IssueOrigin }) {
+  const q = useMigrationQuery('workstream_counts', {});
+  return (
+    <DataSurface
+      result={q}
+      skeletonRows={2}
+      emptyTitle="Not scanned yet"
+      emptyDescription="Run the source scan to populate the workstreams."
+    >
+      {([counts]) => (
+        <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+          {PARALLEL.map((w) => (
+            <Link
+              key={w.key}
+              to={issueHref(`/workstreams/${w.key}`, origin)}
+              className="group flex min-w-0 items-center justify-between gap-3 rounded-lg border border-border p-3 motion-safe:transition-colors hover:border-[var(--brand)]"
+            >
+              <span className="text-sm text-foreground">{w.label}</span>
+              <span className="flex items-center gap-2">
+                <span className="font-mono text-sm font-semibold tabular-nums text-foreground">
+                  {counts[w.key]}
+                </span>
+                <ArrowRight className="size-3.5 text-muted-foreground motion-safe:transition-transform motion-safe:group-hover:translate-x-0.5" aria-hidden />
+              </span>
+            </Link>
+          ))}
+        </div>
+      )}
+    </DataSurface>
   );
 }

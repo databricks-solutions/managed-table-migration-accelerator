@@ -1,3 +1,7 @@
+from unittest.mock import Mock
+
+import pytest
+
 from migration import writers as wr
 
 
@@ -18,6 +22,47 @@ def test_classify_adhoc_and_external():
     assert wr.classify_writer("EXTERNAL") == wr.WRITER_EXTERNAL
     # Honest: an entity type we can't place is None, never silently "external".
     assert wr.classify_writer("") is None
+
+
+def test_direct_statement_and_scheduled_writer_both_publish():
+    from migration import producer_evidence as pe
+
+    events = [dict(entity_type=None, entity_id=None, workspace_id="7", direct_sql=True),
+              dict(entity_type="JOB", entity_id="42", workspace_id="7", direct_sql=False)]
+    classified = wr.classify_writers(events)
+    assert [r["writer_class"] for r in classified] == ["USER", "SCHEDULED_JOB"]
+    assert classified[0]["entity_type"] == "SQL_STATEMENT"
+    assert classified[0]["entity_id"] is None
+    assert wr.writer_profile(events) == dict(writer_classes={"USER", "SCHEDULED_JOB"},
+                                             writer_job_ids=["42"], has_adhoc_writer=True, notes=None)
+    detail = wr.writer_source_rows("c.s.t", "c", "s", classified, scanned_at=None)
+    assert pe.receipt("profile:x", True, kind="writer", details=detail, actors=[]).startswith("OK:")
+
+
+@pytest.mark.parametrize("invalid", [dict(), {"direct_sql": None}, {"direct_sql": "true"},
+                                     {"direct_sql": True, "entity_type": "UNKNOWN"},
+                                     {"direct_sql": True, "entity_id": "42"},
+                                     {"direct_sql": True, "workspace_id": None}])
+def test_missing_statement_evidence_does_not_certify_unknown_writer(invalid):
+    event = {"entity_type": None, "entity_id": None, "workspace_id": "7", **invalid}
+    assert wr.classify_writers([event]) == []
+    assert wr.writer_profile([event])["has_adhoc_writer"] is None
+
+
+def test_direct_sql_projection_requires_complete_lineage_schema():
+    columns = {"entity_type", "entity_id", "entity_run_id", "entity_metadata", "direct_access", "statement_id"}
+    metadata = {"job_info", "dashboard_id", "legacy_dashboard_id", "notebook_id", "sql_query_id",
+                "dlt_pipeline_info", "genie_space_id", "alert_id"}
+    for field in columns:
+        assert wr.direct_sql_evidence_sql(columns - {field}, metadata) == "FALSE"
+    for field in metadata:
+        assert wr.direct_sql_evidence_sql(columns, metadata - {field}) == "FALSE"
+    expr = wr.direct_sql_evidence_sql(columns, metadata | {"app_id"})
+    for field in ("entity_type", "entity_id", "entity_run_id"):
+        assert f"l.{field} IS NULL" in expr
+    assert "l.direct_access IS TRUE" in expr and "trim(l.statement_id) <> ''" in expr
+    assert "l.entity_metadata IS NOT NULL" in expr
+    assert "to_json(l.entity_metadata" in expr and "= '{}'" in expr
 
 
 def test_writer_profile_degrades_on_empty():
@@ -76,6 +121,34 @@ def test_writer_sources_has_next_scheduled_run_at_column():
     assert typ == "TIMESTAMP"
 
 
+def test_writer_sources_evolve_and_keep_distinct_lineage_actors():
+    spark = Mock()
+    spark.sql.return_value.collect.return_value = [
+        {"col_name": name} for name in wr.WRITER_SOURCES_COLUMN_NAMES if name != "actor_workspace_id"
+    ]
+    assert wr._reconcile_columns(spark, "c.s.writer_sources") == ["actor_workspace_id"]
+    assert "actor_workspace_id STRING" in spark.sql.call_args.args[0]
+    raw = [dict(entity_type=kind, entity_id=42, workspace_id=ws)
+           for kind, ws in [("JOB", 11), ("JOB", "11"), ("JOB", 22), ("JOB", None),
+                            ("NOTEBOOK", 11), ("PIPELINE", 11)]]
+    rows = wr.writer_source_rows("c.s.t", "c", "s", wr.classify_writers(raw), scanned_at=None)
+    assert len(rows) == 5
+    assert {(r["entity_type"], r["actor_workspace_id"]) for r in rows} == {
+        ("JOB", "11"), ("JOB", "22"), ("JOB", None), ("NOTEBOOK", "11"), ("PIPELINE", "11"),
+    }
+
+
+@pytest.mark.parametrize("local", [11, "11", None, 0, False, "011", " 11", "invalid"])
+def test_local_exclusions_keep_foreign_and_ambiguous_writers(local):
+    rows = [dict(entity_type="JOB", entity_id="42", actor_workspace_id=ws)
+            for ws in ("11", "22", None, "011", " 11", "invalid")]
+    rows += [dict(rows[0], entity_type="PIPELINE"), dict(rows[0], entity_type="NOTEBOOK"),
+             dict(rows[0], entity_id="042"), dict(entity_type="JOB", entity_id="42")]
+    kept, dropped = (rows[1:], rows[:1]) if local in (11, "11") else (rows, [])
+    assert wr.exclude_deleted_job_writers(rows, {"42", "042"}, workspace_id=local) == (kept, dropped)
+    assert wr.exclude_compaction_actor_writers(rows, {"42", "042"}, workspace_id=local) == kept
+
+
 def test_build_manifest_writer_update_serializes_classes():
     prof = wr.writer_profile(
         [{"entity_type": "JOB", "entity_id": "9", "trigger_type": "CRON"},
@@ -112,11 +185,11 @@ def test_compaction_job_actor_ids_empty_is_empty_set():
 
 def test_exclude_compaction_actor_writers_drops_matching_job_only():
     writers = [
-        {"entity_type": "JOB", "entity_id": "111"},        # OPTIMIZE maintenance (compaction actor)
+        {"entity_type": "JOB", "entity_id": "111", "workspace_id": 11},  # local maintenance
         {"entity_type": "JOB", "entity_id": "999"},        # genuine data-writer job -> kept
         {"entity_type": "NOTEBOOK", "entity_id": "111"},   # notebook, same id -> kept (not a JOB)
     ]
-    kept = wr.exclude_compaction_actor_writers(writers, {"111"})
+    kept = wr.exclude_compaction_actor_writers(writers, {"111"}, workspace_id="11")
     assert kept == [
         {"entity_type": "JOB", "entity_id": "999"},
         {"entity_type": "NOTEBOOK", "entity_id": "111"},
@@ -133,10 +206,11 @@ def test_exclude_compaction_actor_writers_preserves_classified_row_shape():
     # 03b passes ALREADY-CLASSIFIED rows (extra keys); a SURVIVING row must keep them verbatim,
     # and an excluded one must still be dropped. WORKFLOW is a JOB entity type too.
     writers = [
-        {"entity_type": "JOB", "entity_id": "111", "writer_class": "SCHEDULED_JOB", "confidence": "low"},
+        {"entity_type": "JOB", "entity_id": "111", "writer_class": "SCHEDULED_JOB", "confidence": "low",
+         "actor_workspace_id": "11"},
         {"entity_type": "WORKFLOW", "entity_id": "999", "writer_class": "SCHEDULED_JOB", "confidence": "high"},
     ]
-    kept = wr.exclude_compaction_actor_writers(writers, {"111"})
+    kept = wr.exclude_compaction_actor_writers(writers, {"111"}, workspace_id=11)
     assert kept == [
         {"entity_type": "WORKFLOW", "entity_id": "999", "writer_class": "SCHEDULED_JOB", "confidence": "high"},
     ]
@@ -193,13 +267,13 @@ def test_compaction_job_actor_ids_include_vacuum_jobs():
 
 def test_exclude_deleted_job_writers_drops_only_deleted_job_rows():
     rows = [
-        {"entity_type": "JOB", "entity_id": "111"},          # deleted -> dropped
+        {"entity_type": "JOB", "entity_id": "111", "workspace_id": 11},  # local deleted -> dropped
         {"entity_type": "JOB", "entity_id": "222"},          # live -> kept
         {"entity_type": "NOTEBOOK", "entity_id": "111"},     # same id, not a JOB -> kept
         {"entity_type": "LAKEFLOW_PIPELINE", "entity_id": "111"},  # pipeline -> kept
         {"entity_type": "JOB", "entity_id": None},           # no id -> kept
     ]
-    kept, excluded = wr.exclude_deleted_job_writers(rows, {"111"})
+    kept, excluded = wr.exclude_deleted_job_writers(rows, {"111"}, workspace_id=11)
     assert kept == rows[1:]
     assert excluded == [rows[0]]
 
@@ -212,10 +286,10 @@ def test_exclude_deleted_job_writers_empty_set_is_a_pass_through():
 
 
 def test_exclude_deleted_job_writers_matches_ids_as_strings_and_classified_rows():
-    raw = [{"entity_type": "job", "entity_id": 111}]
-    assert wr.exclude_deleted_job_writers(raw, {"111"}) == ([], raw)
-    classified = wr.classify_writers([{"entity_type": "JOB", "entity_id": "111"}])
-    kept, excluded = wr.exclude_deleted_job_writers(classified, {111})
+    raw = [{"entity_type": "job", "entity_id": 111, "workspace_id": "11"}]
+    assert wr.exclude_deleted_job_writers(raw, {"111"}, workspace_id=11) == ([], raw)
+    classified = wr.classify_writers([{"entity_type": "JOB", "entity_id": "111", "workspace_id": "11"}])
+    kept, excluded = wr.exclude_deleted_job_writers(classified, {111}, workspace_id=11)
     assert kept == [] and excluded == classified
 
 

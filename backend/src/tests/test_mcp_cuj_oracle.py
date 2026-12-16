@@ -30,9 +30,10 @@ def test_row_cap_matches_the_read_layer():
 
 def test_downgrade_knob_is_withheld_from_the_mcp_convert_schema():
     src = _app("server/jobs/job-params.ts")
-    downgrade = src.split("export const CONVERT_DOWNGRADE_FIELDS")[1].split("} as const")[0]
     selector = src.split("export const CONVERT_SELECTOR_FIELDS")[1].split("} as const")[0]
-    assert mc.DOWNGRADE_KNOB in downgrade and mc.DOWNGRADE_KNOB not in selector
+    assert "CONVERT_DOWNGRADE_FIELDS" not in src
+    assert mc.DOWNGRADE_KNOB not in selector and "allow_unreviewed" not in selector
+    assert "expected_plan_run_id" in selector and "expected_scope_digest" in selector
     assert "z.object({ ...CONVERT_SELECTOR_FIELDS }).strict()" in _app("server/mcp/job-tools.ts")
 
 

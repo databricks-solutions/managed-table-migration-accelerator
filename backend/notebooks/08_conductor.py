@@ -10,7 +10,7 @@
 # MAGIC - a narrative of **what has already been done**,
 # MAGIC - the single **recommended next step** and its FULL implications (mutation,
 # MAGIC   reversibility, ETA + downtime, blast radius, post-actions), and
-# MAGIC - the exact command + an operator directive,
+# MAGIC - an operator directive and, where appropriate, a preparation or preview command,
 # MAGIC
 # MAGIC and appends one row to `<manifest>.migration_next_actions`. The cockpit and the
 # MAGIC dashboard read the latest row.
@@ -73,15 +73,15 @@ def _bootstrap_src() -> str:
 _bootstrap_src()
 
 from datetime import datetime, timezone
+from uuid import uuid4
 
 from migration import authority as authz
 from migration import conductor as cd
 from migration import focus as fx
 from migration import lineage as ln
 from migration import progress as pg
+from migration import recommendations as rec
 
-wave_status_fqn = pg.wave_status_view_fqn(MANIFEST_CATALOG, MANIFEST_SCHEMA)
-migration_progress_fqn = pg.migration_progress_view_fqn(MANIFEST_CATALOG, MANIFEST_SCHEMA)
 wave_plan_fqn = ln.wave_plan_fqn(MANIFEST_CATALOG, MANIFEST_SCHEMA)
 comms_feed_fqn = ln.comms_feed_fqn(MANIFEST_CATALOG, MANIFEST_SCHEMA)
 manifest_fqn = f"{MANIFEST_CATALOG}.{MANIFEST_SCHEMA}.table_manifest"
@@ -139,40 +139,15 @@ except Exception as _fx_ex:  # noqa: BLE001 — degrade honestly, never fail the
 
 # COMMAND ----------
 
-cd.reconcile_read_views(spark, MANIFEST_CATALOG, MANIFEST_SCHEMA)
-print(
-    "read views reconciled (manifest columns -> action views -> migration_progress -> wave_status): "
-    f"{migration_progress_fqn}, {wave_status_fqn}"
-)
-
-# COMMAND ----------
-
-# MAGIC %md
-# MAGIC ## Read current-plan rollups + enrich `wave_status` with the real `group_key`
-# MAGIC The `wave_status` view carries a decorated `wave_label`; the selector the cockpit
-# MAGIC dispatches on needs the raw `group_key` (`catalog.schema`), so we join it in.
-
-# COMMAND ----------
-
-progress_rows = _rows(spark.table(migration_progress_fqn))
-wave_status_rows = _rows(spark.table(wave_status_fqn))
-
-# wave_id -> group_key map from the current plan.
-group_key_by_wave = {
-    r["wave_id"]: r["group_key"]
-    for r in _rows(spark.sql(f"SELECT DISTINCT wave_id, group_key FROM {wave_plan_fqn}"))
-}
-for r in wave_status_rows:
-    r["group_key"] = group_key_by_wave.get(r.get("wave_id"))
-
-# Pin to the newest plan generation (defensive; the planner rewrites wave_plan each run).
-PLAN_RUN_ID = None
-if wave_status_rows:
-    PLAN_RUN_ID = sorted({r.get("plan_run_id") for r in wave_status_rows if r.get("plan_run_id")})[-1]
-    wave_status_rows = [r for r in wave_status_rows if r.get("plan_run_id") == PLAN_RUN_ID]
-
-has_plan = len(wave_status_rows) > 0
-print(f"plan_run_id={PLAN_RUN_ID} | schemas={len(progress_rows)} | waves={len(wave_status_rows)}")
+RUN_AS_OF = _now()
+SNAPSHOT_ID = str(uuid4())
+try:
+    cd.reconcile_read_views(spark, MANIFEST_CATALOG, MANIFEST_SCHEMA)
+except Exception as exc:
+    print(f"WARN: read views could not be reconciled ({type(exc).__name__}: {str(exc)[:180]})")
+    snapshot = rec.unknown()
+else:
+    snapshot = pg.read_recommendation_snapshot(spark, MANIFEST_CATALOG, MANIFEST_SCHEMA)
 
 # COMMAND ----------
 
@@ -184,16 +159,24 @@ print(f"plan_run_id={PLAN_RUN_ID} | schemas={len(progress_rows)} | waves={len(wa
 # MAGIC sets each wave's `open_lease` to the tables that are missing a privilege or unevaluated, so
 # MAGIC the conductor recommends Authorize (`STEP_LEASE`) exactly when the gate would block. When
 # MAGIC `convert_run_as` names a different identity, the stored verdicts are used instead (this
-# MAGIC identity's grants prove nothing about it). Never raises; an unreadable member list leaves
-# MAGIC the view's count untouched.
+# MAGIC identity's grants prove nothing about it). The permission refresh must see exactly the
+# MAGIC remaining count in every wave or this snapshot cannot be published as current.
 
 # COMMAND ----------
 
-if has_plan and PLAN_RUN_ID:
+if snapshot["plan_run_id"]:
     print(authz.refresh_waves(
-        spark, MANIFEST_CATALOG, MANIFEST_SCHEMA, wave_status_rows,
-        wave_plan_fqn=wave_plan_fqn, manifest_fqn=manifest_fqn, plan_run_id=PLAN_RUN_ID,
+        spark, MANIFEST_CATALOG, MANIFEST_SCHEMA, snapshot["waves"],
+        wave_plan_fqn=wave_plan_fqn, manifest_fqn=manifest_fqn, plan_run_id=snapshot["plan_run_id"],
         source=authz.SOURCE_CONDUCTOR, convert_identity=CONVERT_RUN_AS or None))
+    if any(w.get("lease_total") != w["remaining_tables"] for w in snapshot["waves"]):
+        snapshot = rec.unknown("STALE_MEMBERSHIP")
+
+progress_rows = snapshot["progress"]
+wave_status_rows = snapshot["waves"]
+PLAN_RUN_ID = snapshot["plan_run_id"]
+has_plan = bool(PLAN_RUN_ID)
+print(f"plan_run_id={PLAN_RUN_ID} | schemas={len(progress_rows)} | waves={len(wave_status_rows)}")
 _convert_run_as = CONVERT_RUN_AS
 if not _convert_run_as:
     try:
@@ -209,55 +192,11 @@ if not _convert_run_as:
 
 # COMMAND ----------
 
-# Discovered estate = COUNT(table_manifest) — the whole discovered inventory (superset of the
-# planned estate summarize_estate sums from migration_progress). Held-back = discovered tables
-# kept out of the plan by eligibility (BLOCKED/NEEDS_REVIEW) — the exact Blocked & review rows,
-# so the Overview reconciles as discovered = planned + held-back. Degrade honestly: an unreadable
-# manifest (grants / not-yet-created) means "discovered defaults to planned", never a failed run.
-discovered = None
-ineligible = None
-try:
-    _mrow = _rows(spark.sql(
-        "SELECT COUNT(*) AS c, "
-        "COUNT_IF(eligibility IN ('BLOCKED', 'NEEDS_REVIEW')) AS ineligible "
-        f"FROM {manifest_fqn}"
-    ))[0]
-    discovered = _mrow["c"]
-    ineligible = _mrow["ineligible"]
-except Exception as _dx:  # noqa: BLE001 — degrade honestly, never fail the conductor
-    print(f"WARN: table_manifest count unavailable ({type(_dx).__name__}: {str(_dx)[:160]}) "
-          f"— discovered defaults to planned, held-back to the discovered-minus-planned gap")
-
-# Estate-wide PRE_CONVERT freeze/stop work still owed = SUM(wave_status.open_pre_convert) across
-# the plan. Sourced from wave_status (migration_progress carries no action columns). Powers the
-# Overview journey's optional "Freezing" stage count. Degrade honestly: a missing column coerces
-# to 0 rather than fabricating freeze work.
-estate_pre_convert = sum(int(r.get("open_pre_convert") or 0) for r in wave_status_rows)
-
-estate = cd.summarize_estate(
-    progress_rows, discovered_tables=discovered, ineligible_tables=ineligible,
-    open_pre_convert=estate_pre_convert)
-
-# Per-scope decisions (focus mode) and the team's pins. Additive: any failure here falls back
-# to the unchanged estate decision below.
+estate = snapshot["estate"]
 active_pins = fx.active_pins(fx.read_pin_events(spark, MANIFEST_CATALOG, MANIFEST_SCHEMA)) if FOCUS_TABLES else []
-scope_extras, held_by_scope, scoped = {}, {}, {}
-if FOCUS_TABLES and has_plan and PLAN_RUN_ID:
-    try:
-        try:
-            _scope_counts = _rows(spark.sql(
-                fx.manifest_scope_counts_sql(manifest_fqn, wave_plan_fqn, PLAN_RUN_ID)))
-        except Exception as _mx:  # noqa: BLE001 — degrade honestly: no drift / held-back counts
-            print(f"WARN: per-scope manifest counts unavailable ({type(_mx).__name__}: {str(_mx)[:160]})")
-            _scope_counts = []
-        scope_extras, held_by_scope = fx.scope_manifest_extras(
-            _scope_counts, fx.group_rows(wave_status_rows).keys())
-        scoped = fx.resolve_scoped_steps(
-            wave_status_rows, has_plan=has_plan, include_streaming=INCLUDE_STREAMING,
-            extras=scope_extras)
-    except Exception as _sx0:  # noqa: BLE001
-        print(f"WARN: per-scope decisions unavailable ({type(_sx0).__name__}: {str(_sx0)[:200]})")
-        scoped = {}
+scoped = fx.resolve_scoped_steps(
+    wave_status_rows, has_plan=has_plan, include_streaming=INCLUDE_STREAMING,
+    extras=snapshot["extras"], evidence_complete=estate["evidence_complete"])
 
 # Finish the current wave first: a converted wave's remaining unfreeze / re-share / Compat /
 # optimize steps preempt a not-yet-started next wave (recommendation order only — no gate). The
@@ -266,8 +205,9 @@ focus_pins_json, pin_applied_scope = ([] if FOCUS_TABLES else None), None
 try:
     _decision = fx.resolve_with_pins(
         estate, wave_status_rows, active_pins, has_plan=has_plan,
-        include_streaming=INCLUDE_STREAMING, scoped=scoped or None)
+        include_streaming=INCLUDE_STREAMING, scoped=scoped)
     next_step_kind, selected_wave = _decision["kind"], _decision["wave"]
+    estate.update(_decision)
     pin_applied_scope = _decision["pin_applied_scope"]
     if FOCUS_TABLES:
         focus_pins_json = fx.pin_statuses_json(_decision["pin_statuses"])
@@ -279,6 +219,7 @@ except Exception as _px:  # noqa: BLE001 — never let the pin layer break the r
         has_plan=has_plan,
         include_streaming=INCLUDE_STREAMING,
     )
+    estate.update(cd.decision_fields(estate, wave_status_rows, next_step_kind, include_streaming=INCLUDE_STREAMING))
 print(f"next_step_kind={next_step_kind} | selected_wave={(selected_wave or {}).get('wave_id')} | "
       f"pins={[p['scope_key'] for p in active_pins]} | pin_applied={pin_applied_scope}")
 
@@ -289,23 +230,23 @@ print(f"next_step_kind={next_step_kind} | selected_wave={(selected_wave or {}).g
 
 # COMMAND ----------
 
-wave_members = []
-comms_rows = []
-if selected_wave and PLAN_RUN_ID:
-    wid = selected_wave.get("wave_id")
-    # Members enriched with the manifest's below-floor consumer flag.
-    wave_members = _rows(spark.sql(f"""
-        SELECT p.*, m.has_below_floor_consumer AS has_below_floor_consumer,
-               m.convert_window_ready AS convert_window_ready,
-               m.convert_window_slack_min AS convert_window_slack_min
-        FROM {wave_plan_fqn} p
-        LEFT JOIN {manifest_fqn} m USING (full_name)
-        WHERE p.plan_run_id = '{PLAN_RUN_ID}' AND p.wave_id = '{wid}'
-    """))
-    comms_rows = _rows(spark.sql(f"""
-        SELECT * FROM {comms_feed_fqn}
-        WHERE plan_run_id = '{PLAN_RUN_ID}' AND wave_id = '{wid}'
-    """))
+def _advisory_rows(fqn, columns):
+    if not PLAN_RUN_ID:
+        return []
+    try:
+        return _rows(spark.sql(f"SELECT {columns} FROM {fqn} WHERE plan_run_id = ?", args=[PLAN_RUN_ID]))
+    except Exception as exc:
+        print(f"WARN: advisory {fqn} unavailable ({type(exc).__name__})")
+        return []
+
+
+comms_by_wave = {}
+for cm in _advisory_rows(comms_feed_fqn, "*"):
+    comms_by_wave.setdefault(cm["wave_id"], []).append(cm)
+gate_rows = _advisory_rows(wave_gate_latest_fqn, "wave_id, gate_kind, group_key")
+selected_wave_id = (selected_wave or {}).get("wave_id")
+wave_members = snapshot["members"].get(selected_wave_id, [])
+comms_rows = comms_by_wave.get(selected_wave_id, [])
 
 implications = cd.build_implications(
     next_step_kind, selected_wave, wave_members, comms_rows, parallelism=PARALLELISM
@@ -341,32 +282,10 @@ if selected_wave is not None and _convert_run_as:
     selected_wave["convert_run_as"] = _convert_run_as
 directive = cd.build_directive(estate, next_step_kind, selected_wave, implications, blockers)
 
-# Readiness provenance for the SELECTED wave (Option 2): does a readiness-bearing gate
-# already exist in wave_gate_latest? Degrade honestly — an unreadable view (grants /
-# runtime / not created yet) means "unevaluated", never a failed conductor.
-readiness_evaluated = False
-selected_wave_id = (selected_wave or {}).get("wave_id")
-selected_group_key = (selected_wave or {}).get("group_key")
-if selected_wave_id:
-    try:
-        _gk = (selected_group_key or "").replace("'", "''")
-        _gk_pred = f" OR (wave_id IS NULL AND group_key = '{_gk}')" if selected_group_key else ""
-        _gate_rows = _rows(spark.sql(
-            f"SELECT wave_id, gate_kind, group_key FROM {wave_gate_latest_fqn} "
-            f"WHERE wave_id = '{selected_wave_id}'{_gk_pred}"
-        ))
-        readiness_evaluated = cd.readiness_evaluated_for_wave(
-            _gate_rows, selected_wave_id, selected_group_key
-        )
-    except Exception as _ge_ex:  # noqa: BLE001
-        print(f"WARN: wave_gate_latest unreadable — readiness_evaluated defaults False "
-              f"({type(_ge_ex).__name__}: {str(_ge_ex)[:160]})")
-print(f"readiness_evaluated={readiness_evaluated} for wave={selected_wave_id} group_key={selected_group_key}")
-
-# One timestamp for the estate row AND this run's per-scope batch (readers pair them by as_of).
-RUN_AS_OF = _now()
+readiness_evaluated = cd.readiness_evaluated_for_wave(gate_rows, selected_wave_id, group_key)
 row = cd.build_next_action_row(
     as_of=RUN_AS_OF,
+    snapshot_id=SNAPSHOT_ID,
     plan_run_id=PLAN_RUN_ID,
     estate=estate,
     next_step_kind=next_step_kind,
@@ -389,51 +308,20 @@ cd.append_next_action_row(spark, MANIFEST_CATALOG, MANIFEST_SCHEMA, row)
 # MAGIC ## Per-scope recommendations (focus mode)
 # MAGIC One `migration_next_actions_by_scope` row per `group_key`: the SAME `resolve_next_step`
 # MAGIC over that scope's own waves (`migration.focus`), with the conductor's own implication /
-# MAGIC directive builders and commands pinned to the wave. Four plan-wide reads (manifest counts,
-# MAGIC selected-wave members, comms, readiness gates), grouped in Python. Append-only batch stamped
-# MAGIC with this run's `as_of`; readers take the latest batch. Best-effort: a failure prints a
-# MAGIC warning and leaves the previous batch in place (the app shows its age); the estate row above
-# MAGIC is already written.
+# MAGIC directive builders. A missing or mismatched snapshot is unknown, never a fallback to an
+# MAGIC older batch. Held-only scopes also get a row when there is no plan.
 
 # COMMAND ----------
 
 
-def _in_list(values) -> str:
-    return ",".join("'" + str(v).replace("'", "''") + "'" for v in values)
-
-
 scoped_written = 0
-if FOCUS_TABLES and has_plan and PLAN_RUN_ID and scoped:
+if FOCUS_TABLES and scoped:
     try:
-        _sel_waves = sorted({str(d["wave"]["wave_id"]) for d in scoped.values()
-                             if d["wave"] and d["wave"].get("wave_id")})
-        members_by_wave, comms_by_wave, scope_gate_rows = {}, {}, []
-        if _sel_waves:
-            _ids = _in_list(_sel_waves)
-            for m in _rows(spark.sql(f"""
-                SELECT p.*, m.has_below_floor_consumer AS has_below_floor_consumer,
-                       m.convert_window_ready AS convert_window_ready,
-                       m.convert_window_slack_min AS convert_window_slack_min
-                FROM {wave_plan_fqn} p
-                LEFT JOIN {manifest_fqn} m USING (full_name)
-                WHERE p.plan_run_id = '{PLAN_RUN_ID}' AND p.wave_id IN ({_ids})
-            """)):
-                members_by_wave.setdefault(m.get("wave_id"), []).append(m)
-            for cm in _rows(spark.sql(
-                    f"SELECT * FROM {comms_feed_fqn} "
-                    f"WHERE plan_run_id = '{PLAN_RUN_ID}' AND wave_id IN ({_ids})")):
-                comms_by_wave.setdefault(cm.get("wave_id"), []).append(cm)
-            try:
-                scope_gate_rows = _rows(spark.sql(
-                    f"SELECT wave_id, gate_kind, group_key FROM {wave_gate_latest_fqn} "
-                    f"WHERE wave_id IN ({_ids}) OR wave_id IS NULL"))
-            except Exception as _gx:  # noqa: BLE001 — readiness defaults to unevaluated
-                print(f"WARN: wave_gate_latest unreadable for scopes ({type(_gx).__name__})")
         scoped_rows = fx.build_scoped_rows(
             scoped, wave_status_rows,
-            as_of=RUN_AS_OF, plan_run_id=PLAN_RUN_ID,
-            members_by_wave=members_by_wave, comms_by_wave=comms_by_wave,
-            gate_rows=scope_gate_rows, held_by_scope=held_by_scope,
+            as_of=RUN_AS_OF, snapshot_id=SNAPSHOT_ID, plan_run_id=PLAN_RUN_ID,
+            members_by_wave=snapshot["members"], comms_by_wave=comms_by_wave,
+            gate_rows=gate_rows, held_by_scope=snapshot["held"],
             pin_ranks={p["scope_key"]: p["rank"] for p in active_pins},
             parallelism=PARALLELISM, bundle_target=os.environ.get("BUNDLE_TARGET", "dev"),
             convert_run_as=_convert_run_as,
@@ -456,9 +344,9 @@ print(f"per-scope recommendations written: {scoped_written}")
 
 # COMMAND ----------
 
-if FOCUS_TABLES and active_pins:
+if FOCUS_TABLES and active_pins and row["evidence_complete"] and scoped_written == len(scoped):
     try:
-        _done = fx.auto_clear_candidates(active_pins, wave_status_rows, has_plan=has_plan)
+        _done = fx.auto_clear_candidates(active_pins, wave_status_rows, has_plan=has_plan, scoped=scoped)
         if _done:
             # Re-read: another conductor run (02 / 10 run this notebook directly) may have cleared it.
             _still = {p["scope_key"] for p in fx.active_pins(
@@ -494,15 +382,16 @@ if FOCUS_TABLES and active_pins:
 # COMMAND ----------
 
 print("=" * 78)
-print(directive)
+print(row["directive"])
 print("-" * 78)
-print(f"Prior activity : {prev_summary}")
+print(f"Prior activity : {row['prev_summary']}")
 print(f"Estate         : {estate['pct_migrated']}% migrated / {estate['pct_validated']}% validated "
       f"({estate['schemas_done']} done, {estate['schemas_in_progress']} in-progress, "
       f"{estate['schemas_blocked']} blocked of {estate['total_schemas']} schemas)")
-print(f"Exact command  : {exact_command}")
+if row["exact_command"]:
+    print(f"Preparation/preview: {row['exact_command']}")
 print("=" * 78)
 
 display(spark.sql(
-    f"SELECT * FROM {next_actions_fqn} ORDER BY as_of DESC LIMIT 1"
+    f"SELECT * FROM {next_actions_fqn} WHERE snapshot_id = ?", args=[SNAPSHOT_ID]
 ))

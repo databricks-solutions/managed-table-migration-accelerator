@@ -1,9 +1,11 @@
 """Pure bulk-journey oracle for the M6.4 live proof. No Spark, no network."""
+import json
 import os
 import re
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
@@ -42,8 +44,26 @@ def joined(batch_id, wave_id, order, **kw):
     return {**base, **kw}
 
 
-def rollups(rows, frozen=None):
-    return pl.batch_readiness(rows, rows, frozen or {})
+def rollups(rows, *, winner="batch_01", first="bulk_convert", second="bulk_convert", resumed=()):
+    """Supply the view's publication; the oracle consumes it, never reclassifies the waves."""
+    published = []
+    for r in rows:
+        bid = r["batch_id"]
+        step = first if bid == "batch_01" else second
+        done, rolled = step == "bulk_done", step == "bulk_dry_run"
+        started = bid in resumed or step != "bulk_convert"
+        published.append(dict(
+            {"blocked": 0, "dropped": 0, "rolled_back": 0, "deferred_post_convert": 0,
+             "open_pre_convert_auto": 0, "open_pre_convert_manual": 0, "open_pre_convert_lease_unverified": 0,
+             "readers_undecided": 0, "readers_fgac_required": 0, **r},
+            group_count=len(rows), plan_wave_count=len(rows), batch_decision_version="bulk-v1",
+            batch_as_of=datetime(2026, 12, 13), batch_remaining_reasons="", batch_open_freeze=0,
+            batch_disposition="FINISHED" if done else "REVIEW" if rolled else "ACTIVE",
+            batch_rollup="DONE" if done else "ROLLED_BACK" if rolled else "IN_PROGRESS" if started else "READY",
+            batch_next_step=step, batch_plan_finished=done, batch_evidence_complete=True,
+            batch_recommended=bid == winner, batch_explicit_start=False, batch_started=started,
+            batch_all_validated=done))
+    return pl.batch_readiness(published, published)
 
 
 TWO = [joined("batch_01", "wave_01", 1), joined("batch_01", "wave_02", 2),
@@ -77,7 +97,8 @@ def test_precheck_copy_matches_the_bulk_prechecks_source():
 
 
 def test_lease_step_note_matches_the_app_text():
-    note = pl.lease_step_note({"open_pre_convert_freeze": 0, "open_pre_convert_lease": 1,
+    note = pl.lease_step_note({"next_step": "bulk_lease", "disposition": "ACTIVE", "evidence_complete": True,
+                               "open_pre_convert_freeze": 0, "open_pre_convert_lease": 1,
                                "open_pre_convert_lease_unverified": 7, "rollup": "AWAITING_ACTIONS"})
     assert note and note.startswith("7 ")
     assert f"`${{n}}{note[1:]}`" in _src("lib/leaseNote.pure.ts")
@@ -96,12 +117,6 @@ def test_rolled_back_step_note_matches_the_app_text():
         want = (f"{', '.join(ids)} {verb}{pieces[2]}{run}{pieces[4]}{pieces[5]}")
         assert pl.rolled_back_step_note({"rolled_back_wave_ids": ids}) == want
     assert "DRY_RUN: 'bulk_dry_run'" in _src("pages/bulk/bulkBatches.pure.ts")
-
-
-def test_n1_matches_the_batchcard_bulk_convert_params():
-    src = _src("pages/bulk/BatchCard.tsx")
-    block = src.split('alias="bulk_convert"', 1)[1].split("params={{", 1)[1].split("}}", 1)[0]
-    assert set(re.findall(r"(\w+):", block)) == bjo.N1_CONVERT_PARAMS
 
 
 # ---- statement-API typing ---------------------------------------------------------------------------
@@ -137,7 +152,7 @@ def test_pick_batch_ambiguous_proposes_the_recommended_batch():
 def test_pick_batch_none_when_every_batch_is_started_or_done():
     rows = [joined("batch_01", "wave_01", 1, **FINISHED), joined("batch_01", "wave_02", 2, **FINISHED),
             joined("batch_02", "wave_03", 3, **CONVERTED), joined("batch_02", "wave_04", 4)]
-    pick, cands, why = bjo.pick_batch(rollups(rows), [])
+    pick, cands, why = bjo.pick_batch(rollups(rows, first="bulk_done", resumed=("batch_02",), winner="batch_02"), [])
     assert pick is None and cands == [] and "batch_01: done" in why and "batch_02: started" in why
 
 
@@ -167,8 +182,10 @@ def test_prep_outcome():
 
 
 def test_pick_batch_excludes_streaming():
-    rows = [joined("batch_01", "wave_01", 1), joined("batch_02", "wave_02", 2, bucket="streaming")]
-    pick, cands, why = bjo.pick_batch(rollups(rows), [])
+    # An explicitly selected serial start is still not a survey candidate.
+    rows = rollups(TWO)
+    rows[1] = dict(rows[1], bucket="streaming", parallel_degree=1, member_wave_ids=["wave_03"])
+    pick, cands, why = bjo.pick_batch(rows, [])
     assert pick == "batch_01" and cands == ["batch_01"] and "streaming" in why
 
 
@@ -212,21 +229,22 @@ def test_recommended_batch_outcome():
     assert bjo.recommended_batch_outcome(rs, "batch_02")[0] == bjo.WARN
     assert bjo.recommended_batch_outcome(rs, "batch_09")[0] == bjo.FAIL
     started = rollups(TWO[:2] + [joined("batch_02", "wave_03", 3, **CONVERTED),
-                                 joined("batch_02", "wave_04", 4, **CONVERTED)])
+                                 joined("batch_02", "wave_04", 4, **CONVERTED)], second="bulk_validate", winner="batch_02")
     assert bjo.recommended_batch_outcome(started, "batch_02")[0] == bjo.PASS
     assert bjo.recommended_batch_outcome(started, "batch_01")[0] == bjo.WARN
     both = rollups([joined("batch_01", "wave_01", 1, **CONVERTED), joined("batch_01", "wave_02", 2, **CONVERTED),
-                    joined("batch_02", "wave_03", 3, **CONVERTED), joined("batch_02", "wave_04", 4, **CONVERTED)])
+                    joined("batch_02", "wave_03", 3, **CONVERTED), joined("batch_02", "wave_04", 4, **CONVERTED)],
+                   first="bulk_validate", second="bulk_validate")
     # batch_01 holds the recommendation; batch_02 is also started, which is correct, not a D6 breach
     verdict, msg = bjo.recommended_batch_outcome(both, "batch_02")
     assert verdict == bjo.WARN and "batch_01" in msg
     done = rollups([joined("batch_01", "wave_01", 1, **FINISHED),
-                    joined("batch_01", "wave_02", 2, **FINISHED)] + TWO[2:])
+                    joined("batch_01", "wave_02", 2, **FINISHED)] + TWO[2:], first="bulk_done", winner="batch_02")
     assert bjo.recommended_batch_outcome(done, "batch_01") == (
         bjo.PASS, "batch_01 is done; the recommendation moved on to batch_02")
     rolled = rollups(TWO[:2] + [joined("batch_02", "wave_03", 3, **FINISHED),
                                 joined("batch_02", "wave_04", 4, wave_state="ROLLED_BACK", rolled_back=3,
-                                       dry_run_ok=0, convert_ready=False)])
+                                       dry_run_ok=0, convert_ready=False)], second="bulk_dry_run")
     assert bjo.recommended_batch_outcome(rolled, "batch_02") == (
         bjo.WARN, "batch_02 holds a rolled-back member; D6 does not hold it (design §8 Q4)")
     assert bjo.recommended_batch_outcome(rolled, "batch_01")[0] == bjo.PASS
@@ -235,7 +253,7 @@ def test_recommended_batch_outcome():
 # ---- step advancement -----------------------------------------------------------------------------
 def test_batch_step_outcome():
     after = rollups([joined("batch_01", "wave_01", 1, **CONVERTED),
-                     joined("batch_01", "wave_02", 2, **CONVERTED)])[0]
+                     joined("batch_01", "wave_02", 2, **CONVERTED)], first="bulk_validate")[0]
     fresh = {"as_of_ms": 2_000}
     got = bjo.batch_step_outcome(step=pl.STEP_BULK_CONVERT, after=after, next_row=fresh, run_start_ms=1_000)
     assert [v for v, _ in got] == [bjo.PASS, bjo.PASS] and "bulk_convert -> bulk_validate" in got[1][1]
@@ -256,7 +274,7 @@ def test_batch_step_outcome():
 def test_batch_step_outcome_a_resume_is_a_warn():
     partial = rollups([joined("batch_01", "wave_01", 1, wave_state="IN_PROGRESS", converted=2,
                               dry_run_ok=1, convert_ready=False),
-                       joined("batch_01", "wave_02", 2, **CONVERTED)])[0]
+                       joined("batch_01", "wave_02", 2, **CONVERTED)], resumed=("batch_01",))[0]
     got = bjo.batch_step_outcome(step=pl.STEP_BULK_VALIDATE, after=partial, next_row={"as_of_ms": 2},
                                  run_start_ms=1)
     assert got[1][0] == bjo.WARN and "resume" in got[1][1]
@@ -335,12 +353,288 @@ def test_prechecks_outcome_fails_on_drift():
 
 
 # ---- the trigger guard ----------------------------------------------------------------------------
-def test_trigger_guard_bulk_convert_is_exactly_n1():
-    ok = {"plan_run_id": PLAN, "batch_id": "batch_01", "confirm_compaction_paused": True}
-    assert bjo.trigger_guard("bulk_convert", ok, **KW)[0] == bjo.PASS
-    assert bjo.trigger_guard("bulk_convert", {**ok, "include_streaming": True}, **KW)[0] == bjo.FAIL
-    assert bjo.trigger_guard("bulk_convert", {**ok, "confirm_compaction_paused": False}, **KW)[0] == bjo.FAIL
-    assert bjo.trigger_guard("bulk_convert", {**ok, "batch_id": "batch_02"}, **KW)[0] == bjo.FAIL
+APP_URL = "https://app.example.test"
+BATCH_GET = "/api/convert/preflight?target=batch%3Ab1&for=bulk_convert"
+ROLLBACK_GET = "/api/rollback/impact?wave_id=w1&plan_run_id=past"
+BATCH_SCOPE = dict(plan_run_id="p1", batch_id="b1", member_schemas=set())
+ROLLBACK_SCOPE = dict(plan_run_id="past", batch_id="", member_schemas=set(),
+                      rollback_wave="w1", rollback_reason="Restore external table")
+BATCH_PARAMS = dict(plan_run_id="p1", batch_id="b1", expected_batch_digest="a" * 64,
+                    confirm_compaction_paused=True, confirm_vacuum_window=True)
+ROLLBACK_PARAMS = dict(plan_run_id="past", wave_id="w1", reason="Restore external table",
+                       expected_recovery_digest="b" * 64)
+
+
+def batch_review():
+    """The independent focused GET includes a completed sibling, not just the fan-out."""
+    ready = dict(full_name="c.s.a", state="DRY_RUN_OK", eligibility="ELIGIBLE", state_revision="9007199254740993")
+    done = dict(full_name="c.t.b", state="VALIDATED", eligibility="ELIGIBLE", state_revision=None)
+    return dict(
+        scope="bulk", verdict="FOCUSED", plan_run_id="p1", batch_id="b1", batch_digest="a" * 64,
+        notes=[], serial_waves=[],
+        batches=[dict(batch_id="b1", disposition="ACTIVE", evidence_complete=True, plan_finished=False,
+                      rollup="IN_PROGRESS", as_of="2026-12-15T12:00:00Z", next_step="bulk_convert", next_step_reason=None,
+                      total_count=2, table_count=2, member_wave_ids=["w1", "w2"])],
+        waves=[dict(plan_run_id="p1", wave_id="w1", bucket="normal", scope_digest="c" * 64,
+                    members=[ready], actionable_members=[ready.copy()]),
+               dict(plan_run_id="p1", wave_id="w2", bucket="normal", scope_digest="d" * 64,
+                    members=[done], actionable_members=[])],
+        next_step=dict(step="bulk_convert", alias="bulk_convert", tool="mtm_bulk_convert", mutating=True, exposed_over_mcp=False,
+                       args=dict(plan_run_id="p1", batch_id="b1", expected_batch_digest="a" * 64,
+                                 confirm_compaction_paused=True)))
+
+
+def rollback_review():
+    return dict(complete=True, selector=dict(plan_run_id="past", wave_id="w1"),
+                expected_recovery_digest="b" * 64,
+                members=[dict(full_name="c.s.a", disposition="ELIGIBLE", state="VALIDATED", operation_id=None),
+                         dict(full_name="c.s.b", disposition="EXPIRED", state="CONVERTED", operation_id=None)])
+
+
+REVIEWED = [
+    ("bulk_convert", BATCH_SCOPE, BATCH_PARAMS, batch_review, "expected_batch_digest"),
+    ("rollback", ROLLBACK_SCOPE, ROLLBACK_PARAMS, rollback_review, "expected_recovery_digest"),
+]
+
+
+@pytest.mark.parametrize("alias,scope,params,review,digest", REVIEWED)
+def test_trigger_guard_requires_exact_reviewed_request(alias, scope, params, review, digest):
+    def verdict(p, evidence):
+        return bjo.trigger_guard(alias, p, **scope, review=evidence)[0]
+
+    assert verdict(params, review()) == bjo.PASS
+    assert bjo.trigger_guard(alias, params, **scope)[0] == bjo.FAIL
+    for key in params:
+        assert verdict({k: v for k, v in params.items() if k != key}, review()) == bjo.FAIL
+    for key in ("confirm_execute", "operator", "allow_unreviewed", "include_streaming", "wave_ids",
+                "recover_operation_id", "full_name", "require_ownership_leased", "recent_vacuum_minutes"):
+        assert verdict({**params, key: ""}, review()) == bjo.FAIL
+    for bad in ("other", "", " p1", "p1,p2", "p1;p2", None):
+        assert verdict({**params, "plan_run_id": bad}, review()) == bjo.FAIL
+    for bad in ("e" * 64, "A" * 64, "z" * 64, "a" * 63, "b" * 64 + "\n", None, 1):
+        assert verdict({**params, digest: bad}, review()) == bjo.FAIL
+
+
+@pytest.mark.parametrize("field", ["confirm_compaction_paused", "confirm_vacuum_window"])
+@pytest.mark.parametrize("value", [False, None, "true", "1", 1, 1.0, [True]])
+def test_bulk_confirmations_are_literal_json_true(field, value):
+    params = {**BATCH_PARAMS, field: value}
+    assert bjo.trigger_guard("bulk_convert", params, **BATCH_SCOPE, review=batch_review())[0] == bjo.FAIL
+
+
+def test_batch_guard_checks_the_full_get_not_an_advisory_or_interrupted_review():
+    def reject(review, **patch):
+        assert bjo.trigger_guard("bulk_convert", {**BATCH_PARAMS, **patch}, **BATCH_SCOPE, review=review)[0] == bjo.FAIL
+
+    reject(batch_review(), batch_id="b2")
+    for patch in ({"scope": "wave"}, {"verdict": "IDLE"}, {"plan_run_id": "old"}, {"batch_id": "b2"},
+                  {"batch_digest": None}, {"waves": []}, {"batches": []}, {"next_step": None}):
+        reject({**batch_review(), **patch})
+    for patch in ({"evidence_complete": 1}, {"disposition": "REVIEW"}, {"plan_finished": True},
+                  {"next_step": None}, {"member_wave_ids": ["w1", "w3"]}, {"table_count": 3}):
+        review = batch_review()
+        review["batches"][0].update(patch)
+        reject(review)
+    for key in ("step", "alias", "plan_run_id", "batch_id", "expected_batch_digest"):
+        review = batch_review()
+        proposal = review["next_step"]
+        (proposal if key in proposal else proposal["args"])[key] = "other"
+        reject(review)
+    review = batch_review()
+    review["waves"].pop()
+    reject(review)
+    review = batch_review()
+    review["waves"][1]["bucket"] = "streaming"
+    reject(review)
+    review = batch_review()
+    review["waves"][0]["actionable_members"] = []
+    reject(review)
+    review = batch_review()
+    review["waves"][0]["members"][0]["state"] = "CONVERTING"
+    review["waves"][0]["actionable_members"][0]["state"] = "CONVERTING"
+    reject(review)
+    for bad in ("A" * 64, "x" * 64, "", None):
+        review = batch_review()
+        review["batch_digest"] = review["next_step"]["args"]["expected_batch_digest"] = bad
+        reject(review, expected_batch_digest=bad)
+
+
+@pytest.mark.parametrize("field,value", [
+    ("state", "UNKNOWN"), ("state_revision", 9), ("state_revision", "09"),
+    ("full_name", "missing.table"), ("operation_id", "convert:1"),
+])
+def test_batch_guard_also_requires_a_complete_inactive_sibling(field, value):
+    review = batch_review()
+    review["waves"][1]["members"][0][field] = value
+    assert bjo.trigger_guard("bulk_convert", BATCH_PARAMS, **BATCH_SCOPE, review=review)[0] == bjo.FAIL
+
+
+def test_batch_guard_rejects_a_contradictory_proposal_or_incomplete_read():
+    for path, value in [("rollup", "UNKNOWN"), ("next_step_reason", "Review again"), ("as_of", True)]:
+        review = batch_review()
+        review["batches"][0][path] = value
+        assert bjo.trigger_guard("bulk_convert", BATCH_PARAMS, **BATCH_SCOPE, review=review)[0] == bjo.FAIL
+    for key, value in [("notes", ["Read capped"]), ("serial_waves", [{"wave_id": "w2"}])]:
+        review = {**batch_review(), key: value}
+        assert bjo.trigger_guard("bulk_convert", BATCH_PARAMS, **BATCH_SCOPE, review=review)[0] == bjo.FAIL
+    for key, value in [("confirm_compaction_paused", 1), ("confirm_vacuum_window", True), ("wave_id", "w1")]:
+        review = batch_review()
+        review["next_step"]["args"][key] = value
+        assert bjo.trigger_guard("bulk_convert", BATCH_PARAMS, **BATCH_SCOPE, review=review)[0] == bjo.FAIL
+
+
+def test_wave_rollback_requires_complete_actionable_historical_impact_and_exact_reason():
+    def verdict(review, **patch):
+        return bjo.trigger_guard("rollback", {**ROLLBACK_PARAMS, **patch}, **ROLLBACK_SCOPE, review=review)[0]
+
+    for patch in ({"batch_id": "b1"}, {"wave_id": "w2"}, {"plan_run_id": "p1"}, {"full_name": "c.s.a"},
+                  {"recover_operation_id": "rollback:1"}, {"reason": " "}, {"reason": "Another reason"},
+                  {"reason": "Restore external table "}, {"reason": 1}):
+        assert verdict(rollback_review(), **patch) == bjo.FAIL
+    assert bjo.trigger_guard("rollback", ROLLBACK_PARAMS, **BATCH_SCOPE, review=rollback_review())[0] == bjo.FAIL
+    for patch in ({"complete": False}, {"complete": "true"}, {"members": []}, {"selector": {"full_name": "c.s.a"}},
+                  {"selector": {"plan_run_id": "p1", "wave_id": "w1"}},
+                  {"selector": {"plan_run_id": "past", "wave_id": "w1", "recover_operation_id": ""}},
+                  {"reason": "Deployment not verified"}, {"expected_recovery_digest": None}):
+        assert verdict({**rollback_review(), **patch}) == bjo.FAIL
+    for disposition in ("RECOVERY_PENDING", "UNVERIFIABLE", "EXPIRED"):
+        review = rollback_review()
+        review["members"][0]["disposition"] = disposition
+        assert verdict(review) == bjo.FAIL
+    for bad in ("B" * 64, "x" * 64, "", None):
+        assert verdict({**rollback_review(), "expected_recovery_digest": bad}, expected_recovery_digest=bad) == bjo.FAIL
+
+
+@pytest.mark.parametrize("bad", ["", " w1", "w1,w2", "w1;w2", "w?", "w*", "w{1}", "w\x00", None])
+def test_matching_but_invalid_historical_wave_id_does_not_pass(bad):
+    review = rollback_review()
+    review["selector"]["wave_id"] = bad
+    assert bjo.trigger_guard("rollback", dict(ROLLBACK_PARAMS, wave_id=bad), **dict(ROLLBACK_SCOPE, rollback_wave=bad),
+                             review=review)[0] == bjo.FAIL
+
+
+@pytest.mark.parametrize("reason", ["", "  ", "\ufeff", 1, None])
+def test_rollback_approval_itself_needs_a_nonblank_reason(reason):
+    params = dict(ROLLBACK_PARAMS, reason=reason)
+    scope = dict(ROLLBACK_SCOPE, rollback_reason=reason)
+    assert bjo.trigger_guard("rollback", params, **scope, review=rollback_review())[0] == bjo.FAIL
+
+
+@pytest.fixture
+def driver(monkeypatch):
+    """Exercise the actual route handler with synthetic events only. Never start Playwright."""
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / ".e2e"))
+    import e2e_app_ui as ui
+
+    monkeypatch.setattr(ui, "_installed_guards", {})
+    monkeypatch.setattr(ui, "_failures", [])
+    page, listeners, routes = Mock(), {}, {}
+    page.on.side_effect = lambda event, fn: listeners.__setitem__(event, fn)
+    page.remove_listener.side_effect = lambda event, fn: listeners.pop(event)
+    page.route.side_effect = lambda pattern, fn: routes.__setitem__(pattern, fn)
+
+    def get(path, body, *, status=200, origin=APP_URL, finished=True):
+        req = Mock(method="GET", url=origin + path, redirected_from=None)
+        response = req.response.return_value
+        response.url, response.request, response.status = req.url, req, status
+        response.json.return_value = body
+        listeners["request"](req)
+        if finished:
+            listeners["requestfinished"](req)
+        return req
+
+    def post(alias, body, *, origin=APP_URL):
+        url = f"{origin}/api/jobs/{alias}/trigger"
+        assert ui._TRIGGER_URL_RE.fullmatch(url)
+        route = Mock(request=Mock(method="POST", url=url, post_data_json=body))
+        routes[ui._TRIGGER_URL_RE](route)
+        assert route.continue_.call_count + route.abort.call_count == 1
+        return route.continue_.called
+
+    return lambda scope: ui._install_trigger_guard(page, app_url=APP_URL, **scope), get, post
+
+
+@pytest.mark.parametrize("key,alias,scope,path,review,expected", [
+    ("batch", "bulk_convert", BATCH_SCOPE, BATCH_GET, batch_review, BATCH_PARAMS),
+    ("rollback", "rollback", ROLLBACK_SCOPE, ROLLBACK_GET, rollback_review, ROLLBACK_PARAMS),
+])
+def test_client_captured_request_parity(driver, key, alias, scope, path, review, expected):
+    """Shared with the TS trigger capture. Neither the GET nor the intended pin comes from the POST."""
+    body = json.loads((APP_SRC / "lib/reviewedRequests.fixture.json").read_text())[key]
+    assert set(body) == {"request_id", "params"} and body["params"] == expected
+    install, get, post = driver
+    confirm = install(scope)
+    assert not post(alias, body)
+    with confirm(alias):
+        get(path, review())
+        assert post(alias, body)
+        assert not post(alias, body)  # a second POST cannot borrow evidence
+    with confirm(alias):
+        assert not post(alias, body)  # new attempt, no new review
+    for patch in ({"request_id": "not-a-uuid"}, {"confirm": True}, {"params": None}):
+        with confirm(alias):
+            get(path, review())
+            assert not post(alias, {**body, **patch})
+            assert not post(alias, body)  # even a refused attempt consumes the evidence
+
+
+@pytest.mark.parametrize("alias,scope,path,review,params,wrong", [
+    ("bulk_convert", BATCH_SCOPE, BATCH_GET, batch_review, BATCH_PARAMS,
+     "/api/convert/preflight?target=wave%3Aw1&for=bulk_convert"),
+    ("rollback", ROLLBACK_SCOPE, ROLLBACK_GET, rollback_review, ROLLBACK_PARAMS,
+     "/api/rollback/impact?wave_id=w1&plan_run_id=current"),
+])
+def test_route_needs_one_completed_correlated_get_during_confirmation(driver, alias, scope, path, review, params, wrong):
+    body = dict(request_id="00112233-4455-4677-8899-aabbccddeeff", params=params)
+    install, get, post = driver
+    confirm = install(scope)
+    for invalid in (wrong, path + "&extra=", path + "&" + path.partition("?")[2]):
+        with confirm(alias):
+            get(invalid, review())
+            assert not post(alias, body)
+    for opts in (dict(status=503), dict(status=206), dict(origin="https://other.example.test"), dict(finished=False)):
+        with confirm(alias):
+            get(path, review(), **opts)
+            assert not post(alias, body)
+    with confirm(alias):
+        get(path, review())
+        assert not post(alias, body, origin="https://other.example.test")
+    with confirm(alias):
+        get(path, review())
+        get(path, review(), status=503)  # later failure cannot leave earlier evidence usable
+        assert not post(alias, body)
+    with confirm(alias):
+        get(path, review())
+        get(path, review(), finished=False)  # pending or failed before receiving a body
+        assert not post(alias, body)
+    with confirm(alias):
+        get(path, review()).response.return_value.json.side_effect = ValueError("incomplete body")
+        assert not post(alias, body)
+    with confirm(alias):
+        def competing_read():
+            get(path, review(), finished=False)  # Playwright can dispatch more events while retrieving the body.
+            return review()
+
+        get(path, review()).response.return_value.json.side_effect = competing_read
+        assert not post(alias, body)
+    with confirm(alias):
+        get(path, review()).response.return_value.request = Mock()
+        assert not post(alias, body)
+    with confirm(alias):
+        get(path, review()).redirected_from = Mock()
+        assert not post(alias, body)
+    with confirm(alias):
+        get(path, review())
+        field = "expected_batch_digest" if alias == "bulk_convert" else "expected_recovery_digest"
+        assert not post(alias, {**body, "params": {**params, field: "f" * 64}})
+        assert not post(alias, body)
+    with confirm(alias):
+        get(path, review())  # cancelled before POST
+    with confirm(alias):
+        assert not post(alias, body)
+    with confirm(alias):
+        get(path, review())
+        assert post(alias, body)
 
 
 def test_trigger_guard_scope_and_gate_relaxing_args():
@@ -406,12 +700,6 @@ def test_trigger_guard_enable_optimization_is_pinned_to_po_on():
     assert bjo.trigger_guard("enable_optimization", {**ok, "auto_liquid_policy": "disable"}, **KW)[0] == bjo.FAIL
 
 
-def test_trigger_guard_rollback_allows_only_the_app_keys():
-    rb = {"reason": "done", "wave_id": "wave_01", "plan_run_id": PLAN, "full_name": ""}
-    assert bjo.trigger_guard("rollback", rb, **KW, rollback_wave="wave_01")[0] == bjo.PASS
-    assert bjo.trigger_guard("rollback", {**rb, "batch_id": "batch_01"}, **KW, rollback_wave="wave_01")[0] == bjo.FAIL
-
-
 def _jsx_dialogs(text):
     """alias -> keys of every JobTriggerDialog params={{ ... }} in a TSX source."""
     out = {}
@@ -443,7 +731,6 @@ def test_param_allowlists_mirror_the_app_sources():
         "enable_compat": _fn_keys(fin, "compatParams") | _fn_keys(fin, "deferParams")
                          | _fn_keys(fin, "reopenParams"),
         "enable_optimization": _fn_keys(fin, "optimizeParams"),
-        "rollback": _jsx_dialogs(_src("pages/convert/postConvertActions.tsx"))["rollback"],
     }
     for alias, keys in derived.items():
         assert set(bjo.PARAM_ALLOWLIST[alias]) == keys, alias
@@ -455,17 +742,11 @@ def test_param_allowlists_mirror_the_app_sources():
     assert "enable_po_on_convert: mode !== 'skip'" in fin
 
 
-def test_trigger_guard_campaign_and_rollback():
+def test_trigger_guard_campaign():
     assert bjo.trigger_guard("campaign", {"target_schema": "c.a", "confirm_compaction_paused": True},
                              **KW)[0] == bjo.PASS
     assert bjo.trigger_guard("campaign", {"target_schema": "c.other"}, **KW)[0] == bjo.FAIL
     assert bjo.trigger_guard("campaign", {"target_schema": "c.a", "wave_ids": "w1"}, **KW)[0] == bjo.FAIL
-    rb = {"reason": "done", "wave_id": "wave_01", "plan_run_id": PLAN}
-    assert bjo.trigger_guard("rollback", rb, **KW)[0] == bjo.FAIL
-    assert bjo.trigger_guard("rollback", rb, **KW, rollback_wave="wave_01")[0] == bjo.PASS
-    assert bjo.trigger_guard("rollback", {**rb, "wave_id": "wave_02"}, **KW, rollback_wave="wave_01")[0] == bjo.FAIL
-    assert bjo.trigger_guard("rollback", {**rb, "full_name": "c.a.t"}, **KW, rollback_wave="wave_01")[0] == bjo.FAIL
-    assert bjo.trigger_guard("rollback", {**rb, "reason": " "}, **KW, rollback_wave="wave_01")[0] == bjo.FAIL
 
 
 # ---- fixture, rollback, end state -----------------------------------------------------------------

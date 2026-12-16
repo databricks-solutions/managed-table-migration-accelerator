@@ -1,26 +1,35 @@
-"""Pure parallel-batching logic for bulk convert.
+"""Parallel-batching logic for bulk convert.
 
 Parallel-safety is a DERIVED property of the plan the wave planner already produced — this
-module never changes how tables map to waves. It reduces `wave_plan` + `compaction_sources`
-+ `streaming_plan` rows into per-wave fingerprints, builds the conflict graph, and colors
-waves into WITHIN-TIER, conflict-free batches (streaming isolated to singletons), each
-capped at a serverless-budget max. All functions are pure and unit-tested (no Spark).
-
-Two waves conflict iff: either is streaming, OR same group_key (catalog.schema), OR they
-share a compaction JOB actor_id, OR they share a streaming job_or_pipeline_id.
+module never changes how tables map to waves. Batches are capped and within-tier. Streaming
+and unverified waves stay serial. Other waves must share neither an actual member schema
+nor a job or pipeline across maintenance, streaming and writer roles.
 """
 
 from __future__ import annotations
 
 import itertools
 import re
+from collections import defaultdict
+from datetime import datetime
 from typing import Iterable, Optional
 
-from . import job_schedule as _js
+from . import compaction as _cp
 from . import compat as _compat
 from . import conductor as _cd
+from . import coverage as _cov
 from . import eligibility as _elig
+from . import executor as _ex
+from . import job_schedule as _js
 from . import lineage as _lin
+from . import manifest as _mf
+from . import producer_evidence as _pe
+from . import streaming as _st
+from . import writers as _wr
+from .bulk_decisions import (
+    bulk_decisions_view_fqn as bulk_decisions_view_fqn,
+    create_bulk_decisions_view_sql as create_bulk_decisions_view_sql,
+)
 
 JOB_ACTOR_KIND = "JOB"
 STREAM_ATTRIBUTED_TYPES: tuple[str, ...] = ("DLT", "STRUCTURED_STREAMING")
@@ -41,35 +50,56 @@ _DEFAULT_TIER_RANK: dict[str, int] = {
 def _i(v) -> int:
     try:
         return int(v)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return 0
 
 
-def _truthy(v) -> bool:
-    """A view boolean that may arrive as a real bool or as a 'true'/'false' string."""
-    if isinstance(v, str):
-        return v.strip().lower() in ("true", "1")
-    return bool(v)
+def _number(v):
+    try:
+        return float(v)
+    except (TypeError, ValueError, OverflowError):
+        return 0.0
 
 
 def wave_fingerprints(
     wave_plan_rows: Iterable[dict],
     compaction_rows: Iterable[dict],
     stream_rows: Iterable[dict],
+    writer_rows: Iterable[dict] = (),
     *,
+    unverified_tables: Iterable[str] = (),
     job_actor_kind: str = JOB_ACTOR_KIND,
     stream_types: tuple[str, ...] = STREAM_ATTRIBUTED_TYPES,
 ) -> list[dict]:
     """One fingerprint per (plan_run_id, wave_id). Pure."""
-    # Index resource ids by table full_name so we can attribute them to each wave.
-    jobs_by_table: dict[str, set] = {}
+    resources = defaultdict(set)
+    unavailable = set(unverified_tables)
+    streaming_tables = set()
     for r in compaction_rows:
-        if str(r.get("actor_kind")) == job_actor_kind and r.get("actor_id"):
-            jobs_by_table.setdefault(r["full_name"], set()).add(str(r["actor_id"]))
-    streams_by_table: dict[str, set] = {}
-    for r in stream_rows:
-        if str(r.get("type")) in stream_types and r.get("job_or_pipeline_id"):
-            streams_by_table.setdefault(r["full_name"], set()).add(str(r["job_or_pipeline_id"]))
+        name, kind = r["full_name"], r.get("actor_kind")
+        if kind == job_actor_kind and r.get("actor_id"):
+            # History has no proven workspace. Match the job in ANY origin, never
+            # infer a local identity from an id or from the discovering workspace.
+            resources[name].add(("JOB", str(r["actor_id"]), None, "compaction"))
+        elif kind not in (_cp.ACTOR_PREDICTIVE_OPTIMIZATION, _cp.ACTOR_NOTEBOOK, _cp.ACTOR_USER):
+            # A history PIPELINE actor carries a notebook id, not a pipeline id.
+            unavailable.add(name)
+    for role, rows, unit_for in (("stream", stream_rows, _ex.required_stream_stop_unit),
+                                 ("writer", writer_rows, _ex.required_writer_stop_unit)):
+        for r in rows:
+            name = r["full_name"]
+            if role == "stream":
+                streaming_tables.add(name)
+                if r.get("type") not in stream_types:
+                    continue
+            elif r.get("writer_class") in _wr.ADHOC_WRITER_CLASSES:
+                continue
+            unit = unit_for(r)
+            if unit is None:
+                unavailable.add(name)
+                continue
+            namespace = "PIPELINE" if unit["op_kind"] == _ex.OP_STOP_PIPELINE else "JOB"
+            resources[name].add((namespace, unit["target_id"], r.get("actor_workspace_id"), role))
 
     grouped: dict[tuple, dict] = {}
     for w in wave_plan_rows:
@@ -80,6 +110,7 @@ def wave_fingerprints(
                 "plan_run_id": w.get("plan_run_id"), "wave_id": w["wave_id"],
                 "wave_order": _i(w.get("wave_order")), "bucket": w.get("bucket"),
                 "group_key": w.get("group_key"), "is_streaming": False,
+                "schemas": set(), "resources": defaultdict(set), "attribution_unavailable": False,
                 "compaction_job_ids": set(), "stream_ids": set(),
                 "table_count": 0, "size_bytes": 0, "est_copy_min": 0.0,
                 "max_downtime_min": 0.0, "recommended_warehouse": w.get("recommended_warehouse"),
@@ -89,13 +120,27 @@ def wave_fingerprints(
         fp["size_bytes"] += _i(w.get("table_size_bytes"))
         fp["est_copy_min"] += float(w.get("est_data_copy_minutes") or 0.0)
         fp["max_downtime_min"] = max(fp["max_downtime_min"], float(w.get("est_downtime_minutes") or 0.0))
-        if w.get("has_streaming") or w.get("bucket") == _lin.BUCKET_STREAMING:
+        name = w["full_name"]
+        catalog, schema = w.get("catalog"), w.get("schema")
+        if not catalog or not schema or name.rpartition(".")[0] != f"{catalog}.{schema}":
+            fp["attribution_unavailable"] = True
+        else:
+            fp["schemas"].add((catalog.casefold(), schema.casefold()))
+        if name in unavailable or w.get("bucket") != fp["bucket"] or fp["bucket"] not in _lin.ALL_BUCKETS:
+            fp["attribution_unavailable"] = True
+        if name in streaming_tables or w.get("has_streaming") or w.get("bucket") == _lin.BUCKET_STREAMING:
             fp["is_streaming"] = True
-        fp["compaction_job_ids"].update(jobs_by_table.get(w["full_name"], ()))
-        fp["stream_ids"].update(streams_by_table.get(w["full_name"], ()))
+        for namespace, target, workspace, role in resources.get(name, ()):
+            fp["resources"][namespace, target].add((workspace, role))
+            if role == "compaction":
+                fp["compaction_job_ids"].add(target)
+            elif role == "stream":
+                fp["stream_ids"].add(target)
 
     out = []
     for fp in grouped.values():
+        fp["schemas"] = frozenset(fp["schemas"])
+        fp["resources"] = {k: frozenset(v) for k, v in fp["resources"].items()}
         fp["compaction_job_ids"] = frozenset(fp["compaction_job_ids"])
         fp["stream_ids"] = frozenset(fp["stream_ids"])
         fp["est_copy_min"] = round(fp["est_copy_min"], 2)
@@ -104,38 +149,44 @@ def wave_fingerprints(
     return out
 
 
+def _pair_reasons(a: dict, b: dict):
+    """One rule for both the conflict graph and the operator explanation."""
+    if a["is_streaming"] or b["is_streaming"]:
+        yield "streaming_isolated"
+    for catalog, schema in a["schemas"] & b["schemas"]:
+        yield f"shared_schema:{catalog}.{schema}"
+    left, right = a["resources"], b["resources"]
+    for key in left.keys() & right.keys():
+        namespace, target = key
+        for (wa, ra), (wb, rb) in itertools.product(left[key], right[key]):
+            if wa is not None and wb is not None and wa != wb:
+                continue
+            if ra == rb == "compaction":
+                yield f"shared_compaction_job:{target}"
+            elif ra == rb == "stream":
+                yield f"shared_stream:{target}"
+            else:
+                yield f"shared_{namespace.lower()}:{target}"
+
+
 def wave_conflict_edges(fingerprints: list[dict]) -> set[frozenset]:
-    """Undirected conflict edges between wave_ids. Pure."""
-    edges: set[frozenset] = set()
-    for a, b in itertools.combinations(fingerprints, 2):
-        pair = frozenset((a["wave_id"], b["wave_id"]))
-        if a["is_streaming"] or b["is_streaming"]:
-            edges.add(pair); continue
-        if a["group_key"] is not None and a["group_key"] == b["group_key"]:
-            edges.add(pair); continue
-        if a["compaction_job_ids"] & b["compaction_job_ids"]:
-            edges.add(pair); continue
-        if a["stream_ids"] & b["stream_ids"]:
-            edges.add(pair)
-    return edges
+    """Positive conflicts. An unverified wave is independently restricted to serial work."""
+    return {frozenset((a["wave_id"], b["wave_id"]))
+            for a, b in itertools.combinations(fingerprints, 2) if any(_pair_reasons(a, b))}
 
 
 def conflict_reasons(fingerprints: list[dict], edges: set[frozenset]) -> dict[str, list[str]]:
     """Per wave_id, the specific, human reasons it conflicts with any peer. Pure."""
     by_id = {f["wave_id"]: f for f in fingerprints}
     reasons: dict[str, set] = {f["wave_id"]: set() for f in fingerprints}
+    for f in fingerprints:
+        if f["attribution_unavailable"]:
+            reasons[f["wave_id"]].add("attribution_unavailable")
+        if f["is_streaming"]:
+            reasons[f["wave_id"]].add("streaming_isolated")
     for edge in edges:
         a_id, b_id = tuple(edge)
-        a, b = by_id[a_id], by_id[b_id]
-        pair_reasons: list[str] = []
-        if a["is_streaming"] or b["is_streaming"]:
-            pair_reasons.append("streaming_isolated")
-        if a["group_key"] is not None and a["group_key"] == b["group_key"]:
-            pair_reasons.append(f"shared_schema:{a['group_key']}")
-        for jid in sorted(a["compaction_job_ids"] & b["compaction_job_ids"]):
-            pair_reasons.append(f"shared_compaction_job:{jid}")
-        for sid in sorted(a["stream_ids"] & b["stream_ids"]):
-            pair_reasons.append(f"shared_stream:{sid}")
+        pair_reasons = set(_pair_reasons(by_id[a_id], by_id[b_id]))
         reasons[a_id].update(pair_reasons)
         reasons[b_id].update(pair_reasons)
     return {wid: sorted(rs) for wid, rs in reasons.items()}
@@ -166,14 +217,14 @@ def safe_batches(
     order = 0
     for rank in sorted(tiers):
         members = sorted(tiers[rank], key=lambda f: (f["wave_order"], str(f["wave_id"])))
-        streaming = members and members[0]["is_streaming"]
+        serial = {m["wave_id"] for m in members if m["is_streaming"] or m["attribution_unavailable"]}
         colors: list[list[str]] = []   # each color = one batch of mutually non-conflicting waves
         for f in members:
             wid = f["wave_id"]
             placed = False
-            if not streaming:
+            if wid not in serial:
                 for grp in colors:
-                    if len(grp) < cap and not (adjacency[wid] & set(grp)):
+                    if grp[0] not in serial and len(grp) < cap and adjacency[wid].isdisjoint(grp):
                         grp.append(wid); placed = True; break
             if not placed:
                 colors.append([wid])
@@ -185,6 +236,46 @@ def safe_batches(
             })
             order += 1
     return batches
+
+
+def read_wave_fingerprints(spark, catalog, schema, plan_rows, *, logger=print) -> list[dict]:
+    """Shared 02/11 Spark edge. Verify the current detail multiset for every wave member.
+
+    Read receipts last: a producer invalidates its receipt before replacing any detail.
+    Verified empty is valid only for the discovered set, never proof of inactivity.
+    """
+    names = [r["full_name"] for r in plan_rows]
+    if not names:
+        return []
+    sources = {
+        "compaction": _cp.compaction_sources_fqn(catalog, schema),
+        "stream": _st.streaming_plan_fqn(catalog, schema),
+        "writer": _wr.writer_sources_fqn(catalog, schema),
+    }
+    details = {}
+    try:
+        for kind, fqn in sources.items():
+            details[kind] = _pe.read_detail(spark, fqn, _pe.DETAIL_KEYS[kind][1:], names)
+        fqn = _mf.manifest_fqn(catalog, schema)
+        receipts = _pe.read_detail(spark, fqn, ["operation_id", *(f"producer_{k}" for k in sources)], names)
+    except Exception as exc:  # noqa: BLE001 — cannot certify any member after a failed read
+        logger(f"Parallel attribution unavailable: {fqn} ({type(exc).__name__}).")
+        return wave_fingerprints(plan_rows, [], [], [], unverified_tables=names)
+
+    unavailable = set()
+    verified = {kind: [] for kind in sources}
+    for name in names:
+        publication = receipts.get(name, [])
+        for kind, by_table in details.items():
+            rows = by_table.get(name, [])
+            if (_pe.proven(publication, [name], kind)
+                    and _pe.details_match(publication[0], kind, rows)
+                    and all(_cov._valid_source(r, kind) for r in rows)):
+                verified[kind].extend(rows)
+            else:
+                unavailable.add(name)
+    return wave_fingerprints(plan_rows, verified["compaction"], verified["stream"], verified["writer"],
+                             unverified_tables=unavailable)
 
 
 # --------------------------------------------------------------------------- #
@@ -316,12 +407,6 @@ STEP_BULK_DONE = "bulk_done"
 # The one-wave finish order (conductor.post_convert_step), applied to the whole batch.
 BULK_FINISH_ORDER: tuple[str, ...] = (
     STEP_BULK_UNFREEZE, STEP_BULK_RESHARE, STEP_BULK_COMPAT, STEP_BULK_OPTIMIZE)
-_WAVE_TO_BULK_FINISH: dict[str, str] = {
-    _cd.STEP_UNFREEZE: STEP_BULK_UNFREEZE,
-    _cd.STEP_RESHARE: STEP_BULK_RESHARE,
-    _cd.STEP_COMPAT: STEP_BULK_COMPAT,
-    _cd.STEP_OPTIMIZE: STEP_BULK_OPTIMIZE,
-}
 
 _READY = "READY"
 _DONE = "DONE"
@@ -365,55 +450,129 @@ def _pre_convert_split(s: dict) -> tuple[int, int]:
 
 
 def batch_finish_step(member_status_rows: Iterable[dict], open_freeze: int = 0) -> Optional[str]:
-    """The earliest finish step any member of a batch still owes, or ``None``. Pure.
+    """Legacy entry point: only a published single batch can name a finish step."""
+    rows = list(member_status_rows)
+    batches = batch_readiness(rows, rows)
+    return batches[0]["finish_step"] if len(batches) == 1 else None
 
-    Only an ``AWAITING_ACTIONS`` + ``fully_migrated`` member owes a finish step (the
-    ``conductor.pick_finishing_wave`` gate): POST_CONVERT actions exist from the plan onward, so an
-    unconverted member must owe nothing yet. Each member's own ``conductor.post_convert_step`` is
-    mapped to its bulk step, and the batch returns the first owed step in ``BULK_FINISH_ORDER``.
-    A FROZEN ledger row (``open_freeze > 0``) always owes the unfreeze.
-    """
-    owed: set[str] = {STEP_BULK_UNFREEZE} if _i(open_freeze) > 0 else set()
-    for s in member_status_rows or []:
-        if str(s.get("wave_state") or "").upper() != _AWAITING or not _truthy(s.get("fully_migrated")):
-            continue
-        step = _cd.post_convert_step(s)
-        if step in _WAVE_TO_BULK_FINISH:
-            owed.add(_WAVE_TO_BULK_FINISH[step])
-    return next((st for st in BULK_FINISH_ORDER if st in owed), None)
+
+def _consistent_step(disposition, step):
+    return (
+        (disposition == "ACTIVE" and step in (STEP_BULK_FREEZE, STEP_BULK_LEASE, STEP_BULK_CONVERT,
+                                               STEP_BULK_VALIDATE, *BULK_FINISH_ORDER))
+        or (disposition == "REVIEW" and step in (None, STEP_BULK_DRY_RUN))
+        or (disposition == "FINISHED" and step == STEP_BULK_DONE)
+        or (disposition == "UNKNOWN" and step is None)
+    )
+
+
+def _complete_snapshot(rows, statuses, status_count):
+    """Validate the transport as well as the in-view membership checks."""
+    if not rows or not len(rows) == len(statuses) == status_count:
+        return False
+    first = rows[0]
+    as_of = first.get("batch_as_of")
+    if not isinstance(as_of, datetime):
+        if not isinstance(as_of, str) or not re.match(r"^\d{4}-\d\d-\d\d[T ]\d\d:\d\d:", as_of):
+            return False
+        try:
+            datetime.fromisoformat(as_of.replace("Z", "+00:00"))
+        except ValueError:
+            return False
+    decisions = {}
+    sizes = defaultdict(int)
+    recommended = set()
+    for row in rows:
+        plan, wave, batch = (row.get(k) for k in ("plan_run_id", "wave_id", "batch_id"))
+        if not all(isinstance(v, str) and re.fullmatch(r"[^\s,;]+", v) for v in (plan, wave, batch)):
+            return False
+        status = statuses.get((plan, wave))
+        step, disposition = row.get("batch_next_step"), row.get("batch_disposition")
+        if (not status or plan != first.get("plan_run_id")
+                or row.get("group_count") != len(rows) or row.get("plan_wave_count") != len(rows)
+                or not row.get("batch_as_of") or row["batch_as_of"] != first.get("batch_as_of")
+                or row.get("batch_decision_version") != "bulk-v1"
+                or not _consistent_step(disposition, step)
+                or row.get("batch_rollup") not in (_READY, _DONE, _BLOCKED, _AWAITING, _ROLLED_BACK, "IN_PROGRESS")
+                or (disposition == "FINISHED") != (row["batch_rollup"] == _DONE)
+                or (row["batch_rollup"] == _BLOCKED and step is not None)
+                or row.get("batch_plan_finished") is not (disposition == "FINISHED")
+                or (step is not None and row.get("batch_evidence_complete") is not True)
+                or not isinstance(row.get("batch_remaining_reasons"), str)
+                or (step is not None and row.get("converting") != 0)):
+            return False
+        for _, name, typ in BATCH_JOINED_COLUMNS:
+            value = row.get(name)
+            if (name not in row or status.get(name) != value
+                    or (typ == "INT" and (type(value) is not int or value < 0))
+                    or (typ == "BOOLEAN" and type(value) is not bool)):
+                return False
+        if (not dry_run_filters(row["group_key"]) or row["bucket"] not in _DEFAULT_TIER_RANK
+                or row["table_count"] < 1 or row["total_tables"] + row["dropped"] != row["table_count"]
+                or row["blocked_from_parallel"] != (row["parallel_degree"] == 1)
+                or (row["bucket"] == "streaming" and (row["parallel_degree"] != 1
+                    or (step in (STEP_BULK_FREEZE, STEP_BULK_LEASE, STEP_BULK_CONVERT)
+                        and not row["batch_explicit_start"])))
+                or (row["batch_recommended"] and (disposition != "ACTIVE" or row["batch_explicit_start"]))
+                or (step == STEP_BULK_DONE and (not row["batch_all_validated"] or row["batch_open_freeze"]
+                    or row["total_tables"] != row["validated"] + row["cleaned"] + row["converted_external"]
+                    or row["open_post_convert_holding"] or row["optimize_pending"]))
+                or not row["open_compat"] + row["open_reshare"] <= row["open_post_convert_holding"] <= row["open_post_convert"]
+                or row["open_pre_convert_auto"] + row["open_pre_convert_manual"]
+                   + row["open_pre_convert_lease_unverified"] > row["open_pre_convert"]):
+            return False
+        sizes[batch] += 1
+        signature = tuple(row[k] for k in ("batch_order", "bucket", *_DECISION_COLUMNS))
+        if decisions.setdefault(batch, signature) != signature:
+            return False
+        if row["batch_recommended"]:
+            recommended.add(batch)
+    return len(recommended) <= 1 and all(sizes[r["batch_id"]] == r["parallel_degree"] for r in rows)
+
+
+def _decision(row, complete):
+    if not complete:
+        return dict(next_step=None, disposition="UNKNOWN", evidence_complete=False, plan_finished=False,
+                    remaining_reasons="Incomplete or stale batch evidence. Review the current plan.",
+                    as_of=None, recommended=False, started=False, all_validated=False,
+                    open_freeze=None, rollup=_BLOCKED)
+    return {key.removeprefix("batch_"): row[key] for key in _DECISION_COLUMNS
+            if key not in ("batch_decision_version", "batch_explicit_start")}
 
 
 def batch_readiness(
     group_rows: list[dict],
     wave_status_rows: list[dict],
     open_freeze_by_batch: Optional[dict[str, int]] = None,
+    *,
+    explicit_batch: str = "",
 ) -> list[dict]:
-    """One rollup row per batch_id (parallel batches only; blocked_from_parallel excluded).
+    """Project one decision per batch from the same complete, pinned view read.
 
-    Joins each ``wave_parallel_groups`` row to its ``wave_status`` row on
-    ``(plan_run_id, wave_id)`` and aggregates per ``batch_id``. Missing wave_status rows
-    coalesce to a PLANNED/'' state (no queue == not ready); a missing ``open_freeze`` entry
-    coalesces to 0. Pure/deterministic; sorted by ``batch_order``.
+    The old optional ledger argument is ignored: a second (possibly capped,
+    differently pinned) read cannot establish or erase outstanding work.
     """
-    freeze_map = open_freeze_by_batch or {}
     status_by_key: dict[tuple, dict] = {
         (s.get("plan_run_id"), s.get("wave_id")): s for s in wave_status_rows
     }
+    complete = _complete_snapshot(group_rows, status_by_key, len(wave_status_rows))
 
     batches: dict[str, list[dict]] = {}
     for g in group_rows:
-        if g.get("blocked_from_parallel"):
+        streaming = g.get("bucket") == "streaming" or "streaming_isolated" in str(g.get("conflict_reason"))
+        if g.get("blocked_from_parallel") and (
+            not streaming
+            or (g.get("batch_explicit_start") and g.get("batch_id") != explicit_batch)
+        ):
             continue
-        batches.setdefault(g["batch_id"], []).append(g)
+        batches.setdefault(g.get("batch_id"), []).append(g)
 
     out: list[dict] = []
     for batch_id, members in batches.items():
         members = sorted(members, key=lambda g: (_i(g.get("wave_order")), str(g.get("wave_id"))))
         head = members[0]
 
-        member_rows: list[dict] = []
         member_states: list[str] = []
-        member_validated: list[bool] = []
         open_pre = open_post = open_blocking = 0
         open_lease = open_lease_to_convert = 0
         open_pre_freeze = open_pre_lease = open_lease_unverified = 0
@@ -430,15 +589,10 @@ def batch_readiness(
         for g in members:
             table_count += _i(g.get("table_count"))
             size_bytes += _i(g.get("size_bytes"))
-            est_copy_min += float(g.get("est_copy_min") or 0.0)
-            max_downtime_min = max(max_downtime_min, float(g.get("max_downtime_min") or 0.0))
+            est_copy_min += _number(g.get("est_copy_min"))
+            max_downtime_min = max(max_downtime_min, _number(g.get("max_downtime_min")))
             s = status_by_key.get((g.get("plan_run_id"), g.get("wave_id"))) or {}
-            member_rows.append(s)
             member_states.append(str(s.get("wave_state") or ""))
-            # Fully migrated counts as validated even while the wave still owes finish steps
-            # (unfreeze / re-share / Compat / optimize read AWAITING_ACTIONS, not DONE).
-            member_validated.append(
-                str(s.get("wave_state") or "") == _DONE or _truthy(s.get("fully_migrated")))
             pre = _i(s.get("open_pre_convert"))
             open_pre += pre
             open_post += _i(s.get("open_post_convert"))
@@ -457,11 +611,11 @@ def batch_readiness(
             # ELIGIBLE table) before the batch can convert it.
             rb = _i(s.get("rolled_back"))
             if rb > 0:
-                rolled_back_wave_ids.append(g["wave_id"])
+                rolled_back_wave_ids.append(g.get("wave_id"))
                 rolled_back_tables += rb
                 f = dry_run_filters(g.get("group_key"))
                 if f and not any((d["catalog_filter"], d["schema_filter"]) == f for d in dry_run_scopes):
-                    dry_run_scopes.append({"wave_id": g["wave_id"], "catalog_filter": f[0],
+                    dry_run_scopes.append({"wave_id": g.get("wave_id"), "catalog_filter": f[0],
                                            "schema_filter": f[1]})
             # wave_status.converted counts tables CURRENTLY in state CONVERTED (not yet validated).
             converted_unvalidated += _i(s.get("converted"))
@@ -478,31 +632,9 @@ def batch_readiness(
 
         ready_count = sum(1 for st in member_states if st == _READY)
         total_count = len(members)
-        convert_ready = total_count > 0 and all(st == _READY for st in member_states)
-        all_validated = total_count > 0 and all(member_validated)
-        open_freeze = _i(freeze_map.get(batch_id, 0))
-        any_blocked = any(st == _BLOCKED for st in member_states)
-        started = any(_cd.wave_started(s) for s in member_rows)
-        resume_convert = (started and not any_blocked and any(
-            _i(s.get("dry_run_ok")) + _i(s.get("converting")) > 0 for s in member_rows))
-        finish_step = batch_finish_step(member_rows, open_freeze) if all_validated else None
-
-        if any_blocked:
-            rollup = _BLOCKED
-        elif rolled_back_wave_ids:
-            rollup = _ROLLED_BACK
-        elif open_pre > 0:
-            rollup = _AWAITING
-        elif all_validated and finish_step:
-            # A finish step is still owed: never show DONE beside paused compaction/writers or an
-            # un-re-shared table.
-            rollup = _AWAITING
-        elif all_validated:
-            rollup = _DONE
-        elif convert_ready:
-            rollup = _READY
-        else:
-            rollup = "IN_PROGRESS"
+        decision = _decision(head, complete)
+        step = decision["next_step"]
+        started = decision["started"]
 
         out.append({
             "plan_run_id": head.get("plan_run_id"),
@@ -510,12 +642,12 @@ def batch_readiness(
             "batch_order": _i(head.get("batch_order")),
             "parallel_degree": _i(head.get("parallel_degree")),
             "bucket": head.get("bucket"),
-            "member_wave_ids": [g["wave_id"] for g in members],
+            "member_wave_ids": [g.get("wave_id") for g in members],
             "table_count": table_count,
             "size_bytes": size_bytes,
             "est_copy_min": round(est_copy_min, 2),
             "max_downtime_min": max_downtime_min,
-            "ready_count": ready_count,
+            "ready_count": ready_count if complete else None,
             "total_count": total_count,
             "open_pre_convert": open_pre,
             "open_pre_convert_freeze": open_pre_freeze,
@@ -530,18 +662,16 @@ def batch_readiness(
             "readers_attention": readers_undecided + readers_fgac_required,
             "converted_unvalidated": converted_unvalidated,
             "waves_need_freeze": waves_need_freeze,
-            "convert_ready": convert_ready,
-            "all_validated": all_validated,
-            "open_freeze": open_freeze,
-            "started": started,
-            "resume_convert": resume_convert,
-            "finish_step": finish_step,
+            **decision,
+            "convert_ready": step == STEP_BULK_CONVERT and not started,
+            "resume_convert": step == STEP_BULK_CONVERT and started,
+            "finish_step": step if step in BULK_FINISH_ORDER else None,
+            "deferred_post_convert": sum(_i(g.get("deferred_post_convert")) for g in members),
             "rolled_back_wave_ids": rolled_back_wave_ids,
             "rolled_back_tables": rolled_back_tables,
-            "dry_run_scopes": dry_run_scopes,
+            "dry_run_scopes": dry_run_scopes if step == STEP_BULK_DRY_RUN else [],
             "batch_writer_verdict": sched["wave_verdict"],
             "batch_next_scheduled_write_at": sched["wave_next_scheduled_write_at"],
-            "rollup": rollup,
         })
     out.sort(key=lambda r: (r["batch_order"], str(r["batch_id"])))
     return out
@@ -552,63 +682,18 @@ def order_batches_for_recommendation(
     *,
     tier_rank: Optional[dict[str, int]] = None,
 ) -> list[dict]:
-    """Order batch rollups for the single recommended next launch (recommendation ORDER only).
-
-    Risk tiers win first (pilot before normal, streaming isolated, …) — the same tier ordering
-    ``batch_order`` already encodes — so a schedule-safe normal batch can never jump ahead of a
-    riskier pilot batch. WITHIN a tier the schedule-SAFEST batch is recommended first via
-    ``job_schedule.schedule_safety_sort_key`` (applied AFTER the tier key, mirroring how the wave
-    sort applies it after ``wave_order``); ``batch_order`` then ``batch_id`` are the final
-    deterministic tiebreak. This NEVER re-maps wave→batch membership (``wave_parallel_groups``
-    stays the source of truth) — it only reorders the recommendation. Pure/deterministic.
-    """
-    ranks = tier_rank or _DEFAULT_TIER_RANK
-
-    def _key(r: dict) -> tuple:
-        return (
-            ranks.get(r.get("bucket"), 99),
-            _js.schedule_safety_sort_key(
-                r.get("batch_writer_verdict"), r.get("batch_next_scheduled_write_at")),
-            _i(r.get("batch_order")),
-            str(r.get("batch_id")),
-        )
-
-    return sorted(rollups, key=_key)
+    """Put the published winner first. Tier and schedule are evaluated once, inside the view."""
+    rows = list(rollups)
+    winner = recommended_batch(rows)
+    return [winner, *(r for r in rows if r is not winner)] if winner else rows
 
 
-def next_bulk_step(batch_rollup: dict) -> str:
-    """Pure SR11 next-step recommendation for ONE ``batch_readiness`` rollup.
-
-    The one-wave journey, applied to the batch: freeze -> lease -> convert (or resume) ->
-    validate -> unfreeze -> re-share -> Compat -> optimize. Only ``open_pre_convert_freeze`` routes
-    to the freeze: an open ``LEASE_OWNERSHIP`` action also holds a wave in AWAITING_ACTIONS, but
-    ``03d`` closes it, not the freeze, so it routes to the lease. Manual-only holds still route to
-    the freeze (no bulk actions step; the operator attests them). A rollup without the split falls
-    back to ``open_pre_convert``. A lease is owed only for members that still have tables to convert
-    (``open_lease_to_convert`` / ``open_pre_convert_lease``), so a converted batch never loops back.
-    A BLOCKED batch never returns LEASE or CONVERT: ``convert_ready`` needs every member READY and
-    ``resume_convert`` is false beside a BLOCKED member. Never auto-sequences — the operator
-    confirms and launches the returned step.
-
-    A rolled-back member comes first (``bulk_dry_run``): its tables are EXTERNAL again, and
-    nothing else in the batch can convert until they are dry-run back to DRY_RUN_OK. The launch is
-    the existing per-schema ``job_03_dry_run`` (``dry_run_scopes``); there is no bulk dry-run job.
-    """
-    if batch_rollup.get("rolled_back_wave_ids"):
-        return STEP_BULK_DRY_RUN
-    freeze = batch_rollup.get("open_pre_convert_freeze")
-    if _i(batch_rollup.get("open_pre_convert") if freeze is None else freeze) > 0:
-        return STEP_BULK_FREEZE
-    if batch_rollup.get("rollup") != _BLOCKED and (
-            _i(batch_rollup.get("open_lease_to_convert")) > 0
-            or _i(batch_rollup.get("open_pre_convert_lease")) > 0):
-        return STEP_BULK_LEASE
-    if batch_rollup.get("convert_ready") or batch_rollup.get("resume_convert"):
-        return STEP_BULK_CONVERT
-    if batch_rollup.get("all_validated"):
-        # batch_finish_step already owes the unfreeze whenever open_freeze > 0.
-        return batch_rollup.get("finish_step") or STEP_BULK_DONE
-    return STEP_BULK_VALIDATE
+def next_bulk_step(batch_rollup: dict) -> Optional[str]:
+    """The published step or no executable advice. Never infer one from display counts."""
+    if batch_rollup.get("evidence_complete") is not True:
+        return None
+    step = batch_rollup.get("next_step")
+    return step if _consistent_step(batch_rollup.get("disposition"), step) else None
 
 
 def lease_step_note(batch_rollup: dict) -> Optional[str]:
@@ -647,36 +732,12 @@ def rolled_back_step_note(batch_rollup: dict) -> Optional[str]:
             "this batch can convert again.")
 
 
-def _has_work_to_validate(batch_rollup: dict) -> bool:
-    """A member still has tables in state CONVERTED (converted, not yet validated). Pure."""
-    return _i(batch_rollup.get("converted_unvalidated")) > 0
-
-
-def _in_flight(batch_rollup: dict) -> bool:
-    if not batch_rollup.get("started") or batch_rollup.get("rollup") == _BLOCKED:
-        return False
-    step = next_bulk_step(batch_rollup)
-    if step in (STEP_BULK_DONE, STEP_BULK_DRY_RUN):
-        # A rollback is a deliberate operator choice: it never holds the recommendation.
-        return False
-    return step != STEP_BULK_VALIDATE or _has_work_to_validate(batch_rollup)
-
-
 def recommended_batch(rollups: Iterable[dict]) -> Optional[dict]:
-    """The one batch to launch next: finish the started batch before starting another (D6). Pure.
-
-    The lowest-ordered in-flight batch wins: started, not BLOCKED, and its ``next_bulk_step`` is
-    a real step — freeze, lease, convert/resume, a finish step, or a validate with tables in state
-    CONVERTED to validate. A started batch whose step is a no-op validate, or the dry run a
-    rolled-back member owes, is not held as in flight, so it never hides a READY batch. Otherwise the first READY batch in
-    ``order_batches_for_recommendation`` order. Recommendation only — no gate reads it.
-    """
-    rollups = list(rollups or [])
-    in_flight = [r for r in rollups if _in_flight(r)]
-    if in_flight:
-        return min(in_flight, key=lambda r: (_i(r.get("batch_order")), str(r.get("batch_id"))))
-    return next((r for r in order_batches_for_recommendation(rollups)
-                 if r.get("rollup") == _READY), None)
+    """Never nominate a substitute from a partial read."""
+    choices = [r for r in rollups if r.get("recommended") is True]
+    if len(choices) == 1 and choices[0].get("disposition") == "ACTIVE" and next_bulk_step(choices[0]):
+        return choices[0]
+    return None
 
 
 def waves_with_remaining_convert(wave_ids: Iterable[str], member_rows: Iterable[dict]) -> list[str]:
@@ -716,7 +777,7 @@ def held_back_members(member_rows: Iterable[dict]) -> list[tuple[str, str]]:
 
 # (expression, alias, type): the type lets a statement-API reader (every value a string) re-type
 # the row before batch_readiness, which tests blocked_from_parallel by plain truthiness.
-BATCH_JOINED_COLUMNS: tuple[tuple[str, str, str], ...] = (
+WAVE_INPUT_COLUMNS: tuple[tuple[str, str, str], ...] = (
     ("g.plan_run_id", "plan_run_id", "STRING"),
     ("g.batch_id", "batch_id", "STRING"),
     ("g.batch_order", "batch_order", "INT"),
@@ -759,6 +820,19 @@ BATCH_JOINED_COLUMNS: tuple[tuple[str, str, str], ...] = (
     ("s.wave_next_scheduled_write_at", "wave_next_scheduled_write_at", "TIMESTAMP"),
     ("(s.wave_state = 'READY')", "convert_ready", "BOOLEAN"),
 )
+_DECISION_COLUMNS = {
+    "batch_decision_version": "STRING", "batch_as_of": "TIMESTAMP", "batch_disposition": "STRING",
+    "batch_rollup": "STRING", "batch_next_step": "STRING", "batch_remaining_reasons": "STRING",
+    "batch_evidence_complete": "BOOLEAN", "batch_plan_finished": "BOOLEAN", "batch_open_freeze": "INT",
+    "batch_explicit_start": "BOOLEAN", "batch_started": "BOOLEAN", "batch_all_validated": "BOOLEAN",
+    "batch_recommended": "BOOLEAN",
+}
+BATCH_JOINED_COLUMNS = WAVE_INPUT_COLUMNS + tuple(
+    (f"g.{key}", key, typ) for key, typ in {
+        "blocked": "INT", "dropped": "INT", "deferred_post_convert": "INT",
+        "plan_wave_count": "INT", "group_count": "INT", **_DECISION_COLUMNS,
+    }.items()
+)
 _PLAN_RUN_ID = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _LEDGER_FROZEN = "FROZEN"
 _SUMMARY_KEYS = ("batch_id", "batch_order", "rollup", "member_wave_ids", "table_count",
@@ -767,18 +841,19 @@ _SUMMARY_KEYS = ("batch_id", "batch_order", "rollup", "member_wave_ids", "table_
                  "open_pre_convert_lease_unverified",
                  "open_lease_to_convert", "open_freeze", "finish_step",
                  "readers_undecided", "readers_fgac_required", "readers_attention",
-                 "rolled_back_wave_ids", "dry_run_scopes")
+                 "rolled_back_wave_ids", "dry_run_scopes", "disposition", "evidence_complete",
+                 "plan_finished", "remaining_reasons", "as_of", "deferred_post_convert")
 
 
 def batch_joined_sql(groups_fqn: str, status_fqn: str, plan_run_id: str) -> str:
-    """``wave_parallel_groups`` ⋈ ``wave_status`` for one plan, the columns ``batch_readiness``
-    reads. Raises on anything that is not a plain plan_run_id (it is interpolated)."""
-    if not _PLAN_RUN_ID.match(str(plan_run_id or "")):
+    """Same pinned projection as the app; retain the old harness call signature."""
+    if not _PLAN_RUN_ID.fullmatch(str(plan_run_id or "")):
         raise ValueError(f"not a plan_run_id: {plan_run_id!r}")
-    cols = ",\n  ".join(expr if expr.split(".")[-1] == alias else f"{expr} AS {alias}"
-                        for expr, alias, _ in BATCH_JOINED_COLUMNS)
-    return (f"SELECT\n  {cols}\nFROM {groups_fqn} g\nLEFT JOIN {status_fqn} s\n"
-            "  ON g.plan_run_id = s.plan_run_id AND g.wave_id = s.wave_id\n"
+    cols = ",\n  ".join(f"g.{alias}" for _, alias, _ in BATCH_JOINED_COLUMNS)
+    prefix = groups_fqn.rpartition(".")[0]
+    if prefix != status_fqn.rpartition(".")[0]:
+        raise ValueError("Mismatched control schemas")
+    return (f"SELECT\n  {cols}\nFROM {prefix}.bulk_decisions g\n"
             f"WHERE g.plan_run_id = '{plan_run_id}'\nORDER BY g.batch_order, g.wave_order")
 
 

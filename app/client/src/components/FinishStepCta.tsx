@@ -183,9 +183,7 @@ function CompatCta({ scope, surface, size }: CtaProps) {
 }
 
 /**
- * Clustering is the step's work (Predictive Optimization turns on by itself after the convert):
- * the main button turns it on; "Review plan" is the dry run; "Skip clustering for now" is a quiet
- * link that changes no table and keeps the statements on the runbook (optimizeParams 'skip').
+ * Explain the three choices in optimizeParams, including the scope of the PO decision.
  */
 function OptimizeCta({ scope, surface, size }: CtaProps) {
   const outline = surface === 'dark' ? OUTLINE_ON_DARK : undefined;
@@ -202,6 +200,11 @@ function OptimizeCta({ scope, surface, size }: CtaProps) {
           {summary}
         </p>
       ) : null}
+      <p className={`text-xs ${muted}`}>
+        Turning on clustering also requests that the job enable Predictive Optimization where it is off.
+        Only eligible converted tables in this scope get automatic clustering. Review records a plan.
+        Skip records your decision. Neither review nor skip changes the converted tables.
+      </p>
       <JobTriggerDialog
         alias="enable_optimization"
         {...dialogProps(DIALOG_COPY.finishOptimize, { scope: scope.label })}

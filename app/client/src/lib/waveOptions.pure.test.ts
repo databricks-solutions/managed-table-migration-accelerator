@@ -20,6 +20,11 @@ function row(overrides: Partial<WavePlanRowLike>): WavePlanRowLike {
 }
 
 describe('waveOptionsFromRows', () => {
+  it('distinguishes a single AppKit table count from a missing count', () => {
+    const options = waveOptionsFromRows([row({ total_tables: '1' }), row({ wave_id: 'w2', total_tables: null })]);
+    expect(options.map((option) => option.total_tables)).toEqual([1, null]);
+  });
+
   it('carries the correlated identifiers and table count', () => {
     const [o] = waveOptionsFromRows([row({})]);
     expect(o).toMatchObject({

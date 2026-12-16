@@ -1,9 +1,11 @@
 import {
   LayoutDashboard,
+  Table2,
   Layers,
   TriangleAlert,
   Waves,
   Wrench,
+  PanelsTopLeft,
   History,
   CirclePause,
   Gauge,
@@ -15,67 +17,61 @@ import {
 } from 'lucide-react';
 import { PAGE_COPY } from '../lib/sectionCopy';
 
-/**
- * The navigation model, taken straight from the v4 design's sidebar: four groups
- * (MIGRATE / OBSERVE / LEARN / SETUP) holding the 12 destinations, in the design's order.
- * Icons map the design's Databricks glyphs to their closest lucide equivalents.
- *
- * WorkstreamDetail (/workstreams/:workstream) is a route but NOT a sidebar item — it's
- * reached by drilling into a workstream — so it lives only in ROUTE_TITLES.
- */
-
 export interface NavItem {
-  /** URL path (no leading slash duplication — used with react-router <Link>). */
   path: string;
   label: string;
   icon: LucideIcon;
 }
 
 export interface NavGroup {
-  label: string;
+  label: 'Primary' | 'Advanced' | 'Support';
   items: NavItem[];
+}
+
+function item(path: string, icon: LucideIcon, label = PAGE_COPY[path].title): NavItem {
+  return { path, icon, label };
 }
 
 export const NAV_GROUPS: NavGroup[] = [
   {
-    label: 'MIGRATE',
+    label: 'Primary',
     items: [
-      { path: '/overview', label: 'Overview', icon: LayoutDashboard },
-      { path: '/workstreams', label: 'Workstreams', icon: Layers },
-      { path: '/blocked', label: 'Blocked & review', icon: TriangleAlert },
-      { path: '/waves', label: 'Waves', icon: Waves },
-      { path: '/convert', label: 'Convert (expert)', icon: Wrench },
+      item('/overview', LayoutDashboard, 'Migration'),
+      item('/tables', Table2, 'Tables'),
+      item('/blocked', TriangleAlert, 'Needs attention'),
+      item('/runs', History, 'Activity'),
     ],
   },
   {
-    label: 'OBSERVE',
+    label: 'Advanced',
     items: [
-      { path: '/runs', label: 'Runs & history', icon: History },
-      { path: '/freeze', label: 'Paused & stopped', icon: CirclePause },
-      { path: '/coverage', label: 'Coverage', icon: Radar },
-      { path: '/dashboard', label: 'Estate dashboard', icon: Gauge },
-      { path: '/runbook', label: 'Do by hand', icon: ClipboardList },
+      item('/waves', Waves),
+      item('/convert', Wrench),
+      // This bundle binds all four bulk stages. /api/config exposes no role or job flags.
+      // Navigation opens the review page; only the checked server routes can authorize a run.
+      item('/bulk', PanelsTopLeft),
+      item('/freeze', CirclePause),
+      item('/coverage', Radar),
+      item('/dashboard', Gauge),
+      item('/runbook', ClipboardList),
+      item('/workstreams', Layers),
     ],
   },
   {
-    label: 'LEARN',
-    items: [{ path: '/how-it-works', label: 'How it works', icon: BookOpen }],
-  },
-  {
-    label: 'SETUP',
-    items: [{ path: '/settings', label: 'Connection & policy', icon: Settings }],
+    label: 'Support',
+    items: [item('/how-it-works', BookOpen), item('/settings', Settings)],
   },
 ];
 
-/** Header title per path, from the copy module (sidebar labels stay in NAV_GROUPS). Includes
- *  the detail route, which has no sidebar entry. */
-export const ROUTE_TITLES: Record<string, string> = Object.fromEntries(
-  Object.entries(PAGE_COPY).map(([path, c]) => [path, c.title]),
-);
+/** Match the router's case-insensitive paths without rewriting the URL or its parameters. */
+export function pagePath(pathname: string): string {
+  return pathname.replace(/\/+$/, '').toLowerCase() || '/';
+}
 
-/** Resolve the header title for a pathname, including the workstream + academy detail routes. */
 export function titleForPath(pathname: string): string {
-  if (pathname.startsWith('/workstreams/')) return ROUTE_TITLES['/workstreams/:workstream'];
-  if (pathname.startsWith('/how-it-works/')) return ROUTE_TITLES['/how-it-works'];
-  return ROUTE_TITLES[pathname] ?? 'Overview';
+  const path = pagePath(pathname);
+  if (path.startsWith('/workstreams/')) return PAGE_COPY['/workstreams/:workstream'].title;
+  if (path.startsWith('/how-it-works/')) return PAGE_COPY['/how-it-works'].title;
+  const primary = NAV_GROUPS[0].items;
+  return primary.find((link) => link.path === path)?.label ?? PAGE_COPY[path]?.title ?? primary[0].label;
 }

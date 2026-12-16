@@ -6,33 +6,37 @@ This document answers "what should I do next?" and "how do I run the migration d
 
 When asked *what should I do next* (for a table, a schema, a wave or the estate), answer with these five parts, in order, and never skip one:
 
-1. **Recommendation.** The one next step, by kind, scoped to an exact selector. The step order for one wave is: dry run → freeze → authorize → convert → validate → unfreeze → re-share → external readers → turn on liquid clustering → next wave; cleanup follows after the rollback window. Prefer the persisted `migration_next_actions` row (`next_step_kind`, `directive`, `next_selector`, `exact_command`); otherwise derive the step from `wave_status`, `action_queue_open` and `migration_runbook`.
+1. **Recommendation.** State the conductor's `disposition`, scope, `snapshot_id`, `plan_run_id` and `as_of`. Use only the current publication described below. If you cannot verify it, say `UNKNOWN`.
 2. **Why.** The evidence that makes this the next step, read from the tables and never asserted without a source: for example open blocking `PRE_CONVERT` actions, a compaction-coverage gap, a table whose convert permission is not `AUTHORIZED`, `DRY_RUN_OK` members ready, or a stale freeze.
-3. **How to do it — notebook or job (authoritative).** The exact statement or command: the `migration_runbook` row(s) and/or the `databricks bundle run job_… -t <target> --params …` line from `migration_next_actions.exact_command` or [Job commands](job_commands.md).
+3. **How to do it.** Explain the current directive or why there is no launch. For conversion, point to the complete wave review, not a launch command. Never recover from an older `exact_command` or invent one from the runbook.
 4. **Also available in the App.** One line naming where the same step is done in the App (see "Where things are in the App" below). A finish step (unfreeze, re-share, external readers, liquid clustering) is the *Finishing* stage on the Overview, or the fully-migrated wave's row on the Waves board.
-5. **Then.** A one-line preview of the following step (for example "then validate `cat.sch`").
+5. **Then.** Give the current preview if present. Otherwise explain what evidence to check or refresh. Do not promise a subsequent stage.
 
 ## Guardrails in every recommendation
 
 - **One step at a time.** Never fuse steps into "freeze and convert" or "migrate end to end". Freeze, convert and unfreeze are three separate gated steps, each recommended only once the one before it is verified.
-- **Finish the current wave first.** A wave that has started converting is resumed before anything else, and a fully-converted wave's remaining finish steps come before a new wave starts. This is recommendation order, not a gate: an operator can still start another wave.
-- **Warn about external readers before any convert-bound step.** For dry run, freeze, authorize, convert or resume, check the target wave's `wave_status.readers_undecided` and `readers_fgac_required` (the conductor `directive` already ends with the warning when either is above 0). When either is above 0, put the warning in the **Why** part and ask the user to confirm the reader teams were told. `UNDECIDED` readers should move to the UC open APIs before the convert. `FGAC_REQUIRED` readers (row filters or column masks) stop working at the convert and need cross-engine ABAC after it — never say they have no remedy. The warning is advisory and never changes the recommendation. What the readers need is in [Finish steps](finish_steps.md).
-- **Always say whether the step mutates and whether it is reversible.** Read `mutates` and `reversible` from the `migration_next_actions` row. The conductor marks only **convert** and **resume** as mutating; both are reversible by a rollback within the 14-day window ([Rollback and cleanup](rollback_and_cleanup.md)). Rollback and cleanup are separate, deliberate operations, and cleanup is not reversible. The other steps change only reversible metadata (pausing, restarting, re-sharing, table properties) or nothing.
+- **Finish the current wave first.** A started wave takes priority. That can mean inspection, validation or a restart. An interruption is not authorization to resume.
+- **Warn about external readers before any convert-bound step.** For dry run, freeze, authorize or conversion review, check the target wave's `wave_status.readers_undecided` and `readers_fgac_required`. When either is above 0, relay the warning in the **Why** part and ask the user to confirm the reader teams were told. `UNDECIDED` readers should move to the UC open APIs before the convert. `FGAC_REQUIRED` readers (row filters or column masks) stop working at the convert and need cross-engine ABAC after it — never say they have no remedy. The warning is advisory and never changes the recommendation. What the readers need is in [Finish steps](finish_steps.md).
+- **Always say whether the step mutates and whether it is reversible.** Read `mutates` and `reversible` from the current row. Conversion changes tables; reversal requires separate evidence and approval within the 14-day window ([Rollback and cleanup](rollback_and_cleanup.md)). Other steps can still affect workloads and grants.
 - **The Agent only tells.** Every command is read-only guidance; never claim the Agent ran anything.
 
 ## Read the persisted recommendation first
 
-If a `migration_next_actions` row exists, read the row with the latest `as_of` and answer from it:
+Start with the unique latest `migration_next_actions` row by `as_of`, **before filtering** on validity or scope. Its `scope_key` must be `*`, its `snapshot_id` nonblank, and `evidence_complete` true. Match `plan_run_id` to the single nonblank generation across **all** `wave_plan` rows (NULL only for no plan). For focus require one row for that exact `scope_key` with the **same snapshot_id, as_of and plan_run_id**, including matching NULLs for no plan. Check its own evidence too. The scope write can fail after the estate row is published.
 
-| Part of the answer | Columns |
-|---|---|
-| Recommendation | `next_step_kind`, `next_step_title`, `next_wave_id`, `next_selector` |
-| Why | `blockers_summary`, `prev_summary` |
-| How | `exact_command`, `directive`, `next_job_alias` |
-| Guardrail labels | `mutates`, `reversible` |
-| Then | `next_next_preview` |
+If evidence is missing, ambiguous, stale, unreadable, incomplete or from an older version, answer `UNKNOWN`. This includes a later profile or manifest update (even with unchanged counts), a changed plan, a missing requested result or a legacy `resume`. Check the deployment and refresh Conductor (08). Never substitute an earlier row, the estate step, a derived step or an executable command.
 
-When no row exists (the conductor has not run, or the scope is outside its last pass), derive the step from `wave_status` + `action_queue_open` + `migration_runbook` as below, and say the recommendation was derived rather than persisted.
+Read `disposition` independently of `next_step_kind`:
+
+- `NOT_ASSESSED`: no assessment yet. Profile first; refresh the conductor afterward.
+- `EMPTY`: assessment found no active tables in the visible scope. This is neither an installation prompt nor a migration success.
+- `NEEDS_PLAN`: eligible tables need planning. A held-only inventory instead needs review.
+- `ACTIVE`: explain only the selected `directive`, `next_selector` and `next_wave_id`. A job alias is not approval.
+- `REVIEW`: report the findings and any manual remedy. No launch. For `RECOVERY`, inspect the original operation, its owner, live table and workloads, and audit evidence. No automatic resume.
+- `FINISHED`: no outstanding migration or restart obligations in **this scope**. Mention legitimate deferrals separately.
+- `UNKNOWN`: evidence does not support a current decision. Never relay an old directive or command.
+
+Report every `remaining_reasons` entry (JSON array). `HELD`, `BLOCKED`, `UNPLANNED`, `ROLLED_BACK`, `STREAMING`, `VALIDATION`, `PENDING_RESTART` and `RECOVERY` may overlap. `plan_finished` describes only planned work: one finished table plus four held tables means the plan is finished but the estate needs review. Rounded 100%, `done`, a green job, `scope_status`, or no open actions cannot establish completion.
 
 ## The answer at four levels
 
@@ -41,71 +45,58 @@ When no row exists (the conductor has not run, or the scope is outside its last 
 Read the table's `table_manifest` row (`eligibility`, `state`), its open rows in `action_queue_open`, and its `migration_runbook` statements.
 
 - `BLOCKED` or `NEEDS_REVIEW`: clear the specific blocker with its `migration_runbook` statement. What each blocker means is in [Planning and eligibility](planning_and_eligibility.md).
-- `ELIGIBLE` and `DRY_RUN_OK` with no open blocking pre-convert work: convert the wave it belongs to.
+- `ELIGIBLE` and `DRY_RUN_OK`: check the current recommendation for the wave. Readiness is not approval.
 - Already `CONVERTED`: validate, then the finish steps it owes (unfreeze, re-share, external readers, liquid clustering), then cleanup after the window.
 
 A table held by path-based access always gets **name-based access first**: switch the consumer code to `catalog.schema.table`, then re-run the source scan. Recommend the path-based redirect opt-in only when the operator says the code cannot change, the table is eligible, and you have stated the costs (latency, the old Delta log kept live, existing code only, path-based streams restarted after converting). Never recommend it for a table with a tool outside Databricks on the path, or with a job below its runtime floor. See [Planning and eligibility](planning_and_eligibility.md).
 
 ### Schema
 
-**Prefer the schema's own recommendation** in `migration_next_actions_by_scope` (one row per schema, `scope_key`, per conductor run; read only the rows with the latest `as_of`). It is the conductor's decision over that schema's own waves:
+Use the matched `migration_next_actions_by_scope` row. Never take the newest scope row independently.
 
-- `next_step_kind` and `next_wave_id` say what the schema does next (`wave_index` of `wave_count`), and `exact_command` is pinned to that wave.
+- `next_step_kind` and `next_wave_id` identify the selected step and wave (`wave_index` of `wave_count`).
 - A converted wave finishes its restarts, re-share, external readers and liquid clustering before the schema's next wave starts.
-- `scope_status`: `ACTIVE` (a step is owed), `DONE` (every wave done), `HELD_ELSEWHERE` (only streaming work is left — the Streaming workstream), `ROLLED_BACK` (a rolled-back wave needs a fresh dry run), `NEEDS_REPLAN` (`unplanned_tables` were found after the plan, or there is no wave yet), `BLOCKED`. A schema never reads `DONE` while streaming, rolled-back or unplanned work remains.
+- `scope_status` describes the scope, not permission to launch. For example, `ROLLED_BACK` calls for review and reassessment. Even if a scope has no waves, only `NEEDS_PLAN` recommends planning. Follow `disposition` and report every reason.
 - In this table the `estate_*` columns are the schema's own totals.
 
-Also read `migration_progress` for migrated-vs-remaining counts and `action_queue_open` for open work. If blocking pre-convert actions are open, recommend clearing them (or freezing the relevant wave); if the schema is data-ready, convert it with the schema selector; if it is fully converted, validate, then the finish steps. To get one schema ready without converting it, recommend `job_10_campaign` (resolve → dry run → recommend; see [Job commands](job_commands.md)).
+Use `migration_progress` for planned counts and `action_queue_open` for context. Neither chooses a step. Do not widen a wave review to its schema.
 
 ### Wave
 
-Read the `wave_status` row (pinned to `plan_run_id` + `wave_id`) for `wave_state` and its open-action counts, and `freeze_ledger_open` for what is frozen now. Map `wave_state` to the next step:
-
-| `wave_state` | Next step |
-|---|---|
-| `PLANNED` / `READY`, no open blocking work | freeze (if needed), authorize (if a table's `convert_authority` is not `AUTHORIZED`), then convert |
-| `AWAITING_ACTIONS`, not yet converted | clear the specific open pre-convert actions it waits on |
-| `AWAITING_ACTIONS`, `fully_migrated = true` | the next finish step, in order: unfreeze, re-share (`open_reshare`), external readers (`open_compat`), then liquid clustering while `optimize_pending` is true. Never report such a wave as done |
-| `IN_PROGRESS` | let it finish, or resume it |
-| `BLOCKED` | clear the blocker |
-| `DONE` | every table validated, nothing holding, clustering step run; move to the next wave |
-| `ROLLED_BACK` | dry-run the schema again before converting it again |
+Use `wave_status` pinned to `plan_run_id` + `wave_id` for counts, and `freeze_ledger_open` for recorded workload obligations. The wave label alone cannot choose the next step. Streaming opt-in governs **starting** conversion. An interrupted stream needs inspection even when opted out; a converted stream needs validation, and a validated table may still owe verified restarts from the original checkpoints. Report pending restarts even in a partly blocked wave.
 
 Some open post-convert items **never hold a wave**: the enable-PO, enable-clustering, retire-maintenance-job and restore-ownership items, plus any re-share or external-readers item an operator **deferred** (`wave_status.deferred_post_convert` counts these). They stay in `migration_runbook` as work to do — except an external-readers item deferred with the open-APIs reason, which is not needed at all. A wave whose only open items are of this kind is not waiting on them. How plans, waves and selectors work is in [Planning and eligibility](planning_and_eligibility.md).
 
 ### Estate
 
-Read `migration_progress` and `wave_status` across all scopes to decide where to focus, then answer for that one scope. Finish what is in flight first (a started wave, then a fully-migrated wave that still owes finish steps); otherwise point at the wave closest to ready (a `READY` wave, or the `AWAITING_ACTIONS` wave with the fewest open blocking actions). Never recommend acting on the whole estate at once — one scope, one step.
-
-When several ready waves are in the same parallel-safe batch (`wave_parallel_groups`), you may recommend the bulk campaign (below) for that batch instead of wave by wave. It is never a single fused action.
+Use the estate decision. Never choose a replacement wave by progress, number of blockers or batch membership. A separate batch review is needed for the bulk path.
 
 ## The conductor
 
-The conductor (`job_08_conductor`) is the recommender. It reads the live control state — wave status, the open action queue, the runbook, the freeze ledger — picks the single best next step, and appends one `migration_next_actions` row (latest row wins) plus one `migration_next_actions_by_scope` row per schema (same `as_of`). Every wave-moving stage ends by re-running it, so the recommendation never stays on the step just run. Both tables are append-only.
+The conductor (`job_08_conductor`) checks inventory, wave and progress counts, validation evidence and workload obligations before publishing the estate and focus rows. A refresh attempt at the end of another job does not prove that job succeeded or that publication completed.
 
 **Step kinds** (`next_step_kind`) and their titles:
 
 | Kind | Title | Job |
 |---|---|---|
-| `replan` | Re-plan waves | `job_02_wave_planner` |
-| `prep` | Prep (dry-run + gate) | `job_03_dry_run` |
+| `replan` | Profile first / plan eligible work | `job_00_profiler` for `NOT_ASSESSED`, `job_02_wave_planner` for `NEEDS_PLAN` |
+| `prep` | Prep (dry-run + gate) | `job_10_campaign` |
 | `freeze` | Freeze compaction / stop streams (optional) | `job_03c_freeze` |
 | `lease` | Authorize the convert identity | `job_03d_lease_ownership` |
 | `actions` | Clear the open items before converting | (runbook work) |
-| `convert` / `resume` | Convert schema / Resume conversion | `job_04_convert` |
+| `convert` | Review the current wave | `job_04_convert` only after separate approval |
+| `resume` (legacy) | Inspect the interruption | No launch |
 | `validate` | Validate converted tables | `job_05_validate` |
 | `unfreeze` | Unfreeze + restart streams | `job_05b_unfreeze_verify` |
 | `reshare` | Re-share Delta shares (D2D) | `job_08_reshare` |
 | `compat` | Decide how external readers connect | `job_08b_enable_compat` |
 | `optimize` | Turn on liquid clustering | `job_08c_enable_optimization` (app alias `enable_optimization`) |
-| `blocked` / `done` | Resolve blockers / Migration complete | — |
-
-A `replan` row with nothing profiled yet (`estate_total_schemas` and `estate_discovered_tables` both 0) is the first step of a fresh install: its title is **Run the profiler first**, its job is `job_00_profiler` (`next_job_alias = profiler`), and the waves are planned after it. The kind stays `replan`.
+| `blocked` / `done` | Read `disposition` and `remaining_reasons` | No launch |
 
 **Precedence** (the single decision path):
 
-1. Re-plan, when there is no plan yet or no profiled schemas (the profiler first, when nothing is profiled).
-2. The lowest-ordered wave that has already started converting — resumed ahead of anything else, even a lower-ordered READY wave.
+1. Verify the evidence and distinguish an unassessed, empty, held or unplanned scope.
+2. Address the lowest-ordered started wave before an unstarted READY wave.
 3. A fully-converted wave's next finish step (unfreeze → re-share → external readers → liquid clustering), ahead of a wave that has not started and ahead of reporting done. Finish steps are offered for streaming waves too, because a converted streaming wave must restart its streams.
 4. The first ACTIVE team pin (see below).
 5. The default pick: the next wave in plan order.
@@ -114,7 +105,7 @@ Three more properties make it trustworthy:
 
 - **It never fuses steps.** Freeze, convert and unfreeze are always separate recommendations.
 - **It is honest about waiting.** A data-ready wave with open pre- or post-convert actions gets the optional, non-mutating freeze / unfreeze / actions step, never "done". A fully-converted wave is not done while `optimize_pending` is true. A fully-converted wave is never routed back to a pre-convert step: a pre-convert item still open there is an orphaned bracket, so only post-convert work is offered. A wave held only by an unverified Authorize grant routes to Authorize, not to the actions step.
-- **It warns about external readers** on every convert-bound step (prep, freeze, authorize, convert, resume): the `directive` ends with the canonical warning when `readers_undecided` or `readers_fgac_required` is above 0. Advisory only; nothing is held.
+- **It warns about external readers** on every convert-bound step (prep, freeze, authorize, convert): the `directive` includes the canonical warning when `readers_undecided` or `readers_fgac_required` is above 0. Advisory only; nothing is held.
 
 The recommendation is advisory. No gate reads it, and the convert job re-checks every gate at mutation time.
 
@@ -131,9 +122,9 @@ Team priorities are an ordered list of pinned schemas, shown as `migration_next_
 
 The cockpit notebook (`09_cockpit`) is the one notebook an operator uses after the first profiling run. It presents the conductor's recommendation and launches the matching deployed job. The `action` widget picks the mode:
 
-- **`show`** (default) — the briefing: what has been done, where the estate is (including in-flight runs), the recommended step with its implications (mutates, reversible, exact command), and a legend of every action kind. Changes nothing.
-- **`advance`** — approve and launch. The cockpit launches the recommended job through the Jobs API (`run_now`) and links to the run. A mutating step also needs `confirm_convert=true`, or the launch is refused.
-- **`advanced`** — rare operations outside the forward path, chosen with the `manual` widget: `replan` (with its own `confirm_replan` mid-flight guard), `rollback` (`plan_run_id`, `wave_id`, `reason`), `cleanup`, `export_runbook` (writes `.sql` / `.md` to a UC Volume path; never executes), and `digest` (the attention digest).
+- **`show`** (default) — read the disposition and reasons. For conversion, inspect every wave member and the actionable subset before copying `expected_plan_run_id` and `expected_scope_digest`.
+- **`advance`** — recheck the recommendation against current evidence and launch one matching job. A stale, unavailable or review-only decision launches nothing. Refresh 08 and review again if it changed.
+- **`advanced`** — `replan` (with a mid-flight guard), `export_runbook`, `digest`, or guidance for `rollback` and `cleanup`. Neither recovery option launches a job, even in preview.
 
 You approve the recommendation; you never hand-pick a stage. Set `target_schema` only to deliberately override the selector; the cockpit then reads that schema's own row from `migration_next_actions_by_scope`.
 
@@ -141,12 +132,12 @@ You approve the recommendation; you never hand-pick a stage. Set `target_schema`
 
 **Gates, defaulted safe:**
 
-- `confirm_convert=false` — a convert will not launch until ticked.
-- `confirm_execute=false` — re-share, external readers and liquid clustering launch as dry runs (print and persist the exact statements, run nothing) unless ticked. Freeze and unfreeze are the exception: approving them launches them with execution confirmed.
-- `include_streaming=false` — streaming waves stay out of the forward path unless opted in.
+- `confirm_convert=false` and `confirm_vacuum_window=false` — conversion requires a matching review and two separate human confirmations. Never infer one from the other.
+- `confirm_execute=false` — freeze, Authorize, unfreeze, re-share, external readers and liquid clustering default to preview.
+- `include_streaming=false` — starting streaming conversion requires opt-in. Validation and required restart work remain visible.
 - External readers: the cockpit prints the open-APIs defer command, and for Compatibility Mode takes `compat_location_map` (one empty path per table) or a single `compat_location` (one table only). It never invents a location. See [Finish steps](finish_steps.md).
 
-**The loop:** run `show`, read the step, set `advance` (ticking the gate when the step mutates) and re-run, watch the job, return to `show`. Each turn advances the estate by exactly one gated, verified step.
+**The loop:** run `show`, review the step, then `advance` only with the appropriate approvals. Check the run and its recorded outcomes. Clear review fields and confirmations, return to `show` and review the new evidence.
 
 ## The bulk campaign and the bulk cockpit
 
@@ -156,15 +147,14 @@ At estate scale, a whole **parallel-safe batch** of waves (from `wave_parallel_g
 |---|---|---|
 | bulk-freeze | `job_11b_bulk_freeze` | freeze per wave |
 | bulk-authorize (optional) | `job_03d_lease_ownership` with `batch_id` | Authorize per wave |
-| bulk-convert (or resume) | `job_11_bulk_convert` | convert per wave (the only mutating bulk job) |
-| bulk-validate | `job_11c_bulk_validate` | validate per wave |
+| bulk-convert | `job_11_bulk_convert` | review the whole batch, then convert per wave |
+| bulk-validate | `job_11c_bulk_validate` | validate per distinct schema in the batch |
 | bulk-unfreeze | `job_11d_bulk_unfreeze` | unfreeze per wave |
 | re-share / external readers / liquid clustering | `job_08_reshare`, `job_08b_enable_compat`, `job_08c_enable_optimization` with `batch_id` | the finish steps per member |
 
 - It is **still separate, deliberate launches**, never an auto-sequenced pipeline. Every per-wave gate still fires.
 - Streaming waves are never batched; they stay serial.
-- A batch with a rolled-back member recommends a dry run of that schema first.
-- A resumed bulk convert fans out only over waves with work left.
+- A rolled-back member requires review and reassessment. Inspect interrupted or claimed work before considering a fresh batch review.
 - The started batch is finished before another is recommended.
 - How batches are formed is in [Planning and eligibility](planning_and_eligibility.md); the exact commands are in [Job commands](job_commands.md).
 
@@ -262,7 +252,7 @@ Some work can never be auto-operated, and the tool keeps it visible rather than 
 
 - **Every supported kind emits a non-empty remediation**: an exact SQL statement or an exact command-line call. Every freeze, restore and grant operation returns its exact statement too. Tests enforce both, so the runbook is never silently empty when work is owed.
 - **It is one phase-ordered feed**: open work items + outstanding freeze-ledger operations + outstanding grant-ledger entries (each with its `GRANT` and, for a grant Authorize added, the paired `REVOKE`), ordered pre-convert → convert → post-convert, blocking first. It lists `OPEN`, `IN_PROGRESS` and `DEFERRED` items.
-- **Quote the statement verbatim**, labelled as read-only guidance a human runs from the deployed jobs.
+- **Quote a verified manual remedy verbatim** as read-only guidance. Never use an old command to bypass a missing decision or a recovery review.
 - **Export for hand-off:** the cockpit's `export_runbook` writes the runbook to a UC Volume as `.sql` / `.md`; the export also includes managed-location fixes. It never executes anything.
 - The attention **digest** (cockpit `digest`) counts pending blockers from the runbook and lists stale freezes separately. It is off by default and never executes or mutates.
 
@@ -274,10 +264,10 @@ The end-to-end order for migrating a whole estate safely.
 
 - **Pilot first.** Prove the process on one small schema before the bulk.
 - **Streaming is isolated.** Streaming tables get their own waves and the full stop → convert → restart bracket, and are excluded from an ordinary convert unless opted in.
-- **One wave at a time**, or one parallel-safe batch at a time. Convert needs an explicit selector; waves are atomic and resumable.
-- **Dry-run before execute.** Every mutating stage can plan and persist its exact statements without acting. Read them before executing.
+- **One wave at a time**, or one parallel-safe batch at a time. Review the exact plan, membership and digest; check individual outcomes for partial work.
+- **Review before execution.** Use previews where available. Conversion needs its own fresh scope review and separate confirmations.
 - **Nothing is deleted inside the rollback window.** No VACUUM or cleanup runs until the window has passed.
-- **Fail loud, resume safe.** A stage that hits an unsafe gate fails after persisting state; re-running resumes. `SET MANAGED` itself resumes if interrupted.
+- **Inspect interruptions.** Platform support for continuing a copy does not let a new job take over an unfinished operation.
 
 **Steps:**
 
@@ -286,13 +276,13 @@ The end-to-end order for migrating a whole estate safely.
 2. **Dry-run** the first wave (the pilot): every pre-convert check, no changes; passing tables become `DRY_RUN_OK` and blockers go to the runbook. Clear them before going on. See [Stages and gates](stages_and_gates.md).
 3. **Freeze** the wave if it has compaction actors, streams or scheduled writers (optional, `confirm_execute`-gated). See [Freeze, streams and writers](freeze_streams_and_writers.md).
 4. **Authorize** the convert identity if any table is not `AUTHORIZED` (optional). See [Stages and gates](stages_and_gates.md).
-5. **Convert one wave** with its selector and the mutation confirmation. The convert re-asserts every fail-closed gate before any `SET MANAGED`, writes audit rows before the terminal state, and fails loud if any table failed. Streaming waves convert only when opted in and only when their restart plan can be read. At estate scale, convert a parallel-safe batch instead (the bulk campaign above).
+5. **Review conversion** for one exact wave, or separately for a parallel-safe batch. A human verifies the reviewed deployment and independently confirms maintenance suspension and the VACUUM window. Convert checks live gates before `SET MANAGED`. Streaming conversion also requires opt-in and a readable restart plan.
 6. **Validate** the converted wave. See [Stages and gates](stages_and_gates.md).
 7. **Unfreeze** the wave: restart streams from their untouched checkpoints and handle paused jobs forward-looking, verified against platform state.
 8. **Finish steps:** re-share Delta shares, settle external readers (UC open APIs first, Compatibility Mode only for a reader that cannot), then turn on liquid clustering. See [Finish steps](finish_steps.md).
 9. **Clean up after the rollback window** (day 14 onward). See [Rollback and cleanup](rollback_and_cleanup.md).
 
-Repeat steps 2–8 wave by wave in plan order, letting the conductor pick the wave closest to ready. The pilot builds confidence, the normal waves carry the bulk, and the largest tables come last. The cockpit's show → approve → launch → refresh loop (or the bulk cockpit's) walks the estate through this order without ever fusing steps.
+Repeat steps 2–8 one recommendation at a time. Follow the conductor's selected wave, including any outstanding follow-up. Stop for inspection on `REVIEW` or `UNKNOWN`.
 
 ## Where things are in the App
 
@@ -336,7 +326,7 @@ The sidebar has four groups (labels exact; routes in `code`):
 
 ## Epistemic rule
 
-Every recommendation, briefing and work item is only as good as the signals behind it, and those are sampled and retention-bounded. A wave with no open blocking action, or a table with no streaming or compaction item, is not proven safe — it is a scope where **no evidence** of a problem was found. Never turn the absence of a signal into "safe to convert", "nothing to freeze" or "no streaming"; say "no evidence", and for a wide blast radius recommend confirming by hand before the mutating step. A "done" briefing means no evidence of remaining work at read time, never proof the estate is safely migrated. When `mutates` or `reversible` cannot be read, treat the step as mutating and not reversible.
+Evidence is sampled and retention-bounded. An empty queue does not prove a wave safe. Say “no evidence” rather than “safe to convert” or “no streaming”. Only a current `FINISHED` disposition describes completion, and only within its assessed scope. Missing guardrail information is a reason to stop and inspect.
 
 ## Related documents
 

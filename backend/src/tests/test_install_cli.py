@@ -165,6 +165,31 @@ def test_plan_id_mismatch_exits_4_before_any_grant(cli):
     assert code == pv.EXIT_PLAN_MISMATCH and sql.grants() == []
 
 
+@pytest.mark.parametrize("fail", [("table_manifest",), ("REVOKE MANAGE ON",)])
+def test_uninstall_does_not_remove_scopes_when_read_or_revoke_fails(cli, fail):
+    class UninstallSql(FakeSql):
+        def __call__(self, sql):
+            rows = super().__call__(sql)
+            if sql.startswith("SELECT"):
+                if "table_manifest" in sql:
+                    return [dict(catalog="sales", schema="orders", table_name="a", full_name="sales.orders.a",
+                                 operation_id=None, state="CLEANED", scope_rows=1)]
+                if "migration_scope" in sql:
+                    return [dict(scope="sales.orders", scope_rows=1)]
+                if "ownership_ledger" in sql:
+                    line = dict(grantee=SP, privilege="MANAGE", securable_type="SCHEMA", securable="sales.orders")
+                    return [dict(pv.ledger_row(line, installer="ann@x.com", door="cli", pid="p", now=None,
+                                               added=True, prior_held=False), scope_rows=1)]
+            return rows
+
+    sql = UninstallSql(fail)
+    code, _, _ = _run(cli, ["--action", "uninstall", "--confirm-grants"], sql=sql)
+    assert code != pv.EXIT_OK
+    assert not any(c.startswith("UPDATE main.migration.migration_scope") for c in sql.calls)
+    if fail == ("table_manifest",):
+        assert not sql.grants()
+
+
 def test_confirmed_install_grants_then_setup_then_data_in_order(cli):
     sql, runs = FakeSql(), []
     code, out, _ = _run(cli, ["--scopes", "sales.orders", "--confirm-grants", "--data-mode", "real"],

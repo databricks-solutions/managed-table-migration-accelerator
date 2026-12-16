@@ -82,14 +82,13 @@ describe("the server's import graph into client/src stays pure", () => {
     expect(clientReached).toEqual(
       expect.arrayContaining([
         'pages/bulk/bulkBatches.pure.ts',
-        'pages/bulk/batchGates.pure.ts',
         'pages/bulk/bulkLease.pure.ts',
-        'pages/bulk/openFreeze.pure.ts',
         'lib/coerceQueryBooleans.pure.ts',
-        'lib/finishScope.pure.ts',
-        'lib/triggerParams.pure.ts',
       ]),
     );
+    // Neither card gates nor the separately cached ledger can select a step.
+    expect(clientReached).not.toContain('pages/bulk/batchGates.pure.ts');
+    expect(clientReached).not.toContain('pages/bulk/openFreeze.pure.ts');
   });
 
   it('parses every import shape the walk relies on', () => {

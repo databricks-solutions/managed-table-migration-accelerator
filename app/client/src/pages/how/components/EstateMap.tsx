@@ -8,6 +8,7 @@ import {
   type Stage,
 } from '../estateMap.pure';
 import { ACTOR_META, ACTOR_ORDER } from './estateActors';
+import { HOW_LABELS } from '../howCopy';
 
 /**
  * EstateMap — the pinned bird's-eye graphic on the landing. It is driven entirely by
@@ -18,17 +19,17 @@ import { ACTOR_META, ACTOR_ORDER } from './estateActors';
  * text is the accessible source of truth. All motion is transform/opacity (see how.css).
  */
 
-const STAGE_META: Record<Stage, { num: string; label: string; mutates?: boolean }> = {
+const STAGE_META: Record<Stage, { num: string; label: string }> = {
   discover: { num: '00', label: 'Discover' },
   plan: { num: '02', label: 'Plan' },
   prepare: { num: '03', label: 'Prepare' },
-  convert: { num: '04', label: 'Convert', mutates: true },
-  validate: { num: '05', label: 'Validate' },
+  convert: { num: '04', label: 'Convert' },
+  validate: { num: '05', label: 'Verify' },
+  finish: { num: '05b+', label: 'Finish' },
   cleanup: { num: '07', label: 'Clean up' },
 };
 
-const FREEZE_OPS = ['STOP_STREAM', 'PAUSE_JOB', 'DISABLE_PO'];
-const LEASE_OPS = ['GRANT', 'REVOKE'];
+const FREEZE_OPS = ['STOP_STREAM', 'PAUSE_JOB', 'PAUSE_WRITER_JOB', 'DISABLE_PO'];
 
 const STATE_SHORT: Record<(typeof LIFECYCLE_ORDER)[number], string> = {
   DISCOVERED: 'Discovered',
@@ -77,9 +78,9 @@ export function EstateMap({ activeStep }: { activeStep: number }) {
 
       {/* -- Flow spine + travelling dot + freeze/Authorize brackets -------------------- */}
       <div className="flex flex-col gap-2">
-        <Caption>The flow — a table travels the spine</Caption>
+        <Caption>{HOW_LABELS.sample}</Caption>
         <div className="relative pt-11">
-          {/* Authorize bracket — the WIDER, outer hold (03 -> 07); its grants are revoked only at cleanup */}
+          {/* Authorize bracket — separate approval after cleanup in this example */}
           <div
             data-state={view.leaseBracket}
             className="how-bracket how-bracket--lease absolute top-0 flex h-4 items-center justify-center rounded-md border border-[var(--brand)]/40 bg-[var(--brand)]/10"
@@ -90,11 +91,11 @@ export function EstateMap({ activeStep }: { activeStep: number }) {
             </span>
           </div>
 
-          {/* freeze bracket — nested inner, wraps convert; released at validate */}
+          {/* Workload pause lasts through validation, until verified restoration. */}
           <div
             data-state={view.bracket}
             className="how-bracket absolute top-5 flex h-4 items-center justify-center rounded-md border border-[var(--info-border)] bg-[var(--info)]/15"
-            style={{ left: '41%', width: '34%' }}
+            style={{ left: '36%', width: '43%' }}
           >
             <span className="text-[8px] font-semibold uppercase tracking-wide text-[var(--info)]">
               Freeze
@@ -122,7 +123,7 @@ export function EstateMap({ activeStep }: { activeStep: number }) {
                     className={cn(
                       'how-spine-node flex size-8 items-center justify-center rounded-full border text-[10px] font-semibold',
                       on
-                        ? meta.mutates
+                        ? stage === 'convert'
                           ? 'border-[var(--brand)] bg-[var(--brand)] text-[var(--fg-on-dark)]'
                           : 'border-[var(--fg-on-dark)] bg-white/10 text-[var(--fg-on-dark)]'
                         : 'border-[var(--border-on-dark)] text-[var(--fg-on-dark-2)]',
@@ -155,21 +156,18 @@ export function EstateMap({ activeStep }: { activeStep: number }) {
               {op}
             </code>
           ))}
-          {LEASE_OPS.map((op) => (
-            <code
-              key={op}
-              data-on={view.leaseBracket === 'clamped'}
-              className="how-freeze-chip rounded bg-[var(--brand)]/15 px-1.5 py-0.5 font-mono text-[9px] text-[var(--fg-on-dark-2)]"
-            >
-              {op}
-            </code>
-          ))}
+          <code
+            data-on={view.leaseBracket !== 'none'}
+            className="how-freeze-chip rounded bg-[var(--brand)]/15 px-1.5 py-0.5 font-mono text-[9px] text-[var(--fg-on-dark-2)]"
+          >
+            {view.leaseBracket === 'released' ? 'REVOKE' : 'GRANT'}
+          </code>
         </div>
       </div>
 
       {/* -- Fails-closed gate ---------------------------------------------------------- */}
       <div className="flex flex-col gap-1.5">
-        <Caption>The one gate — fails closed</Caption>
+        <Caption>{HOW_LABELS.convert}</Caption>
         <div
           data-state={view.gate}
           className={cn(
@@ -182,7 +180,7 @@ export function EstateMap({ activeStep }: { activeStep: number }) {
           )}
         >
           <span className="text-[11px] font-medium text-[var(--fg-on-dark)]">
-            {view.gate === 'open' ? 'SET MANAGED — gate open' : view.gate === 'blocked' ? 'Blocked — gate held shut' : 'Gate idle'}
+            {view.gate === 'open' ? 'Conversion checks passed in this example' : view.gate === 'blocked' ? 'Checks outstanding' : 'Not checked yet'}
           </span>
           <span className="flex items-center gap-1">
             {[0, 1, 2].map((n) => (
@@ -222,7 +220,7 @@ export function EstateMap({ activeStep }: { activeStep: number }) {
           className="how-rollback mt-1 flex items-center gap-1.5 text-[9px] text-[var(--fg-on-dark-2)]"
         >
           <span className="h-px w-4 bg-[var(--border-on-dark)]" />
-          Rollback available — 14-day window
+          {HOW_LABELS.rollback}
         </div>
       </div>
     </div>

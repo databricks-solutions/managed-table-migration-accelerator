@@ -37,7 +37,8 @@ flowchart LR
 There are no hardcoded table lists anywhere. Everything is parameterised off a control
 **manifest** (`table_manifest`) plus job parameters. Each stage:
 
-- reads its scope from the manifest (or from `wave_plan` for wave-pinned stages),
+- reads its scope from the manifest or the pinned plan (for rollback by wave,
+  from historical conversion audits, not the current `wave_plan`),
 - writes back **only the columns it owns**, and
 - appends an `audit_log` row for every action it takes.
 
@@ -81,7 +82,9 @@ source of truth.
 | `runbook.py` | `migration_runbook` view + Markdown/SQL export |
 | `reshare.py` / `compat.py` | post-convert executor planners (pure) |
 | `digest.py` | opt-in blocker / stale-freeze digest (pure) |
-| `cleanup.py` / `validate.py` | day-14 cleanup logic; post-convert validation |
+| `cycles.py` / `recovery.py` | conversion proof and separate UTC bounds for rollback and cleanup |
+| `rollback_impact.py` / `rollback_guard.py` / `operation_recovery.py` | historical review, live rollback checks and explicit single-table recovery |
+| `cleanup.py` / `cleanup_guard.py` / `validate.py` | post-window VACUUM, scoped permission handback and post-convert validation |
 | `bootstrap.py` | `migration_control_config` + `ensure_control_plane` |
 
 ## The control tables (summarised)
@@ -93,17 +96,22 @@ contract (schema, writer, readers, merge keys, idempotency) is authoritative in
 [`backend/docs/contracts/control-tables.md`](../backend/docs/contracts/control-tables.md).
 In brief:
 
-- **`table_manifest`**: one row per EXTERNAL table, carrying its identity, size, signals,
-  `eligibility`, `blockers`, and lifecycle `state`.
+- **`table_manifest`**: one row per discovered table, carrying its identity, size,
+  signals, `eligibility`, `blockers`, lifecycle `state`, revision and operation owner.
+  `conversion_cycle_id` links a conversion to its original snapshot and UC object
+  in `audit_log`, across later operations. A name alone cannot establish that link.
 - **Detail tables** (keyed by `full_name`): `location_map`, `streaming_plan`,
   `consumer_runtime_plan`, `path_access_locations`, `compaction_sources`,
   `validation_results`.
-- **Work + execution**: `migration_actions` (the papercut work queue), `freeze_ledger` (what
-  freeze paused, for exact restore), `audit_log` (append-only history).
+- **Work + execution**: `migration_actions` (the work queue), `freeze_ledger` (workload
+  obligations), `audit_log` (append-only history) and `operation_receipts`
+  ([sealed run evidence](./08-conversion-and-validation.md#verify-a-run) for conversion,
+  validation and unfreeze, distinct from Jobs status).
 - **Plan + progress**: `wave_plan`, `comms_feed`, and the `migration_progress` / `wave_status`
   views.
-- **Recommendation + trust**: `migration_next_actions` (append-only conductor output) and the
-  `migration_runbook` view (do-it-by-hand statements).
+- **Recommendation + trust**: `migration_next_actions` and `migration_next_actions_by_scope`
+  (estate and scope dispositions from one snapshot), the `bulk_decisions` view
+  (batch advice) and `migration_runbook` (manual statements).
 - **Config**: the single-row `migration_control_config` handshake.
 
 ## End-to-end data flow
@@ -120,7 +128,8 @@ flowchart TD
   p05["05 validate"]
   p05b["05b unfreeze + verify (optional)"]
   post["08 reshare / 08b enable compat (post-convert)"]
-  p07["07 cleanup (day 14)"]
+  p06["06 manual rollback review"]
+  p07["07 post-window VACUUM / permission handback"]
   p08["08 conductor"]
   nextact["migration_next_actions"]
   p09["09 cockpit / app"]
@@ -132,6 +141,7 @@ flowchart TD
   p03 --> p03c
   p03c --> p04
   p04 --> p05
+  p04 -.->|"historical conversion audit"| p06
   p05 --> p05b
   p05b --> post
   post --> p07

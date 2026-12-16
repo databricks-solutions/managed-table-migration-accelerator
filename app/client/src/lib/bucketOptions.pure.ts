@@ -1,14 +1,14 @@
 /**
- * The fixed bucket vocabulary + planner window hints. Mirrors backend `migration.lineage`
+ * The fixed bucket vocabulary + advisory window hints. Mirrors backend `migration.lineage`
  * (`BUCKETS` order = first-match precedence: streaming → compat → share → final_large →
- * pilot → normal; `_WINDOW_HINTS` copy). The planner only ever emits one of these, so the
+ * pilot → normal). The planner only ever emits one of these, so the
  * operator picks instead of typing. Presentation order is the vocabulary order below.
  */
 export const BUCKETS: { value: string; hint: string }[] = [
-  { value: 'pilot', hint: 'low blast radius — safe to convert during business hours' },
+  { value: 'pilot', hint: 'first group — check dependencies and agree on timing with workload owners' },
   { value: 'normal', hint: "routine tables — best converted during the owning team's off-peak hours" },
-  { value: 'streaming', hint: 'has streaming — coordinated window; restart every stream reader/writer right after convert' },
-  { value: 'compat', hint: 'has external (non-Databricks) readers — coordinated window; after convert move them to UC open APIs (Compatibility Mode only if they cannot)' },
+  { value: 'streaming', hint: 'coordinate a pause — after conversion restart all streaming readers and writers from their checkpoints and verify them' },
+  { value: 'compat', hint: 'move external readers to UC open APIs before the window. Plan read-only Compatibility Mode only as a fallback after conversion' },
   { value: 'share', hint: 'Delta-shared — coordinated window; re-share to recipients after convert (not auto-updated)' },
   { value: 'final_large', hint: 'largest tables — schedule for a low-traffic window (overnight or weekend)' },
 ];

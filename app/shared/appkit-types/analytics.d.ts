@@ -368,8 +368,20 @@ declare module "@databricks/appkit-ui/react" {
           po_enabled: boolean;
           /** @sqlType TIMESTAMP */
           converted_at: string;
-          /** @sqlType INT */
+          /** @sqlType BIGINT */
           days_since_convert: number;
+          /** @sqlType STRING */
+          conversion_cycle_id: string;
+          /** @sqlType STRING */
+          uc_table_id: string;
+          /** @sqlType TIMESTAMP */
+          evaluated_at: string;
+          /** @sqlType TIMESTAMP */
+          deadline_at: string;
+          /** @sqlType STRING */
+          disposition: string;
+          /** @sqlType STRING */
+          reason: string;
         }>;
       };
     comms_feed: {
@@ -523,11 +535,15 @@ declare module "@databricks/appkit-ui/react" {
         };
         result: Array<{
           /** @sqlType STRING */
+          plan_run_id: string;
+          /** @sqlType STRING */
           wave_id: string;
           /** @sqlType STRING */
           full_name: string;
           /** @sqlType STRING */
           state: string;
+          /** @sqlType STRING */
+          state_revision: string;
           /** @sqlType STRING */
           status: string;
           /** @sqlType STRING */
@@ -540,6 +556,8 @@ declare module "@databricks/appkit-ui/react" {
           missing_json: string;
           /** @sqlType STRING */
           grant_requests_json: string;
+          /** @sqlType STRING */
+          grant_sql_json: string;
           /** @sqlType BOOLEAN */
           self_grantable: boolean;
           /** @sqlType BOOLEAN */
@@ -819,6 +837,22 @@ declare module "@databricks/appkit-ui/react" {
           as_of: string;
           /** @sqlType STRING */
           plan_run_id: string;
+          /** @sqlType STRING */
+          scope_key: string;
+          /** @sqlType STRING */
+          snapshot_id: string;
+          /** @sqlType STRING */
+          disposition: string;
+          /** @sqlType BOOLEAN */
+          evidence_complete: boolean;
+          /** @sqlType BOOLEAN */
+          plan_finished: boolean;
+          /** @sqlType STRING */
+          remaining_reasons: string;
+          /** @sqlType STRING */
+          focus_pins: string;
+          /** @sqlType STRING */
+          pin_applied_scope: string;
           /** @sqlType INT */
           estate_total_schemas: number;
           /** @sqlType DOUBLE */
@@ -847,6 +881,8 @@ declare module "@databricks/appkit-ui/react" {
           next_selector: string;
           /** @sqlType STRING */
           next_selector_kind: string;
+          /** @sqlType STRING */
+          next_job_alias: string;
           /** @sqlType BOOLEAN */
           mutates: boolean;
           /** @sqlType BOOLEAN */
@@ -924,6 +960,16 @@ declare module "@databricks/appkit-ui/react" {
           as_of: string;
           /** @sqlType STRING */
           plan_run_id: string;
+          /** @sqlType STRING */
+          snapshot_id: string;
+          /** @sqlType STRING */
+          disposition: string;
+          /** @sqlType BOOLEAN */
+          evidence_complete: boolean;
+          /** @sqlType BOOLEAN */
+          plan_finished: boolean;
+          /** @sqlType STRING */
+          remaining_reasons: string;
           /** @sqlType INT */
           estate_total_schemas: number;
           /** @sqlType DOUBLE */
@@ -1142,15 +1188,15 @@ declare module "@databricks/appkit-ui/react" {
           /** STRING - use sql.string() */
           refresh_token: SQLStringMarker;
           /** STRING - use sql.string() */
-          scope_catalog: SQLStringMarker;
-          /** STRING - use sql.string() */
-          scope_schema: SQLStringMarker;
+          batch_id: SQLStringMarker;
           /** STRING - use sql.string() */
           plan_run_id: SQLStringMarker;
           /** STRING - use sql.string() */
           wave_id: SQLStringMarker;
           /** STRING - use sql.string() */
-          batch_id: SQLStringMarker;
+          scope_catalog: SQLStringMarker;
+          /** STRING - use sql.string() */
+          scope_schema: SQLStringMarker;
         };
         result: Array<{
           /** @sqlType STRING */
@@ -1285,6 +1331,10 @@ declare module "@databricks/appkit-ui/react" {
           /** @sqlType STRING */
           state: string;
           /** @sqlType STRING */
+          state_revision: string;
+          /** @sqlType STRING */
+          operation_id: string;
+          /** @sqlType STRING */
           eligibility: string;
           /** @sqlType STRING */
           blockers: string;
@@ -1318,6 +1368,14 @@ declare module "@databricks/appkit-ui/react" {
           bucket: string;
           /** @sqlType INT */
           wave_order: number;
+          /** @sqlType STRING */
+          current_plan_run_id: string;
+          /** @sqlType BIGINT */
+          scope_count: number;
+          /** @sqlType BIGINT */
+          wave_member_count: number;
+          /** @sqlType BOOLEAN */
+          producer_evidence_ok: boolean;
         }>;
       };
     reconciled_manifest: {
@@ -1376,12 +1434,170 @@ declare module "@databricks/appkit-ui/react" {
           state: string;
           /** @sqlType TIMESTAMP */
           converted_at: string;
-          /** @sqlType INT */
+          /** @sqlType BIGINT */
           days_since_convert: number;
           /** @sqlType BOOLEAN */
           within_window: boolean;
-          /** @sqlType INT */
+          /** @sqlType BIGINT */
           days_left: number;
+          /** @sqlType STRING */
+          conversion_cycle_id: string;
+          /** @sqlType STRING */
+          uc_table_id: string;
+          /** @sqlType TIMESTAMP */
+          evaluated_at: string;
+          /** @sqlType TIMESTAMP */
+          deadline_at: string;
+          /** @sqlType STRING */
+          disposition: string;
+          /** @sqlType STRING */
+          reason: string;
+        }>;
+      };
+    rollback_impact: {
+        name: "rollback_impact";
+        parameters: {
+          /** STRING - use sql.string() */
+          full_name: SQLStringMarker;
+          /** STRING - use sql.string() */
+          plan_run_id: SQLStringMarker;
+          /** STRING - use sql.string() */
+          wave_id: SQLStringMarker;
+          /** STRING - use sql.string() */
+          recover_operation_id: SQLStringMarker;
+          /** STRING - use sql.string() */
+          catalog: SQLStringMarker;
+          /** STRING - use sql.string() */
+          schema: SQLStringMarker;
+          /** STRING - use sql.string() */
+          refresh_token: SQLStringMarker;
+        };
+        result: Array<{
+          /** @sqlType BOOLEAN */
+          complete: boolean;
+          /** @sqlType BIGINT */
+          member_count: number;
+          /** @sqlType STRING */
+          recovery_digest: string;
+          /** @sqlType STRING */
+          full_name: string;
+          /** @sqlType STRING */
+          state: string;
+          /** @sqlType STRING */
+          state_revision: string;
+          /** @sqlType STRING */
+          operation_id: string;
+          /** @sqlType STRING */
+          conversion_cycle_id: string;
+          /** @sqlType STRING */
+          uc_table_id: string;
+          /** @sqlType STRING */
+          last_operation_id: string;
+          /** @sqlType STRING */
+          blockers: string;
+          /** @sqlType STRING */
+          convert_operation_id: string;
+          /** @sqlType STRING */
+          claim_revision: string;
+          /** @sqlType STRING */
+          recovery_operation_id: string;
+          /** @sqlType STRING */
+          recovery_kind: string;
+          /** @sqlType STRING */
+          recovery_cycle_id: string;
+          /** @sqlType STRING */
+          recovery_uc_table_id: string;
+          /** @sqlType STRING */
+          intent_state: string;
+          /** @sqlType STRING */
+          disposition: string;
+          /** @sqlType STRING */
+          reason: string;
+          /** @sqlType TIMESTAMP */
+          evaluated_at: string;
+          /** @sqlType TIMESTAMP */
+          rollback_deadline: string;
+          /** @sqlType TIMESTAMP */
+          cleanup_deadline: string;
+          /** @sqlType STRING */
+          rollback_deadline_us: string;
+          /** @sqlType STRING */
+          cleanup_deadline_us: string;
+        }>;
+      };
+    run_receipts: {
+        name: "run_receipts";
+        parameters: {
+          /** STRING - use sql.string() */
+          catalog: SQLStringMarker;
+          /** STRING - use sql.string() */
+          schema: SQLStringMarker;
+          /** STRING - use sql.string() */
+          refresh_token: SQLStringMarker;
+          /** STRING - use sql.string() */
+          workspace_id: SQLStringMarker;
+          /** STRING - use sql.string() */
+          job_id: SQLStringMarker;
+          /** STRING - use sql.string() */
+          job_run_id: SQLStringMarker;
+          /** STRING - use sql.string() */
+          repair_count: SQLStringMarker;
+          /** STRING - use sql.string() */
+          stage: SQLStringMarker;
+        };
+        result: Array<{
+          /** @sqlType STRING */
+          receipt_id: string;
+          /** @sqlType STRING */
+          workspace_id: string;
+          /** @sqlType STRING */
+          job_id: string;
+          /** @sqlType STRING */
+          job_run_id: string;
+          /** @sqlType STRING */
+          repair_count: string;
+          /** @sqlType STRING */
+          task_key: string;
+          /** @sqlType STRING */
+          task_run_id: string;
+          /** @sqlType STRING */
+          execution_count: string;
+          /** @sqlType STRING */
+          stage: string;
+          /** @sqlType STRING */
+          receipt_kind: string;
+          /** @sqlType STRING */
+          child_key: string;
+          /** @sqlType STRING */
+          keys_json: string;
+          /** @sqlType STRING */
+          target_key: string;
+          /** @sqlType STRING */
+          full_name: string;
+          /** @sqlType STRING */
+          operation_id: string;
+          /** @sqlType STRING */
+          conversion_cycle_id: string;
+          /** @sqlType STRING */
+          target_id: string;
+          /** @sqlType STRING */
+          outcome: string;
+          /** @sqlType STRING */
+          reason: string;
+          /** @sqlType INT */
+          check_num: number;
+          /** @sqlType STRING */
+          check_name: string;
+          /** @sqlType STRING */
+          status: string;
+          /** @sqlType STRING */
+          detail: string;
+          /** @sqlType STRING */
+          evidence_digest: string;
+          /** @sqlType TIMESTAMP */
+          recorded_at: string;
+          /** @sqlType BIGINT */
+          receipt_count: number;
         }>;
       };
     schema_locations: {
@@ -1495,6 +1711,8 @@ declare module "@databricks/appkit-ui/react" {
           stage: string;
           /** @sqlType STRING */
           status: string;
+          /** @sqlType STRING */
+          ledger_status: string;
           /** @sqlType STRING */
           job_id: string;
           /** @sqlType STRING */
@@ -1877,7 +2095,11 @@ declare module "@databricks/appkit-ui/react" {
         };
         result: Array<{
           /** @sqlType STRING */
+          plan_run_id: string;
+          /** @sqlType STRING */
           wave_id: string;
+          /** @sqlType BIGINT */
+          wave_member_count: number;
           /** @sqlType INT */
           wave_order: number;
           /** @sqlType STRING */
@@ -1906,6 +2128,10 @@ declare module "@databricks/appkit-ui/react" {
           eligibility: string;
           /** @sqlType STRING */
           state: string;
+          /** @sqlType STRING */
+          state_revision: string;
+          /** @sqlType STRING */
+          operation_id: string;
           /** @sqlType BOOLEAN */
           has_streaming_writer: boolean;
           /** @sqlType BOOLEAN */
@@ -1949,6 +2175,10 @@ declare module "@databricks/appkit-ui/react" {
           refresh_token: SQLStringMarker;
         };
         result: Array<{
+          /** @sqlType BIGINT */
+          plan_wave_count: number;
+          /** @sqlType BIGINT */
+          group_count: number;
           /** @sqlType STRING */
           plan_run_id: string;
           /** @sqlType STRING */
@@ -2014,6 +2244,12 @@ declare module "@databricks/appkit-ui/react" {
           /** @sqlType BIGINT */
           rolled_back: number;
           /** @sqlType BIGINT */
+          blocked: number;
+          /** @sqlType BIGINT */
+          dropped: number;
+          /** @sqlType BIGINT */
+          deferred_post_convert: number;
+          /** @sqlType BIGINT */
           open_post_convert_holding: number;
           /** @sqlType BIGINT */
           open_reshare: number;
@@ -2031,6 +2267,32 @@ declare module "@databricks/appkit-ui/react" {
           wave_next_scheduled_write_at: string;
           /** @sqlType BOOLEAN */
           convert_ready: boolean;
+          /** @sqlType STRING */
+          batch_decision_version: string;
+          /** @sqlType TIMESTAMP */
+          batch_as_of: string;
+          /** @sqlType STRING */
+          batch_disposition: string;
+          /** @sqlType STRING */
+          batch_rollup: string;
+          /** @sqlType STRING */
+          batch_next_step: string;
+          /** @sqlType STRING */
+          batch_remaining_reasons: string;
+          /** @sqlType BOOLEAN */
+          batch_evidence_complete: boolean;
+          /** @sqlType BOOLEAN */
+          batch_plan_finished: boolean;
+          /** @sqlType BIGINT */
+          batch_open_freeze: number;
+          /** @sqlType BOOLEAN */
+          batch_explicit_start: boolean;
+          /** @sqlType BOOLEAN */
+          batch_started: boolean;
+          /** @sqlType BOOLEAN */
+          batch_all_validated: boolean;
+          /** @sqlType BOOLEAN */
+          batch_recommended: boolean;
         }>;
       };
     wave_plan_integrity: {
@@ -2084,7 +2346,15 @@ declare module "@databricks/appkit-ui/react" {
           /** @sqlType BIGINT */
           converting: number;
           /** @sqlType BIGINT */
+          rolling_back: number;
+          /** @sqlType BIGINT */
+          claimed: number;
+          /** @sqlType BOOLEAN */
+          membership_complete: boolean;
+          /** @sqlType BIGINT */
           converted: number;
+          /** @sqlType BIGINT */
+          converted_external: number;
           /** @sqlType BIGINT */
           validated: number;
           /** @sqlType BIGINT */
@@ -2093,6 +2363,8 @@ declare module "@databricks/appkit-ui/react" {
           blocked: number;
           /** @sqlType BIGINT */
           rolled_back: number;
+          /** @sqlType BIGINT */
+          dropped: number;
           /** @sqlType BIGINT */
           open_actions: number;
           /** @sqlType BIGINT */

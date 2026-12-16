@@ -8,6 +8,240 @@ release may change job parameters or control-table columns; every such change is
 
 ## [Unreleased]
 
+### Changed
+
+- Dashboard and bulk recommendations now check for ambiguous manifest names
+  even on dropped rows. The dashboard also withholds completion if an entire
+  terminal wave disappears. Wave reviews flag ambiguous names and repeated
+  assignments across waves. See the [remaining reader discrepancies](app/docs/guided-contract-replay.md#cross-surface-stop-findings).
+- Recommendations, the dashboard, Genie and wave reviews now also require each
+  plan row's own catalog, schema and group to match the manifest exactly. A
+  case-only change to the plan no longer reports a finished migration or a
+  conversion proposal. A wave whose remaining members are validated, converted
+  or dropped is no longer sent back to a schema dry run. Its dropped members
+  stay in the reviewed membership, and validation is still offered when owed.
+  A plan written before the pilot used its real `catalog.schema` group key
+  (literal `pilot`) now reads as incomplete; run the wave planner again.
+- An existing plan now opens as **Current migration** in setup. Batch cards
+  distinguish planned capacity from remaining work and show different warehouse
+  sizes by wave. Loading has a status label, and long query errors put recovery
+  instructions before expandable diagnostics.
+- App and curated Genie recommendations now withhold a step when planned
+  membership is missing, duplicated or inconsistent with the declared count,
+  including when an entire finished wave disappears from the current plan.
+  Conversion reviews report refusals by table even if assessment still says
+  eligible. One refused member prevents a conversion proposal for the wave
+  or batch; a completed sibling does not. An incomplete wave review no longer
+  suggests freezing the entire schema.
+- Setup now explains the migration goal. Needs attention names external writer
+  holds in plain language. Conversion review separates job, group and table
+  schedule estimates from pause status. The header keeps **Ask Genie** clear of
+  workload warnings. Schema, wave and table searches now have accessible names.
+  Expert schema filters add numeric wave counts instead of joining text, and
+  show an unknown total if a count is missing or invalid.
+  Keyboard navigation, dialog focus, text contrast, expert filters and Re-plan
+  on short screens have been corrected. No job or permission change.
+  [Offline qualification](app/docs/guided-contract-replay.md) found
+  inconsistent completion and maintenance advice; rollout remains blocked.
+
+- **[Migration](docs/12-using-the-app.md#read-the-guided-status)** loads secondary
+  workstream counts on demand. Required warnings remain visible. Activity keeps
+  uncertain submissions identifiable across navigation until dismissal or session
+  reset. [Offline replay](app/docs/guided-contract-replay.md) covers the reviewed
+  requests; browser usability and live release qualification remain open.
+
+- **[Finish setup](docs/12-using-the-app.md#finish-setup)** now offers a next
+  review instead of leaving operators to interpret query rows. Continue an
+  existing plan without rescanning. Installer grants and hand-back use separate
+  approvals. [Offline cases](app/docs/design-deltas.md#installation-handoff)
+  cover incomplete reads and identity drift, not live job compatibility.
+
+- **[Needs attention](docs/12-using-the-app.md#resolve-an-issue)** replaces the
+  blocker list with assessment holds, plan problems, required follow-up and
+  advisories or deferred decisions. All eight workstreams include verification
+  guidance. [Offline tests](app/docs/design-deltas.md#resolve-issues-without-losing-context)
+  cover returning to the same group without carrying approval.
+
+- **[Navigation](docs/12-using-the-app.md#pages)** now leads with Migration,
+  Tables, Needs attention and Activity. Existing links still work. Bulk convert
+  moves from URL-only access to Advanced. [Tables](docs/12-using-the-app.md#find-a-table-by-full-name)
+  lets you look up an exact `catalog.schema.table` or browse planned groups.
+  A match neither reviews the whole group nor approves a change.
+
+- **[Guided migration](docs/12-using-the-app.md#read-the-guided-status)** now
+  separates estate progress from one group's next review. With 132 discovered,
+  121 planned, 2 migrated and 11 held, the review can target just one table.
+  [Offline cases D01–D04 and a scheduled writer](app/docs/design-deltas.md#current-guided-overview-supersedes-older-landing-and-completion-descriptions)
+  cover inspection instead of launch and restart work before optimization.
+  Direct Path links to reviews instead of building commands for those changes.
+
+- **[Inspect a run](docs/12-using-the-app.md#inspect-a-run)** by alias and parent
+  run ID. The browser reports Jobs status without certifying the operation,
+  validation or restart. **Convert (expert)** now supports [reviewed rollback
+  and cleanup](docs/12-using-the-app.md#rollback-and-cleanup): one table or an
+  original plan/wave pair for rollback, separate irreversible VACUUM approval
+  for one table without a cycle digest. Interrupted recovery stays with the
+  operator. [Mock tests](app/docs/design-deltas.md#run-inspection-and-recovery)
+  do not qualify live execution.
+
+- **[Inspect workload changes](docs/12-using-the-app.md#inspect-workload-changes).**
+  The app now keeps pending pauses, restarts and manual work visible across
+  pages and plans. Pause and restart confirmations recheck shared workloads.
+  A recorded pause, restored schedule or validated table is not restart proof.
+  [Offline cases W01–W04](app/docs/design-deltas.md#current-workload-inspection)
+  cover active, interrupted and shared workloads.
+
+- **[Review conversion in the app](docs/12-using-the-app.md#conversion-preflight).**
+  Review one wave or a complete parallel batch, including exclusions. Type its ID
+  and confirm the compaction pause and VACUUM window separately. The app checks
+  the review again before submitting once. Changed reviews require new approval;
+  an uncertain submission directs you to Activity, without retrying.
+
+- **[Guided migration status](docs/12-using-the-app.md#read-the-guided-status).**
+  Migration distinguishes missing evidence, an empty assessment, unfinished work
+  and a finished migration. A finished plan can still have held tables. Focused
+  results no longer clear the estate or fall back to a different recommendation.
+
+- **[Writer discovery](docs/03-discovery-and-signals.md).** Direct statements with
+  positive SQL evidence and a present, all-null entity metadata record now appear
+  as `SQL_STATEMENT` (`USER`). Reprofile to refresh the writer list. Other unknown
+  writes still block publication; scheduled writers still need verified pauses.
+
+- **[Isolated AWS rehearsal](backend/.e2e/README.md#aws-single-table-pilot).**
+  `e2e_all.py pilot` exercises one reviewed table and a scheduled writer without
+  running the estate population, VACUUM, rollback or teardown. It checks the
+  conductor deployment and app/MCP writer evidence, then matches the submitted
+  review to the conversion claim and verifies the exact validation and restore runs.
+
+- **[Upgrade and qualification](backend/docs/operations/backend-qualification.md).**
+  Drain all writers sharing a control plane before additive bootstrap. Verify
+  matching job and reader versions, including the existing `workspace_id` setting
+  for exact MCP results. Keep scheduled cleanup paused; qualify AWS S3 and Azure
+  ADLS Gen2 separately before rollout.
+
+- **[Jobs status and operation outcomes](docs/08-conversion-and-validation.md#verify-a-run)
+  are separate.** `04`/`11`, `05`/`11c` and `05b`/`11d` require append-only
+  `operation_receipts`: `EXPECTED` children, exact targets, per-child results
+  and a verified `RUN` seal. Bulk validation selects distinct schemas, not waves.
+  Data checks never prove workload restarts. A read-only `check_outcome` follows
+  the conductor refresh; `03c`, `11b` and `06` check task status only.
+  Freeze workers no longer retry automatically. Missing or inconsistent
+  evidence means `UNKNOWN`, never a reason to retry. Use the exact `alias`
+  and `run_id` for [MCP status](docs/15-genie-code-mcp.md#check-an-exact-run).
+  If Jobs omits resolved parameters from a run summary, MCP reads the exact
+  task attempts to verify the original receipts without rerunning the job.
+
+- **[Conductor decisions](docs/10-cockpit-and-conductor.md#read-the-conductor-disposition)
+  distinguish plan progress from completion.** Estate and focus rows share
+  `snapshot_id`, `as_of` and plan identity. Check `disposition`, `remaining_reasons`,
+  `evidence_complete` and `plan_finished`. Only `FINISHED` proves completion
+  for that scope. The [`bulk_decisions` view](docs/14-bulk-convert.md#read-the-batch-decision)
+  supplies batch advice. Stale or missing decisions mean `UNKNOWN`; inspect
+  interrupted work instead of resuming automatically. Dashboard queries guard
+  against stale recommendations. Dry-run and dashboard guidance now states
+  DBR 17.3 LTS+ or Serverless. Live non-production
+  qualification is still required.
+
+- **[Rollback and cleanup](docs/09-rollback-and-cleanup.md) require proof of the
+  current conversion.** `04` must bind each attempt to the original UC table and
+  Delta snapshot. New nullable [columns](backend/docs/contracts/control-tables.md#conversion-proof-and-deadlines):
+  `table_manifest.conversion_cycle_id`, `audit_log.conversion_cycle_id` and
+  `audit_log.uc_table_id`. Validation, restart evidence and `08c` reversal use
+  the same cycle. Rollback requires UTC time **before** intent start + 336 hours;
+  VACUUM requires **after** verified success end + 336 hours. Neither at equality,
+  between cutoffs or on ambiguous legacy history.
+
+- **`04` and `06` verify persisted audit evidence.** Missing, duplicate or
+  conflicting receipts stop progress. `04` requires one stable Delta version
+  through dispatch. `06` compares claims and outcomes in the same audit snapshot.
+  Live authority and workspace checks reject changed actors and mismatched workspace IDs.
+
+- **Review `06` before execution.** One exact table or historical plan/wave pair
+  with blank `expected_recovery_digest` previews only. Review all members, then
+  supply the digest and a nonblank reason. Explicit recovery also requires
+  `recover_operation_id` on both single-table runs. Reconciliation never renews
+  the window. `09_cockpit` and Make now direct operators to Jobs without launching
+  `06` or `07`, even for preview.
+
+- **`07` separates VACUUM from permission handback.** `confirm_vacuum` and
+  `confirm_execute` default to `false`. Run now requires one `full_name`; estate
+  scope requires `allow_estate_cleanup=true` and a verified scheduled run.
+  `max_tables` covers all effects. Shared grants wait for the complete terminal
+  scope. Legacy leases lack immutable UC table IDs and require **manual review**;
+  cleanup never transfers ownership. Installer handback and uninstall recheck
+  dependencies; refresh old `plan_id` values. The installer records revocation
+  without writing actions. A later in-scope `07` reconciles the reminder.
+
+- **Verify the [recovery deployment](backend/docs/contracts/jobs.md#recovery-deployment-contract)
+  before any preview.** `06` and `07` require `mtm_recovery=cycle-v1`. HTTP and
+  [MCP](docs/15-genie-code-mcp.md#rollback-and-cleanup) add historical impact review
+  and checked launches. The legacy AppKit `/run` route rejects `convert`,
+  `bulk_convert`, `rollback` and `cleanup`.
+  Live non-production qualification is still required.
+
+- **Conversion approval now covers the exact reviewed scope.** `04` requires one
+  `wave_ids` value plus `expected_plan_run_id` and `expected_scope_digest`. Only
+  direct expert Jobs/CLI calls to `04` may set `allow_unreviewed=true` with both
+  review fields empty (default `false`, never a fallback). `11` always requires
+  `plan_run_id`, `batch_id` and `expected_batch_digest`, including for a partially completed batch.
+  Review in `09` or `11e` with `action=show` or use [server preflight](docs/12-using-the-app.md#conversion-preflight).
+  Both human confirmations still apply. Older app dialogs cannot launch. Drain
+  queued and running work before upgrading jobs, notebooks and server together;
+  [unverified deployments](backend/docs/contracts/jobs.md#reviewed-conversion-launches)
+  block launch. No new grants.
+
+- **Single and bulk conversion require a separate `confirm_vacuum_window`**
+  (default `false`). Requests without this confirmation are rejected.
+  [Conversion gates](docs/08-conversion-and-validation.md#convert-04_convert--04_select_waves)
+  combine complete history reads, verified maintenance suspension and operator
+  confirmation. They do not assume all clients log VACUUM on S3 or ADLS. Recent
+  activity, incomplete reads, unknown live type or UniForm settings and changes to
+  the authorized command still block. A required refusal fails the conversion task
+  even when no command ran. No change to default windows or cloud settings.
+  Both cockpits re-read conversion and window consent at launch. The worker
+  refuses changed maintenance obligations and checks effective PO on the target
+  even when a sibling supplied the schema-wide signal.
+
+- **Verify workload origin before freezing.** `streaming_plan` adds nullable
+  `entity_type` and `actor_workspace_id`; `writer_sources` adds nullable
+  `actor_workspace_id`. Re-profile for `stream:v2` and `writer:v2` receipts,
+  even for empty results. Job IDs are workspace-local. For maintenance jobs,
+  positive single-workspace inventory requires no extra approval. Otherwise
+  a human must preview `03c` or `11b` in Jobs, verify locality and supply
+  [`confirm_maintenance_workspace`](backend/docs/contracts/jobs.md#maintenance-workspace-confirmation)
+  (default blank, semicolon-separated scoped digests). No app or MCP field.
+  A foreign job requires coordination, not confirmation.
+
+- **Freeze and restore now track physical workloads.** `freeze_ledger` and
+  `freeze_ledger_open` add eight nullable fields: `resource_key`, `operation_id`,
+  `original_json`, `verified_at`, `restore_operation_id`, `restore_started_at`,
+  `restart_id` and `restore_verified_at`. `migration_resource_claims` coordinates
+  shared jobs, pipelines and schema PO, including conversion pins. Execution
+  requires Jobs worker identity. `FREEZE_PENDING` and `RESTORE_PENDING` require
+  verification, never blind retry. Inspect legacy obligations before switching
+  writers. See [recovery](docs/07-freeze-bracket.md#recover-an-interrupted-bracket)
+  and the [column contract](backend/docs/contracts/control-tables.md#workload-identity-and-recovery).
+  Bulk planning and launch check actual schemas and jobs shared across roles;
+  missing attribution prevents parallel fan-out.
+
+- **Drain older writers before upgrading.** Lifecycle writes now compare state, revision
+  and owner. Conversion and rollback do not automatically resume interrupted operations or infer success
+  from live table type. Failed or uncertain calls retain their claims for
+  [operator inspection](docs/08-conversion-and-validation.md#inspect-an-interrupted-operation).
+  Dry-run and validation publish accepted checks from append-only `VALIDATE` events.
+  The [column contract](backend/docs/contracts/control-tables.md) adds nullable
+  `table_manifest.state_revision`, `operation_id`, `last_operation_id`, `dry_run_operation_id`,
+  `validation_operation_id` and `audit_log.operation_id`. No new job parameters.
+
+- **[Re-profile after upgrading](docs/03-discovery-and-signals.md#checking-discovery-before-conversion).**
+  Five nullable `table_manifest` strings record discovery outcomes: `producer_access`,
+  `producer_stream`, `producer_compaction`, `producer_writer` and `producer_actions`.
+  Old rows and disabled scans do not establish coverage. Conversion refuses missing
+  required evidence, including an unreadable action queue. Compaction, stream and writer
+  checks now distinguish `UNKNOWN` from `FAIL`; `item_count` is NULL when the total is
+  unknown. `wave_gate_latest` keeps each source separately. App and MCP coverage readers
+  prefer `04_convert` over newer previews for the same plan, wave and gate.
+
 ### Fixed
 
 - **A failed convert, rollback or cleanup no longer turns green on retry.** Serverless
@@ -15,7 +249,7 @@ release may change job parameters or control-table columns; every such change is
   found the wave's tables already `BLOCKED`, did nothing, and the run reported success. The
   table-changing tasks in `job_04_convert`, `job_11_bulk_convert`, `job_06_rollback` and
   `job_07_post_convert_cleanup` now set `max_retries: 0` and `disable_auto_optimization: true`. A
-  failed run stays failed, and a person re-runs it. No job parameter or column changes.
+  failed run stays failed for inspection. No job parameter or column changes in this retry fix.
 
 - **A dry run no longer resets converted tables.** `job_03_dry_run` re-checked every eligible
   table in its scope, whatever its state. Run on a schema that held converted tables, it set them
@@ -24,16 +258,11 @@ release may change job parameters or control-table columns; every such change is
   dropped, and prints them. Rolled-back and blocked tables are still checked again. No job
   parameter or column changes.
 
-- **A deleted job no longer blocks a convert.** Lineage keeps a write record for about 90 days
-  after a job is deleted, so a job removed with an old estate was still treated as a live
-  scheduled writer. That raised a blocking "stop writer job" step nothing could execute: the
-  freeze skipped the deleted job, and `job_04_convert` refused the wave. The profiler now drops
-  writer jobs that the Jobs API reports as deleted (`writer_notes` shows `writer_job_deleted`,
-  and open pairs go `OBSOLETE` on the next scan). An executed `job_03c_freeze` closes both
-  halves of any compaction, stream or writer bracket whose job was deleted since the last
-  profile, after writing a new `SKIP_DELETED_JOB` audit row. Only the SDK's typed not-found
-  counts as proof; a permission or transient error keeps the step open. No job parameter or
-  column changes.
+- **Deleted jobs require local origin and typed Jobs API evidence.** The profiler excludes proven deleted
+  writers (`writer_job_deleted`). An executed `job_03c_freeze` audits `SKIP_DELETED_JOB`
+  before closing eligible table-scoped job brackets. `04_convert` independently checks
+  deletion for coverage. Message text, denied reads and timeouts never excuse a job,
+  and a Jobs lookup cannot excuse a pipeline.
 
 - **Dependency security updates (2026-12-01 Dependabot alerts).** App: `react-router` 8.5.3 (route-matching
   denial of service, prototype pollution), `hono` 4.13.23 and `@hono/node-server` 2.1.11 (via the MCP SDK),

@@ -40,9 +40,8 @@ export type ActionKind = (typeof ALL_ACTION_KINDS)[number];
  * to the page whose remediation it is; the generator only emits e.g. `STOP_STREAM` for streaming
  * tables, so keying on `action_kind` is both correct and precise.
  *
- * An EMPTY set marks an ADVISORY track that raises no engine action — `external_writer` and
- * `writer_jobs` have no generated action kind of their own, so their Open-Actions card shows an
- * advisory empty state rather than the whole queue.
+ * An empty set means no Open-Actions card on that page. It says nothing about eligibility:
+ * an external writer can still block conversion, and writer stops live in workload inspection.
  *
  * Several kinds are deliberately UNMAPPED (see `ORPHAN_ACTION_KINDS`): compaction
  * (`FREEZE_COMPACTION`/`UNFREEZE_COMPACTION`), Delta Sharing (`RESHARE_D2D`), and the writer-job
@@ -75,7 +74,7 @@ export const ORPHAN_ACTION_KINDS: readonly ActionKind[] = ALL_ACTION_KINDS.filte
   (k) => !Object.values(WORKSTREAM_ACTION_KINDS).some((kinds) => kinds.includes(k)),
 );
 
-/** True when a workstream owns no engine action kind (advisory track → advisory empty state). */
+/** Legacy name: true when the page owns no engine action kind, not a verdict on its tables. */
 export function isAdvisoryWorkstream(workstream: Workstream): boolean {
   return WORKSTREAM_ACTION_KINDS[workstream].length === 0;
 }
@@ -87,4 +86,51 @@ export function actionsForWorkstream<T extends { action_kind: string }>(
 ): T[] {
   const kinds = new Set<string>(WORKSTREAM_ACTION_KINDS[workstream]);
   return rows.filter((r) => kinds.has(r.action_kind));
+}
+
+const workloadKinds = new Set<string>([
+  ...WORKSTREAM_ACTION_KINDS.streaming, 'STOP_WRITER_JOB', 'RESTART_WRITER_JOB',
+  'FREEZE_COMPACTION', 'UNFREEZE_COMPACTION',
+]);
+
+export function isWorkloadAction(kind: string): boolean {
+  return workloadKinds.has(kind);
+}
+
+/** Review destination, not a launch. Workload inspection covers earlier plans too. */
+export function actionDestination(kind: string): string {
+  if (isWorkloadAction(kind)) return '/freeze';
+  if (kind === 'RESHARE_D2D') return '/waves';
+  const owner = Object.entries(WORKSTREAM_ACTION_KINDS).find(([, kinds]) => kinds.some(k => k === kind));
+  return owner ? `/workstreams/${owner[0]}` : '/runbook';
+}
+
+type NamedRow = { full_name: string | null; scope?: string | null };
+
+/** Only count table names. Keep all schema rows, actions and evidence in the list. */
+export function distinctTableCount(rows: readonly NamedRow[]): number {
+  const names = new Set<string>();
+  for (const r of rows) {
+    if (r.scope === 'SCHEMA' || r.scope === 'CATALOG') continue;
+    if (typeof r.full_name === 'string' && r.full_name.trim()) names.add(r.full_name);
+  }
+  return names.size;
+}
+
+/** Presentation only: bring exact matches onto page one without mutating the scope input. */
+export function linkedFirst<T extends NamedRow>(rows: T[], table?: string): T[] {
+  if (!table) return rows;
+  return [...rows.filter(r => r.full_name === table), ...rows.filter(r => r.full_name !== table)];
+}
+
+/** Small projections (writer sources and grant asks) lack stable IDs and can repeat.
+ * Keep occurrences separate; a presentation key is not a physical resource identity. */
+export function evidenceKeys<T>(values: readonly T[]): { key: string; value: T }[] {
+  const seen = new Map<string, number>();
+  return values.map(value => {
+    const text = JSON.stringify(value);
+    const ordinal = (seen.get(text) ?? 0) + 1;
+    seen.set(text, ordinal);
+    return { key: `${text}:${ordinal}`, value };
+  });
 }

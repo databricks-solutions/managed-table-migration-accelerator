@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { Check, Copy } from 'lucide-react';
 import { cn } from '@databricks/appkit-ui/react';
+import { HOW_LABELS } from '../howCopy';
 
 /**
  * CommandBlock — a mono command/snippet with a copy-to-clipboard button. Progressive: falls
@@ -27,7 +28,7 @@ export function CommandBlock({ command, className }: { command: string; classNam
       <button
         type="button"
         onClick={onCopy}
-        aria-label={copied ? 'Copied' : 'Copy command'}
+        aria-label={copied ? 'Copied' : HOW_LABELS.copy}
         className="how-press absolute right-2 top-2 flex items-center gap-1 rounded-md border border-border bg-background px-2 py-1 text-[10px] font-medium text-muted-foreground hover:text-foreground"
       >
         {copied ? <Check className="size-3 text-[var(--success)]" aria-hidden /> : <Copy className="size-3" aria-hidden />}

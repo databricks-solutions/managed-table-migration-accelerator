@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { migrationJobs } from './job-params.js';
+import { migrationJobs, triggerParams } from './job-params.js';
 
 /**
  * Contract test for the /api/jobs/:alias/trigger request shape. The trigger bug was
@@ -21,59 +21,51 @@ function toJobParameters(data: Record<string, unknown>): Record<string, string> 
 }
 
 function schema(alias: string) {
-  const s = migrationJobs.jobs?.[alias]?.params;
+  const s = triggerParams(alias);
   if (!s) throw new Error(`no schema registered for alias: ${alias}`);
   return s;
 }
 
 describe('job trigger param contract', () => {
+  const confirmations = { confirm_compaction_paused: true, confirm_vacuum_window: true };
+  const reviewedWave = { wave_ids: 'wave_01', expected_plan_run_id: 'plan-1', expected_scope_digest: 'a'.repeat(64) };
+
   it('regression: convert rejects the empty body the old sibling-spread produced', () => {
     // safeParse({}) is exactly what `body.params ?? {}` saw when params were dropped.
     const r = schema('convert').safeParse({});
     expect(r.success).toBe(false);
+    if (!r.success) expect(r.error.issues.map((i) => i.path)).toContainEqual(['confirm_vacuum_window']);
+  });
+
+  it('convert still requires a scope after confirmation', () => {
+    const r = schema('convert').safeParse(confirmations);
+    expect(r.success).toBe(false);
     if (!r.success) {
-      expect(r.error.issues.map((i) => i.message)).toContain(
-        'Provide a scope: at least one of wave_ids, target_schema, or bucket.',
-      );
+      expect(r.error.issues.map((i) => i.path)).toEqual(expect.arrayContaining(Object.keys(reviewedWave).map((k) => [k])));
     }
   });
 
-  it('fix: convert accepts a wave-scoped body (params nested under `params`)', () => {
-    const r = schema('convert').safeParse({ wave_ids: 'wave_01', confirm_compaction_paused: true });
+  it('an explicit wave plus its reviewed identity selects even a streaming wave without a wider opt-in', () => {
+    const r = schema('convert').safeParse({ ...confirmations, ...reviewedWave });
     expect(r.success).toBe(true);
     if (r.success) {
       expect(toJobParameters(r.data)).toEqual({
-        wave_ids: 'wave_01',
+        ...reviewedWave,
         confirm_compaction_paused: 'true',
+        confirm_vacuum_window: 'true',
       });
     }
   });
 
-  it('convert enforces wave_ids/target_schema exclusivity', () => {
-    const r = schema('convert').safeParse({ wave_ids: 'wave_01', target_schema: 'cat.sch' });
-    expect(r.success).toBe(false);
-  });
-
-  it('convert rejects a non-streaming bucket alone (bucket is a filter)', () => {
-    const r = schema('convert').safeParse({ bucket: 'normal' });
-    expect(r.success).toBe(false);
-    if (!r.success) {
-      expect(r.error.issues.map((i) => i.message)).toContain(
-        "bucket is a filter (except 'streaming') — add target_schema, or use wave_ids.",
-      );
-    }
-  });
-
-  it('convert accepts bucket=streaming alone (the one standalone bucket)', () => {
-    const r = schema('convert').safeParse({ bucket: 'streaming' });
-    expect(r.success).toBe(true);
-    if (r.success) expect(toJobParameters(r.data)).toEqual({ bucket: 'streaming' });
-  });
-
-  it('convert accepts target_schema + bucket together', () => {
-    const r = schema('convert').safeParse({ target_schema: 'cat.sch', bucket: 'normal' });
-    expect(r.success).toBe(true);
-    if (r.success) expect(toJobParameters(r.data)).toEqual({ target_schema: 'cat.sch', bucket: 'normal' });
+  it.each([
+    { wave_ids: 'wave_01' },
+    { target_schema: 'cat.sch' },
+    { bucket: 'normal' },
+    { bucket: 'streaming' },
+    { target_schema: 'cat.sch', bucket: 'normal' },
+    { ...reviewedWave, target_schema: 'cat.sch' },
+  ])('convert rejects legacy or mixed selector %j', (selector) => {
+    expect(schema('convert').safeParse({ ...confirmations, ...selector }).success).toBe(false);
   });
 
   it('discovery chunk: profiler defaults to a valid empty body (profiler-only)', () => {

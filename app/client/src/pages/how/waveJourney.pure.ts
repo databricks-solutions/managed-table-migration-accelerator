@@ -1,9 +1,9 @@
 /**
  * waveJourney.pure — the journey one wave takes from dry-run to "next wave", as teaching data.
  * Pure (no React) so the order is unit-tested and the graphic just renders it. Bracketed
- * (`optional`) steps apply only when the wave needs them; the order mirrors the conductor's
- * routing (`conductor.resolve_next_step`).
+ * (`optional`) steps apply only when the wave needs them. This is an example, not a scheduler.
  */
+import { HOW_HELP, HOW_LABELS } from './howCopy';
 
 export type JourneyPhase = 'before' | 'convert' | 'after';
 
@@ -17,50 +17,48 @@ export interface JourneyStep {
   job?: string;
   /** When an optional step applies, or what a required step does. */
   when: string;
-  /** True for the one step that changes tables (convert). */
-  mutates?: boolean;
 }
 
 export const WAVE_JOURNEY: readonly JourneyStep[] = [
   {
-    id: 'dry_run', label: 'dry-run', optional: false, phase: 'before', job: 'job_03_dry_run',
-    when: 'Runs 15 pre-flight checks per table and marks each DRY_RUN_OK or BLOCKED.',
+    id: 'dry_run', label: HOW_LABELS.prepare, optional: false, phase: 'before', job: 'job_03_dry_run',
+    when: 'Check the selected schema. A pass alone does not approve conversion.',
   },
   {
-    id: 'freeze', label: 'freeze', optional: true, phase: 'before', job: 'job_03c_freeze',
-    when: 'A compaction job, Predictive Optimization, a stream, or a scheduled writer job is live on the wave.',
+    id: 'freeze', label: HOW_LABELS.freeze, optional: true, phase: 'before', job: 'job_03c_freeze',
+    when: 'Review maintenance, schema settings, streams and writers. Shared jobs can affect tables outside the wave.',
   },
   {
-    id: 'lease', label: 'authorize', optional: true, phase: 'before', job: 'job_03d_lease_ownership',
-    when: 'The convert identity is missing a permission on some of the tables.',
+    id: 'lease', label: HOW_LABELS.lease, optional: true, phase: 'before', job: 'job_03d_lease_ownership',
+    when: 'Authorize grants only missing privileges the convert identity can grant itself. Ownership never changes.',
   },
   {
-    id: 'convert', label: 'convert', optional: false, phase: 'convert', job: 'job_04_convert', mutates: true,
-    when: 'Runs ALTER TABLE … SET MANAGED — the only step that changes tables.',
+    id: 'convert', label: HOW_LABELS.convert, optional: false, phase: 'convert', job: 'job_04_convert',
+    when: HOW_HELP.review,
   },
   {
-    id: 'validate', label: 'validate', optional: false, phase: 'convert', job: 'job_05_validate',
-    when: 'Proves each managed table against its pre-convert snapshot.',
+    id: 'validate', label: HOW_LABELS.validate, optional: false, phase: 'convert', job: 'job_05_validate',
+    when: HOW_HELP.outcome,
   },
   {
-    id: 'unfreeze', label: 'unfreeze', optional: true, phase: 'after', job: 'job_05b_unfreeze_verify',
-    when: 'The wave was frozen: restarts streams and writer jobs from the freeze ledger.',
+    id: 'unfreeze', label: HOW_LABELS.unfreeze, optional: true, phase: 'after', job: 'job_05b_unfreeze_verify',
+    when: HOW_HELP.restart,
   },
   {
-    id: 'reshare', label: 're-share', optional: true, phase: 'after', job: 'job_08_reshare',
-    when: 'A table is shared Databricks-to-Databricks; recipients are not updated automatically.',
+    id: 'reshare', label: HOW_LABELS.reshare, optional: true, phase: 'after', job: 'job_08_reshare',
+    when: 'Databricks-to-Databricks recipients do not get the new location automatically.',
   },
   {
-    id: 'compat', label: 'compat', optional: true, phase: 'after', job: 'job_08b_enable_compat',
-    when: 'Non-Databricks clients read the table; needs an empty storage location you choose.',
+    id: 'compat', label: HOW_LABELS.compat, optional: true, phase: 'after', job: 'job_08b_enable_compat',
+    when: 'Prefer UC open APIs. Read-only Compatibility Mode needs a distinct empty location per table.',
   },
   {
-    id: 'optimize', label: 'optimize', optional: true, phase: 'after', job: 'job_08c_enable_optimization',
-    when: 'Turns on automatic liquid clustering (Predictive Optimization is already on after the convert).',
+    id: 'optimize', label: HOW_LABELS.optimize, optional: true, phase: 'after', job: 'job_08c_enable_optimization',
+    when: HOW_HELP.optimize,
   },
   {
-    id: 'next_wave', label: 'next wave', optional: false, phase: 'after',
-    when: 'Starts once this wave has no applicable step left.',
+    id: 'next_wave', label: HOW_LABELS.next, optional: false, phase: 'after',
+    when: 'Check the recommendation and held tables. Nothing starts automatically.',
   },
 ];
 
@@ -85,10 +83,10 @@ export interface OrderRung {
 }
 
 export const RECOMMENDATION_ORDER: readonly OrderRung[] = [
-  { id: 'replan', label: 'Re-plan first', why: 'With no current plan there is nothing safe to pick.' },
-  { id: 'started', label: 'Resume a started wave', why: 'A wave with tables converting or converted is finished before anything new starts.' },
-  { id: 'finishing', label: 'Finish a converted wave', why: 'Its restarts, re-share, external readers and optimize come before the next wave, so paused writers never stay paused.' },
-  { id: 'pins', label: 'Team priorities', why: 'The first pinned schema that has a step to take. A blocked or done schema is skipped, never cleared by hand.' },
-  { id: 'default', label: 'The next wave in plan order', why: 'Pilot first, then the rest by risk.' },
+  { id: 'replan', label: HOW_LABELS.planCheck, why: 'Review setup or planning only when recommended. Missing evidence requires inspection.' },
+  { id: 'started', label: HOW_LABELS.inProgress, why: 'Check interrupted work in Activity. A new review must wait for resolution.' },
+  { id: 'finishing', label: HOW_LABELS.finishing, why: 'Check restarts, sharing, external readers and optimization before moving on.' },
+  { id: 'pins', label: HOW_LABELS.pins, why: 'The first active pinned schema takes priority. Blocked pins stay visible.' },
+  { id: 'default', label: HOW_LABELS.planOrder, why: 'A pilot typically comes first. Follow the current recommendation, not the first listed wave.' },
 ];
 

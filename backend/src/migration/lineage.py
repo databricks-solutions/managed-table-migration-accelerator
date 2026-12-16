@@ -10,6 +10,7 @@ consumer is not proof there is none. Owners/consumers are best-effort.
 
 from __future__ import annotations
 
+import json
 from collections import defaultdict
 from typing import Iterable, Optional
 
@@ -493,6 +494,18 @@ def sequence_waves(
     return waves, assignments
 
 
+def current_plan_run_id(rows: list[dict]) -> str:
+    """Require a single stamped generation across the *unfiltered* plan."""
+    if not rows:
+        raise ValueError("No current wave_plan; re-run the planner")
+    plan = rows[0].get("plan_run_id")
+    if not isinstance(plan, str) or not plan or plan != plan.strip():
+        raise ValueError("Invalid wave_plan plan_run_id; re-run the planner")
+    if any(r.get("plan_run_id") != plan for r in rows):
+        raise ValueError("Mixed or missing wave_plan plan_run_ids; re-run the planner")
+    return plan
+
+
 def resolve_wave_targets(
     wave_rows: list[dict],
     *,
@@ -500,6 +513,7 @@ def resolve_wave_targets(
     target_schema: Optional[str] = None,
     bucket: Optional[str] = None,
     include_streaming: bool = False,
+    include_inactive: bool = False,
 ) -> list[dict]:
     """Resolve a selector into an ordered list of ``{plan_run_id, wave_id}`` targets.
 
@@ -513,8 +527,9 @@ def resolve_wave_targets(
       ``target_schema`` (or ``wave_ids``). The ONE exception is ``bucket='streaming'``,
       which is a valid standalone selector because streaming waves are otherwise excluded
       from a ``target_schema`` scope (they are the only bucket a schema scope skips).
-    - Only waves with a remaining ``DRY_RUN_OK`` or ``CONVERTING`` member are runnable
-      (this lets an interrupted conversion resume).
+    - By default only waves with a remaining ``DRY_RUN_OK`` or ``CONVERTING`` member
+      are returned. ``include_inactive`` selects candidates for review, so even an
+      apparently empty run must prove its full membership before skipping work.
     - Streaming waves are excluded from a schema/bucket selection unless
       ``include_streaming=True`` or ``bucket='streaming'``. Explicit streaming
       ``wave_ids`` are always honoured.
@@ -554,27 +569,21 @@ def resolve_wave_targets(
         )
 
     rows = list(wave_rows or [])
-    plan_ids = {r.get("plan_run_id") for r in rows if r.get("plan_run_id")}
-    if len(plan_ids) > 1:
-        raise ValueError(f"wave_plan spans multiple plan_run_ids {sorted(plan_ids)}; re-run the planner")
-    plan_run_id = next(iter(plan_ids), None)
-    # A current plan MUST carry a non-empty plan_run_id — otherwise convert's plan-drift
-    # guard (which matches on plan_run_id) cannot bind. Fail rather than emit null-pinned
-    # targets that would silently never match.
-    if rows and plan_run_id is None:
-        raise ValueError("wave_plan rows have no plan_run_id; re-run the planner to stamp one")
+    plan_run_id = current_plan_run_id(rows)
 
     # Group current plan rows into waves, tracking state membership + metadata.
     waves: dict[str, dict] = {}
     for r in rows:
         wid = r.get("wave_id")
         if not wid:
-            continue
+            raise ValueError("Missing wave_id in wave_plan; re-run the planner")
         w = waves.setdefault(wid, {
             "wave_id": wid, "wave_order": r.get("wave_order", 0),
             "bucket": r.get("bucket"), "group_key": r.get("group_key"),
             "states": [],
         })
+        if w["bucket"] != r.get("bucket") or w["group_key"] != r.get("group_key"):
+            raise ValueError("Inconsistent wave selector metadata; re-run the planner")
         w["states"].append((r.get("state") or "").upper())
 
     def _runnable(w: dict) -> bool:
@@ -604,9 +613,66 @@ def resolve_wave_targets(
         if not include_streaming and bucket != BUCKET_STREAMING:
             selected = [w for w in selected if w.get("bucket") != BUCKET_STREAMING]
 
-    runnable = [w for w in selected if _runnable(w)]
+    runnable = [w for w in selected if include_inactive or _runnable(w)]
     runnable.sort(key=lambda w: (w.get("wave_order", 0), w["wave_id"]))
     return [{"plan_run_id": plan_run_id, "wave_id": w["wave_id"]} for w in runnable]
+
+
+def needs_inspection(waves):
+    """An interrupted operation belongs in the review, never a fresh conversion claim."""
+    return any(m["state"] in (_elig.STATE_CONVERTING, _elig.STATE_ROLLING_BACK)
+               for w in waves for m in w["members"])
+
+
+def reviewed_selection(plan_run_id: str, wave_ids: list[str], rows: list[dict], waves: list[dict],
+                       *, batch_id: str = "", batch_digest: str = "", allow_unreviewed: bool = False) -> dict:
+    """Cross-check the selector's join against the independently read scope, then bind fan-out.
+
+    The digest covers inactive members too. Compare by name, never just by count
+    or wave id: even a replacement that leaves the runnable waves unchanged matters.
+    """
+    by_id = {w["wave_id"]: w for w in waves}
+    if len(by_id) != len(waves) or len(by_id) != len(wave_ids) or set(by_id) != set(wave_ids):
+        raise ValueError("Wave membership changed; review the selection again")
+    if needs_inspection(waves):
+        raise ValueError("Inspect interrupted operations before starting another conversion")
+    joined = defaultdict(list)
+    seen = set()
+    for row in rows:
+        wid, name = row["wave_id"], row["full_name"]
+        if (wid not in by_id or row["plan_run_id"] != plan_run_id or row["bucket"] != by_id[wid]["bucket"]
+                or row["operation_id"] is not None or name in seen):
+            raise ValueError("Invalid or changed selector membership; review the selection again")
+        joined[wid].append(row)
+        seen.add(name)
+
+    def member(r):
+        # Spark reads BIGINT; the canonical review may represent revisions as decimal text.
+        return (r["full_name"], r["eligibility"], r["state"], str(r["state_revision"]))
+
+    pairs, targets = [], []
+    for wid in wave_ids:
+        wave = by_id[wid]
+        actual = joined[wid]
+        actionable = [r["full_name"] for r in actual if r["eligibility"] == _elig.ELIGIBLE
+                      and r["state"] in (_elig.STATE_DRY_RUN_OK, _elig.STATE_CONVERTING)]
+        if (wave["plan_run_id"] != plan_run_id or not wave["scope_digest"] or not actual
+                or sorted(map(member, actual)) != sorted(map(member, wave["members"]))
+                or sorted(actionable) != sorted(wave["actionable"])):
+            raise ValueError("Reviewed membership or actionable tables changed; review the selection again")
+        pairs.append([wid, wave["scope_digest"]])
+        if wave["actionable"]:
+            targets.append(wid)
+    return dict(plan_run_id=plan_run_id, batch_id=batch_id, batch_digest=batch_digest,
+                allow_unreviewed=allow_unreviewed, waves=pairs, targets=targets)
+
+
+def task_value_size(key: str, value) -> int:
+    """Check each Jobs task value before publishing any part of the selection."""
+    size = len(json.dumps(value).encode("utf-8"))
+    if size > 48 * 1024:
+        raise RuntimeError(f"{key} payload is {size} bytes (> 48 KiB). Narrow the selector.")
+    return size
 
 
 def wave_summary(rows: list[dict], parallelism: int = 4) -> dict:

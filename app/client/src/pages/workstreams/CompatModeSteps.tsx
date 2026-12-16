@@ -16,21 +16,20 @@ import {
  * External readers workstream. STATIC by design: a live "done" pip would imply a table is
  * settled, but the app has no per-table reflection of either path (see compatProgress.pure), so
  * completion is never provable here. The honest live numbers are the progress line below the rail.
- * Both paths are POST-CONVERT and non-blocking — the copy says so. The "Before the convert" note
- * leads: a path-based reader stops at the convert, so its team must hear before the window.
+ * Prepare readers before conversion. The fallback applies only to eligible managed tables.
  */
 type Link = { href: string; label: string };
 const STEPS: { mark: string | null; title: string; body: string; links: Link[] }[] = [
   {
     mark: null,
     title: 'Find the tables',
-    body: 'Tables read by tools outside Databricks (Athena, Trino, Snowflake, …). This is advice only. Confidence is low unless the scan saw a path read. The table converts either way.',
+    body: 'Check these signals with external reader teams before the window. Reads by storage path stop at conversion. Reader advice is not approval to convert.',
     links: [],
   },
   {
     mark: '1',
     title: 'Preferred: UC open APIs',
-    body: 'Point each reader at Unity Catalog: Delta clients through the Unity REST API, Iceberg clients through the Iceberg REST catalog. They read the one managed copy, with no second copy. A metastore admin turns on External data access, then grants the reader EXTERNAL USE SCHEMA (ALL PRIVILEGES does not include it). Credential vending does not cover tables shared with OpenSharing. For row filters or column masks, set up cross-engine ABAC after the convert (see below). Then mark the table not needed.',
+    body: 'Move readers before the window: Unity REST for Delta, Iceberg REST for Iceberg. Ask a metastore admin to enable external data access and arrange EXTERNAL USE SCHEMA for each reader (not included in ALL PRIVILEGES). Credential vending does not cover OpenSharing. Mark Compatibility Mode not needed only after confirming all readers use the open APIs.',
     links: [
       { href: OPEN_APIS_DOC_URL, label: 'UC open APIs overview' },
       { href: UNITY_REST_DOC_URL, label: 'Unity REST (Delta clients)' },
@@ -42,8 +41,8 @@ const STEPS: { mark: string | null; title: string; body: string; links: Link[] }
   },
   {
     mark: '2',
-    title: 'Only if a reader cannot: Compatibility Mode',
-    body: 'After convert, turn on Compatibility Mode. It writes and refreshes a second, read-only copy at an empty external location you choose, unused for 7 days. One path serves one table only, and the job refuses a path shared by more than one table. The app never guesses a path. Outside tools can read it but not write to it.',
+    title: 'Fallback: Compatibility Mode',
+    body: 'Only for readers that cannot use open APIs. After conversion, eligible managed tables can provide a read-only copy. Choose a distinct empty path under a registered external location. The job refuses a path shared by more than one table. The path must not have served another table in Compatibility Mode in the last 7 days. Check CREATE EXTERNAL TABLE permission there. Neither Compatibility Mode nor credential vending serves row filters or column masks. For those tables, review cross-engine ABAC after conversion.',
     links: [{ href: COMPAT_MODE_DOC_URL, label: 'About Compatibility Mode' }],
   },
 ];

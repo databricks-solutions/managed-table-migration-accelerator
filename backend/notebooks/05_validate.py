@@ -4,11 +4,11 @@
 # MAGIC
 # MAGIC For every table in `state='CONVERTED'`, validate the conversion and downstream health.
 # MAGIC A full pass advances the table to `state='VALIDATED'`; any FAIL keeps it `CONVERTED`
-# MAGIC with `validation_failed=true`. Per-check rows are written to `<manifest>.validation_results`
-# MAGIC and a sign-off summary is produced.
+# MAGIC with `validation_failed=true`. The job records this attempt's eight checks per table,
+# MAGIC updates the latest `validation_results` cache and fails the task on any FAIL.
 # MAGIC
-# MAGIC Read-only: this notebook runs no destructive commands (optional `REFRESH ... SYNC UNIFORM`
-# MAGIC is gated behind a widget).
+# MAGIC The optional `REFRESH ... SYNC UNIFORM` is off by default. If requested, it must
+# MAGIC be verified before publication. An uncertain refresh retains the claim for inspection.
 
 # COMMAND ----------
 
@@ -58,20 +58,40 @@ from datetime import datetime, timezone
 
 from pyspark.sql import functions as F
 
+from migration import actions as ax
 from migration import audit
-from migration import concurrency as cc
+from migration import check_publication as cp
 from migration import eligibility as elig
+from migration import executor as ex
+from migration import job_outcome
+from migration import lifecycle as lc
 from migration import manifest as mf
+from migration import operation_receipts as receipts
+from migration import producer_evidence as pe
+from migration import restore_scope as rs
 from migration import streaming as st
 from migration import validate as vd
+from migration import workload_platform as wp
+from migration import writers as wr
 import uc_ext2managed  # noqa: F401,E402  product marker (opt-out: telemetry_enabled=false)
 from migration import telemetry as tm  # noqa: E402
 TM = tm.start("05_validate", dbutils)  # usage telemetry: closed vocabulary only, never raises
 
+_execution = receipts.execution(dbutils)
+_params = dbutils.widgets.getAll()
+if _execution is None or _params.get("receipt_stage") != "validate":
+    raise RuntimeError("Validation requires a Jobs attempt. Launch job_05_validate or job_11c_bulk_validate.")
+_bulk = _execution["task_key"] == "validate_one_schema"
+if (_execution["task_key"] not in ("validate", "validate_one_schema")
+        or any(bool(_params.get(k, "").strip()) != _bulk for k in ("plan_run_id", "batch_id"))):
+    raise ValueError("Validation task and batch selection disagree; inspect the job parameters.")
+_child = receipts.schema(CATALOG_FILTER, SCHEMA_FILTER) if _bulk else "single"
+audit.set_run_context(job_id=_execution["job_id"], job_run_id=_execution["job_run_id"])
+
+mf.reconcile_manifest_columns(spark, MANIFEST_CATALOG, MANIFEST_SCHEMA)
 manifest_fqn = mf.manifest_fqn(MANIFEST_CATALOG, MANIFEST_SCHEMA)
 streaming_plan_fqn = st.streaming_plan_fqn(MANIFEST_CATALOG, MANIFEST_SCHEMA)
-audit_fqn = audit.audit_log_fqn(MANIFEST_CATALOG, MANIFEST_SCHEMA)
-validation_fqn = vd.validation_results_fqn(MANIFEST_CATALOG, MANIFEST_SCHEMA)
+audit_fqn = audit.ensure_audit_table(spark, MANIFEST_CATALOG, MANIFEST_SCHEMA)
 spark.sql(vd.create_validation_results_sql(MANIFEST_CATALOG, MANIFEST_SCHEMA))
 _op = (dbutils.widgets.get("operator") or "").strip()
 OPERATOR = _op or spark.sql("SELECT current_user() AS u").collect()[0]["u"]
@@ -84,54 +104,44 @@ def _now():
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## Load CONVERTED tables + pre-convert snapshot (from audit_log) + conversion end_time
+# MAGIC ## Load validation targets and their workload obligations
 
 # COMMAND ----------
 
-def _like(col, pattern):
+def _matches_scope(col, pattern):
+    if _bulk:  # 11c supplies one literal schema, not a glob or a LIKE expression.
+        return F.col(col) == pattern
     return F.lit(True) if pattern in ("", "*") else F.col(col).like(pattern.replace("*", "%"))
 
 
 targets = (
     spark.table(manifest_fqn)
-    .where(F.col("state") == elig.STATE_CONVERTED)
-    .where(_like("catalog", CATALOG_FILTER))
-    .where(_like("schema", SCHEMA_FILTER))
+    .where(F.col("state").isin(sorted(lc._START["validate"])))
+    .where(_matches_scope("catalog", CATALOG_FILTER))
+    .where(_matches_scope("schema", SCHEMA_FILTER))
     .collect()
 )
+_names = [r["full_name"] for r in targets]
 print(f"CONVERTED tables to validate: {len(targets)}")
 
-# Latest convert snapshot per table (STARTED row carries the pre-convert snapshot).
-snap_by_table = {}
-for r in (
-    spark.table(audit_fqn)
-    .where((F.col("action") == audit.ACTION_CONVERT) & (F.col("phase") == audit.PHASE_STARTED))
-    .collect()
-):
-    d = r.asDict()
-    cur = snap_by_table.get(d["full_name"])
-    if cur is None or (d["created_at"] and cur["created_at"] and d["created_at"] > cur["created_at"]):
-        snap_by_table[d["full_name"]] = d
-
-# Conversion end_time per table (latest SUCCESS).
-end_by_table = {}
-for r in (
-    spark.table(audit_fqn)
-    .where((F.col("action") == audit.ACTION_CONVERT) & (F.col("phase") == audit.PHASE_SUCCESS))
-    .collect()
-):
-    d = r.asDict()
-    cur = end_by_table.get(d["full_name"])
-    if cur is None or (d["end_time"] and cur and d["end_time"] > cur):
-        end_by_table[d["full_name"]] = d["end_time"]
-
-# Streaming plan grouped per table.
-plan_by_table = {}
+# A missing plan, an incomplete producer publication or a missing restore ledger
+# is unknown, not an empty restart list. Read only the selected table identities.
+restart_obligations = {}
+_restore_groups = {}
 try:
-    for r in spark.table(streaming_plan_fqn).collect():
-        plan_by_table.setdefault(r["full_name"], []).append(r.asDict())
-except Exception as ex:  # noqa: BLE001
-    print(f"streaming_plan unavailable: {ex}")
+    _streams = pe.read_detail(spark, streaming_plan_fqn, st.STREAM_IDENTITY, _names)
+    _ledger = {name: [] for name in _names}
+    _ledger_frame = spark.table(ex.freeze_ledger_fqn(MANIFEST_CATALOG, MANIFEST_SCHEMA))
+    for _lr in ex.collect_ledger_rows(_ledger_frame.where(F.col("full_name").isin(_names))):
+        _ledger[_lr["full_name"]].append(_lr)  # Reject any out-of-scope result.
+        if _lr["operation_id"]:
+            _restore_groups.setdefault(_lr["operation_id"], []).append(_lr)
+    for r in targets:
+        _fn = r["full_name"]
+        restart_obligations[_fn] = ax.stream_restart_obligations(
+            r.asDict(), _streams.get(_fn, []), _ledger.get(_fn, []))
+except Exception as err:  # noqa: BLE001
+    print(f"Streaming restart evidence unavailable: {type(err).__name__}: {str(err)[:160]}")
 
 # COMMAND ----------
 
@@ -140,32 +150,39 @@ except Exception as ex:  # noqa: BLE001
 
 # COMMAND ----------
 
-def _streaming_restart_flags(full_name, conversion_end):
-    """Return list of True/False/None per streaming_plan row (restarted after end_time)."""
-    rows = plan_by_table.get(full_name, [])
-    if not rows or not CONFIRM_STREAMING or conversion_end is None:
-        return [None] * len(rows)
-    flags = []
+def _streaming_restart_flags(full_name, proof):
+    """Only the exact run/update recorded by a verified local restore can confirm a restart."""
+    pairs = restart_obligations.get(full_name)
+    if pairs is None:
+        return [None]
+    if not pairs or not CONFIRM_STREAMING or proof is None:
+        return [None] * len(pairs)
     try:
-        from databricks.sdk import WorkspaceClient
-        w = WorkspaceClient()
+        w = ex.workspace_client()
+        workspace_id = w.get_workspace_id()
     except Exception:
-        return [None] * len(rows)
-    for r in rows:
-        jid = r.get("job_or_pipeline_id")
-        started_after = None
-        try:
-            if r.get("type") == st.TYPE_DLT and jid:
-                updates = list(w.pipelines.list_pipeline_events(pipeline_id=str(jid), max_results=1))
-                started_after = bool(updates)  # presence of recent event; coarse
-            elif jid:
-                runs = list(w.jobs.list_runs(job_id=int(jid), limit=1))
-                if runs:
-                    start_ms = runs[0].start_time
-                    started_after = bool(start_ms and (start_ms / 1000) > conversion_end.timestamp())
-        except Exception:
-            started_after = None
-        flags.append(started_after)
+        return [None] * len(pairs)
+    flags = []
+    for stream, row in pairs:
+        flags.append(None)
+        if (not row or not row.get("restart_id")
+                or not wr.same_workspace(stream["actor_workspace_id"], workspace_id)):
+            continue
+        if stream["type"] == st.TYPE_DLT:
+            if not st.is_dlt_entity(stream["entity_type"]):
+                continue
+        elif not wr.local_job_id(dict(stream, entity_id=stream["job_or_pipeline_id"]), workspace_id):
+            continue
+        group = _restore_groups.get(row.get("operation_id"), [])
+        if any(not rs.matches_restore_cycle(r, proof) for r in group if r["full_name"] == full_name):
+            continue
+        original = ax.verified_local_restore(row, workspace_id, conversion_end=proof["end_time"], group=group)
+        if original is None:
+            continue
+        if wp.verify_restored(spark, w, group, original, policy=ex.POLICY_PREFER_PO,
+                              effective_po_enabled=False, restart_id=row["restart_id"],
+                              not_before=row["restore_started_at"]):
+            flags[-1] = True
     return flags
 
 # COMMAND ----------
@@ -175,14 +192,28 @@ def _streaming_restart_flags(full_name, conversion_end):
 
 # COMMAND ----------
 
+_control = spark, MANIFEST_CATALOG, MANIFEST_SCHEMA
+_receipt = receipts.begin(*_control, _execution, "validate", _child, _names, single=not _bulk)
+_tables = [r.asDict() for r in targets]
+_workspace = ex.workspace_client() if any(t["state"] == elig.STATE_CONVERTED for t in _tables) else None
+# Reject ambiguous history or a replaced UC object before taking any claims.
+_proofs = vd.read_validation_cycles(*_control, _workspace, _tables)
+op = lc.claim(*_control, targets, stage="validate", operator=OPERATOR)
+vd.record_validation_cycles(op, _proofs)
 all_rows = []
 state_updates = []
 
-for r in targets:
-    d = r.asDict()
+
+def _require_unchanged(tables):
+    current = vd.read_validation_cycles(*_control, _workspace, tables)
+    if current != {t["full_name"]: _proofs[t["full_name"]] for t in tables if t["full_name"] in _proofs}:
+        raise RuntimeError("Conversion changed during validation; inspect the retained claim")
+
+
+for d in _tables:
     full_name = d["full_name"]
     bt = mf.make_full_name(d["catalog"], d["schema"], d["table_name"])
-    snap = snap_by_table.get(full_name, {})
+    snap = _proofs.get(full_name, {})
     pre_version = snap.get("pre_convert_version")
     pre_files = snap.get("pre_convert_num_files")
     pre_size = snap.get("pre_convert_size_bytes")
@@ -211,18 +242,22 @@ for r in targets:
     results.append((6, "predictive_optimization", *vd.po_status(po_enabled)))
 
     # 7. Streaming restart confirmation
-    flags = _streaming_restart_flags(full_name, end_by_table.get(full_name))
-    results.append((7, "streaming_restart", *vd.streaming_restart_status(flags)))
+    flags = _streaming_restart_flags(full_name, _proofs.get(full_name))
+    restart = vd.streaming_restart_status(flags)
+    if None in flags:
+        restart = (vd.WARN, "UNKNOWN: inspect stream inventory, restore ledger and live runs before retrying.")
+    results.append((7, "streaming_restart", *restart))
 
     # 8. Compatibility Mode confirmation (if applicable)
-    if REFRESH_UNIFORM and d.get("needs_compatibility_mode"):
-        try:
-            spark.sql(f"REFRESH TABLE {bt} SYNC UNIFORM")
-        except Exception as ex:  # noqa: BLE001
-            print(f"  {full_name}: REFRESH SYNC UNIFORM failed: {str(ex)[:120]}")
     props = cur.get("properties") or {}
-    desc_ext = vd.describe_extended_map(spark, bt) if d.get("needs_compatibility_mode") else {}
-    last_refreshed = desc_ext.get("Last Refreshed Version") or desc_ext.get("Last Refreshed")
+    last_refreshed = None
+    if d.get("needs_compatibility_mode"):
+        if REFRESH_UNIFORM and full_name in _proofs:
+            _require_unchanged([d])
+            last_refreshed = cp.refresh_uniform(op, d)
+        else:
+            desc_ext = vd.describe_extended_map(spark, bt)
+            last_refreshed = desc_ext.get("Last Refreshed Version") or desc_ext.get("Last Refreshed")
     results.append((8, "compatibility_mode", *vd.compat_status(
         bool(d.get("needs_compatibility_mode")),
         props.get("delta.universalFormat.enabledFormats"),
@@ -230,7 +265,7 @@ for r in targets:
     )))
 
     new_state, validation_failed = vd.finalize_validation(
-        [{"status": s} for (_, _, s, _) in results]
+        [{"status": s} for (_, _, s, _) in results], d["state"]
     )
     state_updates.append({
         "full_name": full_name, "state": new_state,
@@ -254,30 +289,19 @@ print(f"Validated {len(targets)} tables -> {len(all_rows)} check rows")
 
 # COMMAND ----------
 
-if all_rows:
-    processed = {row["full_name"] for row in all_rows}
-    spark.createDataFrame([(fn,) for fn in processed], "full_name STRING").createOrReplaceTempView("_vr_processed")
-    def _write_validation():
-        spark.sql(f"DELETE FROM {validation_fqn} WHERE full_name IN (SELECT full_name FROM _vr_processed)")
-        # Explicit schema: a column can be all-NULL (e.g. detail when every check passes),
-        # which would break Spark type inference (CANNOT_DETERMINE_TYPE).
-        _v_schema = ", ".join(f"{n} {t}" for n, t in vd.VALIDATION_COLUMNS)
-        (
-            spark.createDataFrame(
-                [{c: r.get(c) for c in vd.VALIDATION_COLUMN_NAMES} for r in all_rows],
-                schema=_v_schema)
-            .write.mode("append").saveAsTable(validation_fqn)
-        )
-    cc.run_with_conflict_retry(_write_validation)
+_require_unchanged(_tables)
+if cp.publish(op, all_rows, state_updates) != len(targets):
+    raise RuntimeError("Incomplete validation publication; inspect the accepted checks.")
 
-if state_updates:
-    mf.merge_manifest_columns(
-        spark, MANIFEST_CATALOG, MANIFEST_SCHEMA, state_updates,
-        ["state", "validation_failed", "po_enabled", "updated_at"],
-    )
+# Seal only accepted checks, never a read of the mutable compatibility cache.
+_items = vd.receipt_items(op.operation_id, _proofs, all_rows, state_updates)
+_outcome = _receipt.complete(_items)
+if _outcome != receipts.combine(item["outcome"] for item in _items):
+    _outcome = "UNKNOWN"
 
 validated = sum(1 for s in state_updates if s["state"] == elig.STATE_VALIDATED)
-print(f"VALIDATED: {validated}   still CONVERTED (validation_failed): {len(state_updates) - validated}")
+failed = sum(1 for s in state_updates if s["validation_failed"])
+print(f"VALIDATED: {validated}   still CONVERTED (validation_failed): {failed}")
 
 # COMMAND ----------
 
@@ -286,7 +310,7 @@ print(f"VALIDATED: {validated}   still CONVERTED (validation_failed): {len(state
 
 # COMMAND ----------
 
-vr = spark.table(validation_fqn)
+vr = spark.createDataFrame(all_rows, schema=", ".join(f"{n} {t}" for n, t in vd.VALIDATION_COLUMNS))
 
 print("=== Overall outcome ===")
 vr.groupBy("overall_state").agg(F.countDistinct("full_name").alias("tables")).show(truncate=False)
@@ -305,11 +329,8 @@ print("=== Warnings (advisory) ===")
     .orderBy(F.desc("tables")).show(truncate=False)
 )
 
-# Pending = CONVERTED tables not yet validated this run.
-pending = (
-    spark.table(manifest_fqn).where(F.col("state") == elig.STATE_CONVERTED).count()
-)
-print(f"SIGN-OFF: validated={validated}  failed={len(state_updates) - validated}  pending(CONVERTED)={pending}")
+pending = sum(1 for s in state_updates if s["state"] == elig.STATE_CONVERTED)
+print(f"SIGN-OFF: validated={validated}  failed={failed}  pending(CONVERTED)={pending}")
 
 display(vr.orderBy("overall_state", "full_name", "check_num"))
 
@@ -322,9 +343,10 @@ display(vr.orderBy("overall_state", "full_name", "check_num"))
 # COMMAND ----------
 
 TM.finish(
-    tm.OUTCOME_OK if tm.size(state_updates) else tm.OUTCOME_NOOP,
+    {"SUCCEEDED": tm.OUTCOME_OK, "NO_OP": tm.OUTCOME_NOOP}.get(_outcome, tm.OUTCOME_FAILED),
     mode=tm.MODE_EXECUTE,
     selector="none",
     counts={"targets": tm.size(state_updates), "validated": validated,
-            "failed": (tm.size(state_updates) or 0) - validated, "pending": pending},
+            "failed": failed, "pending": pending},
 )
+job_outcome.require_complete(_outcome)

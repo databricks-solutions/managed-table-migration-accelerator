@@ -22,7 +22,9 @@ describe('parseStepJobAlias', () => {
   });
   it('parses every entry of the real conductor.py', () => {
     const map = backendStepJobAlias();
-    expect(Object.keys(map)).toHaveLength(11);
+    expect(Object.keys(map)).toHaveLength(10);
+    expect(map.convert).toBe('convert');
+    expect(map).not.toHaveProperty('resume'); // interrupted operations have no dispatch alias
     expect(map.optimize).toBe('enable_optimization');
   });
 });

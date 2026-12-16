@@ -17,11 +17,10 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Optional
 
-# Single source of truth for the window length (14) — shared with rollback.
-# ``_as_aware_utc`` is reused so age math is robust to tz-naive audit-log timestamps.
-from .convert import ROLLBACK_WINDOW_DAYS, _as_aware_utc
+from .recovery import ROLLBACK_WINDOW_DAYS, point_age_status
 
 CLEANUP_MIN_AGE_DAYS = ROLLBACK_WINDOW_DAYS
+_USE_CLOCK = object()
 
 
 # --------------------------------------------------------------------------- #
@@ -30,50 +29,24 @@ CLEANUP_MIN_AGE_DAYS = ROLLBACK_WINDOW_DAYS
 
 def cleanup_age_status(
     conversion_end,
-    now=None,
+    now=_USE_CLOCK,
     min_age_days: int = CLEANUP_MIN_AGE_DAYS,
 ) -> dict:
-    """Whether a converted table is old enough to VACUUM safely.
+    """Check one proven conversion instant; use recovery.age_permissions for bounds.
 
-    Returns {eligible, days_elapsed, reason}. Eligible only when we can PROVE the table is
-    at/past the rollback window. An unknown ``conversion_end`` is NOT eligible (fail safe).
+    Returns {eligible, days_elapsed, reason}. Equality never permits VACUUM.
     """
-    if conversion_end is None:
-        return {
-            "eligible": False,
-            "days_elapsed": None,
-            "reason": (
-                "No conversion end_time in audit log; cannot prove the 14-day window has "
-                "passed — refusing VACUUM."
-            ),
-        }
-    now = _as_aware_utc(now) or datetime.now(timezone.utc)
-    conversion_end = _as_aware_utc(conversion_end)
-    elapsed = (now - conversion_end).total_seconds() / 86400.0
-    if elapsed < 0:
-        elapsed = 0.0
-    if elapsed >= min_age_days:
-        return {
-            "eligible": True,
-            "days_elapsed": round(elapsed, 2),
-            "reason": f"{elapsed:.1f} day(s) since conversion (>= {min_age_days}) — past the rollback window.",
-        }
-    return {
-        "eligible": False,
-        "days_elapsed": round(elapsed, 2),
-        "reason": (
-            f"{elapsed:.1f} day(s) since conversion (< {min_age_days}) — INSIDE the rollback "
-            "window; VACUUM forbidden."
-        ),
-    }
+    if now is _USE_CLOCK:
+        now = datetime.now(timezone.utc)
+    return point_age_status(conversion_end, now, rollback=False, days=min_age_days)
 
 
 def assert_past_window(
     conversion_end,
-    now=None,
+    now=_USE_CLOCK,
     min_age_days: int = CLEANUP_MIN_AGE_DAYS,
 ) -> float:
-    """Hard guard: raise unless the table is at/past the window. Returns days_elapsed."""
+    """Hard guard: raise unless strictly past the window. Returns days_elapsed."""
     status = cleanup_age_status(conversion_end, now=now, min_age_days=min_age_days)
     if not status["eligible"]:
         raise ValueError(f"VACUUM age guard tripped: {status['reason']}")

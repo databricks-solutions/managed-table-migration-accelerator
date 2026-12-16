@@ -30,7 +30,7 @@ export interface WorkstreamStep {
   job?: string;
   /** True when the app can only act on lineage-attributed targets; you handle the rest. */
   attributedOnly?: boolean;
-  /** A short, engine-accurate sample of the statement/API the runbook emits. */
+  /** A short teaching example, not a live runbook instruction. */
   sample: string;
   detail: string;
 }
@@ -44,16 +44,13 @@ export interface WorkstreamTrack {
   what: string;
   /** Ordered pre→post; one step, or a PRE+POST bracket around convert. */
   steps: WorkstreamStep[];
-  /** True when the post-convert step must also be repeated after a rollback. */
+  /** True when the track highlights post-rollback verification. */
   repeatAfterRollback: boolean;
   youDo: string;
   liveLinks: { to: string; label: string }[];
 }
 
-/**
- * The ten real migration_actions kinds, mirroring `actions.ALL_KINDS`. Pinned by a test so
- * the academy can never silently drift from the engine's vocabulary again.
- */
+/** Teaching subset of migration_actions kinds, not the full live queue. */
 export const ACTION_KINDS = [
   'FREEZE_COMPACTION',
   'UNFREEZE_COMPACTION',

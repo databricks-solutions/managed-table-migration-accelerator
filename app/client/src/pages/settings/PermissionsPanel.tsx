@@ -10,7 +10,7 @@ import {
   Input,
   Spinner,
 } from '@databricks/appkit-ui/react';
-import { CircleCheck, CircleX, Copy, Download, RefreshCw, X } from 'lucide-react';
+import { CircleX, Copy, Download, RefreshCw, X } from 'lucide-react';
 import { Link } from 'react-router';
 import { SectionHeader } from '../../components/SectionHeader';
 import { PlanConfirmDialog } from '../../components/PlanConfirmDialog';
@@ -55,6 +55,7 @@ import {
   viewUrl,
 } from '../../lib/permissionsPanel.pure';
 import type { AppGrantsPlan, AuthoritySummary } from './useAppGrantsPlan';
+import { INSTALLER_COPY } from './installerCopy';
 import { ScopePicker } from './ScopePicker';
 import {
   type OboDiscoveryLite,
@@ -203,13 +204,20 @@ export function PermissionsPanel({ appPlan }: { appPlan: AppGrantsPlan }) {
           </Button>
         }
       />
-      <CardContent className="flex flex-col gap-6">
+      <CardContent className="flex flex-col gap-6 [overflow-wrap:anywhere]">
         {error ? (
           <Alert variant="destructive">
             <CircleX className="size-4" aria-hidden />
             <AlertTitle>Could not check permissions</AlertTitle>
-            <AlertDescription className="[overflow-wrap:anywhere]">{error}</AlertDescription>
+            <AlertDescription>
+              {error} A failed check does not prove a grant is missing.
+            </AlertDescription>
           </Alert>
+        ) : null}
+        {view && (error || busy) ? (
+          <p role="status" className="text-sm">
+            Showing the previous plan. Wait for a current check before approving any changes.
+          </p>
         ) : null}
         {!view && !error ? (
           <Alert>
@@ -219,8 +227,7 @@ export function PermissionsPanel({ appPlan }: { appPlan: AppGrantsPlan }) {
           </Alert>
         ) : null}
         {result ? (
-          <Alert>
-            <CircleCheck className="size-4" aria-hidden />
+          <Alert role="status">
             <AlertTitle>{result}</AlertTitle>
             {failures.length ? (
               <AlertDescription>
@@ -230,6 +237,14 @@ export function PermissionsPanel({ appPlan }: { appPlan: AppGrantsPlan }) {
               </AlertDescription>
             ) : null}
           </Alert>
+        ) : null}
+        {view ? (
+          <div className="flex flex-col gap-1 text-sm">
+            <p>Signed-in installer: <code>{view.who.user || 'not resolved'}</code></p>
+            <p className="text-xs text-muted-foreground">
+              Grant and Hand back use the installer’s own permissions. The app identity never grants or revokes.
+            </p>
+          </div>
         ) : null}
         {view ? (
           <PanelBody
@@ -284,8 +299,12 @@ function PanelBody({
     return (
       <div className="flex flex-col gap-4">
         <SectionHeader copy={SECTION_COPY.settings.permissionsFinish} variant="inline" />
-        <CommandBlock label="CLI" text={view.cli_command} />
+        <p className="text-sm">{INSTALLER_COPY.firstInstall}</p>
         {view.who.install_notebook ? <CommandBlock label="Notebook" text={view.who.install_notebook} /> : null}
+        <p className="text-xs text-muted-foreground">
+          The CLI command can apply grants. Verify the deployment and review the plan before running it.
+        </p>
+        <CommandBlock label="CLI" text={view.cli_command} />
         <RightsPart view={view} />
       </div>
     );
@@ -306,6 +325,16 @@ function PanelBody({
   }
   return (
     <div className="flex flex-col gap-6">
+      {view.estate_error || view.record_errors?.length ? (
+        <Alert variant="destructive">
+          <AlertTitle>Permission checks are incomplete</AlertTitle>
+          <AlertDescription>
+            <p>Check the installation records and scope with the deployment owner before making changes.</p>
+            {view.estate_error ? <p>{view.estate_error}</p> : null}
+            {view.record_errors?.map((message) => <p key={message}>{message}</p>)}
+          </AlertDescription>
+        </Alert>
+      ) : null}
       <RightsPart view={view} />
       <JobsPart view={view} />
       <ScopePart view={view} busy={busy} picker={picker} />
@@ -313,10 +342,10 @@ function PanelBody({
         view={view}
         convertRights={convertRights}
         onConvertRights={onConvertRights}
-        onHandBack={onHandBack}
         authority={authority}
       />
       <PlanPart view={view} busy={busy} onGrant={onGrant} />
+      <HandBackPart view={view} onHandBack={onHandBack} />
     </div>
   );
 }
@@ -333,6 +362,15 @@ function RightsPart({ view }: { view: PermissionsView }) {
   return (
     <section className="flex flex-col gap-2">
       <SectionHeader copy={SECTION_COPY.settings.permissionsRights} variant="inline" />
+      {view.rights.can_install === false ? (
+        <Alert variant="destructive">
+          <AlertTitle>Installation blocked</AlertTitle>
+          <AlertDescription>
+            Resolve the checks below with the deployment owner. If the job identity changed,
+            do not grant access to a second identity.
+          </AlertDescription>
+        </Alert>
+      ) : null}
       <div className="flex flex-wrap items-center gap-2 text-sm">
         <span>{cov.headline}</span>
         {cov.uncovered.length ? (
@@ -379,11 +417,14 @@ function JobsPart({ view }: { view: PermissionsView }) {
       />
       <div className="flex flex-wrap items-center gap-2 text-sm">
         <span className="font-mono">{identityLabel(view.who.jobs_identity)}</span>
-        <span className="text-muted-foreground">· all {view.who.job_count} jobs the app knows</span>
+        <span className="text-muted-foreground">· {view.who.job_count} jobs visible to the app</span>
         <Button variant="outline" size="sm" onClick={() => setOpen((o) => !o)}>
           {LABEL_COPY.changeIdentity}
         </Button>
       </div>
+      <p className="text-xs text-muted-foreground">
+        Jobs use this identity when they run. Changing it requires a separate deployment.
+      </p>
       {held ? <p className="text-xs text-muted-foreground">{held}</p> : null}
       {open ? <CommandBlock label="CLI" text={change} /> : null}
     </section>
@@ -423,12 +464,16 @@ function ScopePart({ view, busy, picker }: { view: PermissionsView; busy: boolea
           </Button>
         }
       />
+      <p className="text-sm">
+        Blank <code>scopes</code> keeps stored scopes. With none stored, it includes all grantable
+        scopes with visible external tables. Start by reviewing access to one small, named schema.
+      </p>
       {rows.length ? (
         <ul className="flex flex-col gap-1 text-sm">
           {rows.map((r) => (
             <li key={r.scope} className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
               <span className="min-w-40 font-mono">{r.scope}</span>
-              {!r.stored ? (
+              {r.stored ? <Badge variant="outline" className="text-[10px]">stored</Badge> : (
                 <span className="inline-flex items-center gap-1">
                   <Badge variant="outline" className="text-[10px]">new</Badge>
                   <button
@@ -442,7 +487,7 @@ function ScopePart({ view, busy, picker }: { view: PermissionsView; busy: boolea
                     <X className="size-3" aria-hidden />
                   </button>
                 </span>
-              ) : null}
+              )}
               {GRANT_SETS.filter((s) => s !== 'Control').map((s) => (
                 <span key={s} className={r.sets[s] === 'missing' ? 'text-destructive' : 'text-muted-foreground'}>
                   {s} {SET_MARK[r.sets[s]]}
@@ -453,20 +498,21 @@ function ScopePart({ view, busy, picker }: { view: PermissionsView; busy: boolea
         </ul>
       ) : (
         <p className="text-sm text-muted-foreground">
-          Nothing to add: you can grant on no catalog or schema with external tables. Ask an owner below, or type one.
+          No scopes listed. Check visibility with the owner or enter a catalog or schema.
         </p>
       )}
       {view.scope_note ? <p className="text-xs text-muted-foreground">{view.scope_note}</p> : null}
       <p className="text-xs text-muted-foreground">
-        Which tables convert: see{' '}
+        Use assessment filters to narrow discovery. The shared plan can still include other schemas.
+        Review one pilot group in{' '}
         <Link to="/waves" className="underline">
           Waves
         </Link>
-        .
+        . Only a separate conversion review sets the conversion target.
       </p>
       {view.catalog_types_error && view.scopes_from === SCOPES_FROM_ALL ? (
         <p className="text-xs text-muted-foreground">
-          Could not read catalog types, so only system, hive_metastore and samples are left out.
+          Could not read catalog types. Only name exclusions apply. Check the proposed scopes before granting.
         </p>
       ) : null}
       {open ? (
@@ -506,23 +552,20 @@ function ConvertPart({
   view,
   convertRights,
   onConvertRights,
-  onHandBack,
   authority,
 }: {
   view: PermissionsView;
   convertRights: string;
   onConvertRights: (v: string) => void;
-  onHandBack: () => Promise<string | null>;
   authority: AppGrantsPlan;
 }) {
   const holders = convertHolders(view);
   const allAtOnce = convertRights === CONVERT_ALL_AT_ONCE;
-  const { revokes, refused } = view.handback;
   return (
     <section className="flex flex-col gap-2">
       <SectionHeader copy={SECTION_COPY.settings.permissionsConvert} variant="inline" />
       <div className="flex flex-wrap items-center gap-2 text-sm">
-        <span>{allAtOnce ? 'All at once · handed back at the end' : 'Per wave · granted before each wave converts'}</span>
+        <span>{allAtOnce ? 'All at once · installer must review and hand back separately' : 'Per wave · review permissions before each conversion'}</span>
         <Button variant="outline" size="sm" onClick={() => onConvertRights(allAtOnce ? CONVERT_PER_WAVE : CONVERT_ALL_AT_ONCE)}>
           {allAtOnce ? 'Switch to per wave' : 'Switch to all at once'}
         </Button>
@@ -532,9 +575,34 @@ function ConvertPart({
           The jobs hold MANAGE on <span className="font-mono text-foreground">{holders.join(', ')}</span>.
         </p>
       ) : null}
+      <ConvertSummary summary={authority.plan?.authority_summary ?? null} loaded={authority.plan !== null} />
+    </section>
+  );
+}
+
+function HandBackPart({ view, onHandBack }: { view: PermissionsView; onHandBack: () => Promise<string | null> }) {
+  const { revokes, refused, waiting } = view.handback;
+  return (
+    <section className="flex flex-col gap-2 border-t border-border pt-4 text-sm">
+      <SectionHeader copy={INSTALLER_COPY.handback} variant="inline" />
+      {view.record_errors?.length ? (
+        <p className="text-destructive">Hand-back not verified. Check the installation records first.</p>
+      ) : null}
+      <p className="text-xs text-muted-foreground">
+        Each shared grant needs a complete, nonempty scope with no active operations.
+        Every covered table must be cleaned or rolled back. The server rechecks before removal.
+      </p>
       {revokes.length ? (
-        <div className="flex flex-wrap items-center gap-2 text-sm">
-          <span>{revokes.length} ready to hand back.</span>
+        <div className="flex flex-col items-start gap-2">
+          <p>For review: {revokes.length} · Hand-back plan <code>{view.handback.plan_id}</code></p>
+          <p className="text-xs text-muted-foreground">The permission picker does not narrow this list.</p>
+          <ul>
+            {revokes.map((r) => (
+              <li key={r.ledger_key}>
+                <code>{r.privilege}</code> on <code>{r.securable_type} {r.securable}</code> from <code>{r.grantee}</code>
+              </li>
+            ))}
+          </ul>
           <PlanConfirmDialog
             copy={DIALOG_COPY.handBackRights}
             statements={revokes.map((r) => `${r.statement};`)}
@@ -544,18 +612,19 @@ function ConvertPart({
             onConfirm={onHandBack}
           />
         </div>
-      ) : null}
-      {!revokes.length && view.handback.waiting?.length ? (
-        <p className="text-xs text-muted-foreground">
-          Hand back opens once every table there is cleaned or rolled back.
-        </p>
+      ) : (
+        <p>No revocations listed. This does not confirm readiness.</p>
+      )}
+      {waiting?.length ? (
+        <p>Waiting: <code>{waiting.join(', ')}</code></p>
       ) : null}
       {refused.length ? (
-        <ul className="flex flex-col gap-1 text-xs text-muted-foreground">
-          {refused.map((r) => <li key={r.ledger_key}>{r.securable} stays. {r.reason}</li>)}
+        <ul className="flex flex-col gap-1">
+          {refused.map((r) => (
+            <li key={r.ledger_key}>Refused: <code>{r.securable}</code> · <code>{r.grantee}</code>. {r.reason}</li>
+          ))}
         </ul>
       ) : null}
-      <ConvertSummary summary={authority.plan?.authority_summary ?? null} loaded={authority.plan !== null} />
     </section>
   );
 }
@@ -568,19 +637,19 @@ function ConvertSummary({ summary: a, loaded }: { summary: AuthoritySummary | nu
     return (
       <div className="flex flex-col items-start gap-2">
         <p className="text-xs text-muted-foreground">
-          No tables profiled yet. Run the profiler to list them and check convert permission.
+          No profiled tables listed. Check the assessment scope before running the profiler.
         </p>
         <JobTriggerDialog alias="profiler" {...dialogProps(DIALOG_COPY.runProfiler)} triggerVariant="outline" triggerSize="sm" />
       </div>
     );
   }
   if (show === 'all_done') {
-    return <p className="text-xs text-muted-foreground">No tables left to convert. Every profiled table is converted or dropped.</p>;
+    return <p className="text-xs text-muted-foreground">No conversion targets listed in this permission summary. Check outstanding work on Migration.</p>;
   }
   if (show === 'all_authorized' && a) {
     return (
       <p className="text-xs text-muted-foreground">
-        All {a.total} table{a.total === 1 ? '' : 's'} still to convert are authorized for{' '}
+        Stored checks show authorization for all {a.total} remaining table{a.total === 1 ? '' : 's'} for{' '}
         {a.actor ? <span className="font-mono">{a.actor}</span> : 'the convert identity'}.
       </p>
     );
@@ -609,7 +678,7 @@ function ConvertSummary({ summary: a, loaded }: { summary: AuthoritySummary | nu
             'are not yet authorized for the convert identity'
           )}
           : Authorize can grant {a.self_authorizable}, {a.needs_grant} need a grant from someone else,{' '}
-          {a.unknown + a.not_checked} are not checked yet. See the{' '}
+          {a.unknown + a.not_checked} are unknown or not checked yet. See the{' '}
           <Link to="/workstreams/ownership" className="underline">
             Convert permission workstream
           </Link>
@@ -638,8 +707,13 @@ function PlanPart({ view, busy, onGrant }: { view: PermissionsView; busy: boolea
       <SectionHeader
         copy={SECTION_COPY.settings.permissionsPlan}
         variant="inline"
-        title={planHeading(missing.length, unchecked.length)}
+        title={view.lines.length ? planHeading(missing.length, unchecked.length) : INSTALLER_COPY.noChecks}
+        subtitle={view.rights.can_install === false ? INSTALLER_COPY.planBlocked : INSTALLER_COPY.planReview}
       />
+      <p className="text-xs text-muted-foreground">
+        Grant plan <code>{view.plan_id}</code>. Grant requires the same plan ID you previewed.
+        After a grant, the server checks Unity Catalog access again with <code>SHOW GRANTS</code>.
+      </p>
       {person ? <p className="text-sm text-muted-foreground">{person}</p> : null}
       {view.wave?.error ? (
         <Alert variant="destructive">
@@ -650,9 +724,19 @@ function PlanPart({ view, busy, onGrant }: { view: PermissionsView; busy: boolea
       {unchecked.length ? (
         <div className="flex flex-col gap-2 rounded-md border border-border p-3">
           <SectionHeader copy={SECTION_COPY.settings.permissionsUnchecked} variant="inline" />
+          <p className="text-sm">
+            Unverified access is not evidence of missing access. Use the dry-run check before approving
+            any unchecked statement. Do not repeat a grant to test access.
+          </p>
           <PlanLines lines={unchecked} known={false} />
           <CommandBlock label="CLI check" text={view.check_command} />
         </div>
+      ) : null}
+      {request ? (
+        <details className="text-sm">
+          <summary className="cursor-pointer">{INSTALLER_COPY.request}</summary>
+          <pre className="mt-2 rounded-md border border-border p-3 text-xs whitespace-pre-wrap [overflow-wrap:anywhere]">{request}</pre>
+        </details>
       ) : null}
       {pending.length ? (
         <div className="flex flex-wrap gap-2">
@@ -666,7 +750,10 @@ function PlanPart({ view, busy, onGrant }: { view: PermissionsView; busy: boolea
             onConfirm={onGrant}
           >
             {mine.some((l) => l.set === 'Change') ? (
-              <p className="text-muted-foreground">MANAGE lets the jobs convert these schemas. It is handed back at the end.</p>
+              <p className="text-muted-foreground">
+                MANAGE lets the jobs grant permissions. Ownership stays unchanged. Conversion requires
+                additional privileges. The installer must approve hand-back separately.
+              </p>
             ) : null}
           </PlanConfirmDialog>
           <Button variant="outline" size="sm" className="gap-1.5" onClick={() => downloadText(planSql(view), `migration-grant-plan-${view.plan_id}.sql`)}>
@@ -688,9 +775,6 @@ function PlanPart({ view, busy, onGrant }: { view: PermissionsView; busy: boolea
           ) : null}
         </div>
       ) : null}
-      <p className="text-xs text-muted-foreground">
-        Plan <span className="font-mono">{view.plan_id}</span>. The same plan from the notebook or the CLI has the same fingerprint.
-      </p>
     </section>
   );
 }
@@ -720,7 +804,7 @@ function CommandBlock({ label, text }: { label: string; text: string }) {
     <div className="flex items-start gap-2">
       <span className="mt-1.5 w-16 shrink-0 text-xs text-muted-foreground">{label}</span>
       <pre className="flex-1 overflow-auto rounded-md border border-border bg-muted/40 p-2 font-mono text-xs whitespace-pre-wrap [overflow-wrap:anywhere]">{text}</pre>
-      <Button variant="outline" size="sm" onClick={() => void navigator.clipboard.writeText(text)}>
+      <Button variant="outline" size="sm" aria-label={`Copy ${label}`} onClick={() => void navigator.clipboard.writeText(text)}>
         <Copy className="size-3.5" aria-hidden />
       </Button>
     </div>

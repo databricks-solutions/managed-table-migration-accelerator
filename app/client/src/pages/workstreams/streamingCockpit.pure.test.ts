@@ -1,132 +1,81 @@
-import { describe, expect, it } from 'vitest';
-import {
-  deriveStreamingStages,
-  type StreamingStageInput,
-} from './streamingCockpit.pure';
+import { readFileSync } from 'node:fs';
+import { expect, it } from 'vitest';
+import { streamingWorkloads } from './streamingCockpit.pure';
 
-/** A wave with nothing done yet: total members, no readiness, not frozen, no lease owed. */
-function fresh(overrides: Partial<StreamingStageInput> = {}): StreamingStageInput {
-  return {
-    total: 3,
-    dryRunOk: 0,
-    converting: 0,
-    converted: 0,
-    validated: 0,
-    freezeHeld: false,
-    leaseOwed: 0,
-    leasePending: 0,
-    unfrozen: false,
-    ...overrides,
-  };
-}
+const cases = JSON.parse(readFileSync(
+  new URL('../../../../../backend/src/tests/fixtures/hardening_cases.json', import.meta.url), 'utf8',
+)) as { id: string; decision: string; inputs: {
+  status: string; dry_run: boolean; schemas: string[];
+  ledger: { catalog: string; schema: string; scope: string; status: string; dry_run: boolean; ledger_key: string };
+  writers: { entity_id: string }[];
+} }[];
+const fixture = (id: string) => cases.find((row) => row.id === id)!;
+const member = { catalog: 'c', schema: 'a', full_name: 'c.a.t' };
+const table = { ...member, scope: 'TABLE', target_kind: 'JOB', target_id: '42' };
+const open = { ...table, plan_run_id: null, wave_id: null, phase: 'PRE_CONVERT', action_kind: 'RESTART_STREAM' };
+const stop = { ...table, plan_run_id: null, wave_id: null, op_kind: 'STOP_STREAM_JOB', ledger_key: 'STOP_STREAM_JOB|c.a.t|42' };
 
-const idsOf = (i: StreamingStageInput) => deriveStreamingStages(i).stages.map((s) => s.id);
-const statusOf = (i: StreamingStageInput, id: string) =>
-  deriveStreamingStages(i).stages.find((s) => s.id === id)?.status;
-
-describe('deriveStreamingStages — stage sequence', () => {
-  it('omits the lease stage when no lease is owed', () => {
-    expect(idsOf(fresh())).toEqual(['dry_run', 'freeze', 'convert', 'unfreeze']);
-  });
-
-  it('inserts the lease stage between freeze and convert when a lease is owed', () => {
-    expect(idsOf(fresh({ leaseOwed: 2, leasePending: 2 }))).toEqual([
-      'dry_run',
-      'freeze',
-      'lease',
-      'convert',
-      'unfreeze',
-    ]);
-  });
+it('joins by current full name even with null or previous pins, never ordinal or phase', () => {
+  const old = { ...open, plan_run_id: 'old', wave_id: 'before', action_kind: 'STOP_STREAM' };
+  const unrelated = { ...open, full_name: 'c.a.other', plan_run_id: 'old', wave_id: 'w1' };
+  const actions = [open, old, unrelated, { ...open, action_kind: 'ENABLE_COMPAT' }];
+  expect(streamingWorkloads([member], [], actions, [])?.actions).toEqual([open, old]);
+  expect(streamingWorkloads([], [], actions, [])).toBeNull();
+  expect(streamingWorkloads([member], [], [{ ...open, schema: 'wrong' }], [])).toBeNull();
 });
 
-describe('deriveStreamingStages — current stage', () => {
-  it('a fresh wave has Dry-run active, the rest pending', () => {
-    const { stages, currentStage } = deriveStreamingStages(fresh());
-    expect(currentStage).toBe('dry_run');
-    expect(stages.map((s) => s.status)).toEqual(['active', 'pending', 'pending', 'pending']);
-  });
-
-  it('after dry-run (members DRY_RUN_OK) Freeze is active', () => {
-    const i = fresh({ dryRunOk: 3 });
-    expect(statusOf(i, 'dry_run')).toBe('done');
-    expect(statusOf(i, 'freeze')).toBe('active');
-    expect(deriveStreamingStages(i).currentStage).toBe('freeze');
-  });
-
-  it('once the freeze coverage holds (no lease owed) Convert is active', () => {
-    const i = fresh({ dryRunOk: 3, freezeHeld: true });
-    expect(statusOf(i, 'freeze')).toBe('done');
-    expect(statusOf(i, 'convert')).toBe('active');
-  });
-
-  it('a frozen wave owing an un-leased table shows Lease active before Convert', () => {
-    const i = fresh({ dryRunOk: 3, freezeHeld: true, leaseOwed: 2, leasePending: 1 });
-    expect(statusOf(i, 'freeze')).toBe('done');
-    expect(statusOf(i, 'lease')).toBe('active');
-    expect(statusOf(i, 'convert')).toBe('pending');
-    expect(deriveStreamingStages(i).currentStage).toBe('lease');
-  });
-
-  it('a frozen wave with the lease fully applied shows Convert active', () => {
-    const i = fresh({ dryRunOk: 3, freezeHeld: true, leaseOwed: 2, leasePending: 0 });
-    expect(statusOf(i, 'lease')).toBe('done');
-    expect(statusOf(i, 'convert')).toBe('active');
-  });
-
-  it('a wave mid-convert (converting > 0) shows Convert active', () => {
-    const i = fresh({ dryRunOk: 1, converting: 2, freezeHeld: true });
-    expect(statusOf(i, 'convert')).toBe('active');
-  });
-
-  it('a fully-converted, not-yet-restarted wave shows Unfreeze active', () => {
-    const i = fresh({ converted: 3, freezeHeld: true, unfrozen: false });
-    expect(statusOf(i, 'convert')).toBe('done');
-    expect(statusOf(i, 'unfreeze')).toBe('active');
-    expect(deriveStreamingStages(i).currentStage).toBe('unfreeze');
-  });
-
-  it('an externally-converted streaming wave shows Convert done, Unfreeze owed', () => {
-    // streaming_waves now counts CONVERTED_EXTERNAL toward `converted`, so Convert completes.
-    // But an out-of-band convert has no freeze ledger, so `unfrozen` stays false and the
-    // RESTART_STREAM advisory keeps Unfreeze as the active/owed step — streams still need restart.
-    const i = fresh({ converted: 3, freezeHeld: false, unfrozen: false });
-    expect(statusOf(i, 'convert')).toBe('done');
-    expect(statusOf(i, 'unfreeze')).toBe('active');
-    expect(deriveStreamingStages(i).currentStage).toBe('unfreeze');
-  });
-
-  it('a converted-and-restarted wave has every stage done and no current stage', () => {
-    const i = fresh({ converted: 1, validated: 2, freezeHeld: false, unfrozen: true });
-    const { stages, currentStage } = deriveStreamingStages(i);
-    expect(stages.every((s) => s.status === 'done')).toBe(true);
-    expect(currentStage).toBeNull();
-  });
+it('W02 keeps uncertain effects visible, including pending restore, failures and legacy records', () => {
+  const { decision, inputs } = fixture('W02');
+  expect(decision).toBe('PENDING');
+  const rows = [inputs.status, 'RESTORE_PENDING', 'FAILED', 'LEGACY_FROZEN', 'UNFROZEN', 'FROZEN']
+    .map((status) => ({ ...stop, dry_run: inputs.dry_run, status }));
+  const samples = [...rows, { ...stop, status: 'FROZEN', dry_run: true },
+    { ...stop, status: 'PLANNED', dry_run: true }, { ...stop, status: 'FROZEN', dry_run: null }];
+  expect(samples.map((row) => streamingWorkloads([member], [], [], [row])?.ledger[0].display)).toEqual([
+    'pause-pending', 'restore-pending', 'inspect-failure', 'inspect-legacy', 'unknown',
+    'pause-recorded', 'unknown', 'preview', 'unknown',
+  ]);
 });
 
-describe('deriveStreamingStages — monotonic completion (later progress implies earlier done)', () => {
-  it('treats freeze/dry-run as done once convert has started, even if coverage was since released', () => {
-    // Unfreeze released the coverage (freezeHeld=false) but the wave is mid/post-convert:
-    // earlier stages must not regress to "pending".
-    const i = fresh({ converted: 2, converting: 1, freezeHeld: false, unfrozen: false });
-    expect(statusOf(i, 'dry_run')).toBe('done');
-    expect(statusOf(i, 'freeze')).toBe('done');
-    expect(statusOf(i, 'convert')).toBe('active'); // one still converting
-  });
-
-  it('treats an owed lease as done once convert has started', () => {
-    const i = fresh({ converted: 3, leaseOwed: 2, leasePending: 2, freezeHeld: false, unfrozen: false });
-    expect(statusOf(i, 'lease')).toBe('done');
-    expect(statusOf(i, 'convert')).toBe('done');
-    expect(statusOf(i, 'unfreeze')).toBe('active');
-  });
+it('does not present contradictory identities or duplicate keys as recorded pauses', () => {
+  const record = { ...stop, status: 'FROZEN', dry_run: false };
+  const result = streamingWorkloads([member], [], [], [record, record]);
+  expect(result?.ledger.map((r) => r.display)).toEqual(['unknown', 'unknown']);
+  expect(streamingWorkloads([member], [], [], [{ ...record, ledger_key: 'wrong' }])?.ledger[0].display).toBe('unknown');
 });
 
-describe('deriveStreamingStages — convert basis', () => {
-  it('reports converted count out of total on the convert stage', () => {
-    const s = deriveStreamingStages(fresh({ converted: 1, validated: 1 })).stages.find(
-      (x) => x.id === 'convert',
-    );
-    expect(s?.basis).toBe('converted 2/3');
-  });
+it('W03 intersects schema actions and PO records with each member schema, never the whole catalog', () => {
+  const { decision, inputs } = fixture('W03');
+  expect(decision).toBe('REFUSED');
+  const members = inputs.schemas.map((schema) => ({ ...member, schema, full_name: `c.${schema}.t` }));
+  const po = { ...inputs.ledger, full_name: null, plan_run_id: null, wave_id: null };
+  const ledger = [po, { ...po, schema: 'other' }, { ...po, catalog: 'other' }];
+  const actions = [...ledger, { ...po, schema: 'b' }].map((row) => ({ ...row, action_kind: 'UNFREEZE_COMPACTION' }));
+  const result = streamingWorkloads(members, [], actions, ledger);
+  expect(result?.actions.map((row) => row.schema)).toEqual(['a', 'b']);
+  expect(result?.ledger.map((row) => row.schema)).toEqual(['a']);
+});
+
+it('W04 preserves separate writer, maintenance, stream and pipeline obligations with a shared ID', () => {
+  const { decision, inputs } = fixture('W04');
+  expect(decision).toBe('SERIAL');
+  const id = inputs.writers[0].entity_id;
+  const actions = ['FREEZE_COMPACTION', 'STOP_WRITER_JOB', 'RESTART_WRITER_JOB', 'RESTART_STREAM']
+    .map((action_kind) => ({ ...open, action_kind, target_id: id }));
+  const ledger = ['PAUSE_JOB', 'PAUSE_WRITER_JOB', 'STOP_STREAM_JOB', 'STOP_PIPELINE']
+    .map((op_kind) => ({ ...stop, target_id: id, target_kind: op_kind === 'STOP_PIPELINE' ? 'PIPELINE' : 'JOB',
+      op_kind, ledger_key: `${op_kind}|c.a.t|${id}`, status: 'FROZEN', dry_run: false, prior_pause_status: 'PAUSED' }));
+  const result = streamingWorkloads([member], [], actions, ledger);
+  expect(result?.actions).toEqual(actions);
+  expect(result?.ledger).toEqual(ledger.map((row) => ({ ...row, display: 'pause-recorded' })));
+});
+
+it('keeps unidentified readers and writers separate from identified records on current tables', () => {
+  const stream = { full_name: member.full_name, type: 'DLT', role: 'READ', job_or_pipeline_id: 'p' };
+  const rows = [stream, { ...stream, job_or_pipeline_id: null }, { ...stream, role: 'WRITE', type: 'UNKNOWN' },
+    { ...stream, job_or_pipeline_id: '  ' }, { ...stream, full_name: 'c.a.unrelated' }];
+  const result = streamingWorkloads([member], rows, [], []);
+  expect(result?.streams.map((row) => [row.role, row.manual])).toEqual([
+    ['READ', false], ['READ', true], ['WRITE', true], ['READ', true],
+  ]);
 });

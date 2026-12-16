@@ -3,11 +3,10 @@
  * academy module. Pure and deterministic (no React, no I/O) so the CLI-string assembly and its
  * validation are unit-tested and the component just renders state.
  *
- * Everything here is pinned to the invoke contract in backend/docs/contracts/jobs.md: the 17
- * operator jobs, their run-now selectors/gates, and the selector rules the converter enforces.
- * The builder TEACHES the exact `databricks bundle run …` command — it never executes anything.
+ * Only preparation and preview examples are copyable. A historical or current review
+ * cannot be reconstructed here. These examples are not live next-step commands.
  */
-import { OPEN_APIS_REASON } from '../../lib/compatOpenApis.pure';
+import { HOW_HELP, HOW_HINTS, HOW_LABELS } from './howCopy';
 
 export type Target = 'dev' | 'e2e' | 'prod';
 export const TARGETS: Target[] = ['dev', 'e2e', 'prod'];
@@ -40,13 +39,20 @@ export interface Stage {
   bundleKey: string;
   label: string;
   phase: Phase;
-  /** Whether the stage can mutate customer resources (at all — some only when confirm_execute). */
+  /** Whether the stage can change customer resources, even though examples cannot. */
   mutates: boolean;
+  review?: 'convert' | 'rollback' | 'cleanup';
   purpose: string;
   runtime?: string;
   note?: string;
   fields: StageField[];
 }
+
+const PREVIEW_SCOPE: StageField[] = [
+  { key: 'target_schema', label: 'Target schema', kind: 'text', placeholder: 'catalog.schema' },
+  { key: 'plan_run_id', label: 'Plan run ID', kind: 'text' },
+  { key: 'wave_id', label: 'Wave ID', kind: 'text', placeholder: 'wave_03' },
+];
 
 /** The defer/reopen params job_08_reshare and job_08b_enable_compat share (jobs.md §13–14). */
 const FINISH_ACTION_FIELDS: StageField[] = [
@@ -55,16 +61,15 @@ const FINISH_ACTION_FIELDS: StageField[] = [
     label: 'Finish action',
     kind: 'enum',
     options: ['', 'run', 'defer', 'reopen'],
-    help: 'Blank = run. defer / reopen change the action status only; nothing is re-shared or altered.',
+    help: HOW_HINTS.finish,
   },
   { key: 'defer_reason', label: 'Defer reason', kind: 'text', placeholder: 'required for defer' },
   { key: 'action_keys', label: 'Action key', kind: 'text', placeholder: 'one action_key (blank = whole scope)' },
 ];
 
 /**
- * The 17 operator-facing bundle jobs (job_99_setup is install-time and the two E2E seeders are
- * excluded on purpose — they must never appear as an operator command). Fields are the run-now
- * params from jobs.md; deploy-fixed params (manifest_catalog/schema, parallelism) are omitted.
+ * Teaching subset of jobs.md. Deployment parameters, seed jobs and execution approvals
+ * are deliberately absent.
  */
 export const STAGES: Stage[] = [
   {
@@ -72,9 +77,10 @@ export const STAGES: Stage[] = [
     label: 'Profiler',
     phase: 'discover',
     mutates: false,
-    purpose: 'Discover EXTERNAL tables, assess eligibility, bootstrap the control plane.',
+    purpose: 'Discover external tables and assess eligibility. Check existing results before scanning again.',
+    note: HOW_HELP.assessment,
     fields: [
-      { key: 'force_rescan', label: 'Force rescan', kind: 'bool', help: 'Ignore the history_scanned_at resume marker.' },
+      { key: 'force_rescan', label: 'Force rescan', kind: 'bool', help: HOW_HINTS.force },
       { key: 'catalog_filter', label: 'Catalog filter', kind: 'text', placeholder: '*' },
       { key: 'schema_filter', label: 'Schema filter', kind: 'text', placeholder: '*' },
     ],
@@ -84,10 +90,10 @@ export const STAGES: Stage[] = [
     label: 'Source scan',
     phase: 'discover',
     mutates: false,
-    purpose: 'Optional: scan notebook/job source for path-based access literals.',
+    purpose: HOW_HELP.path,
     fields: [
-      { key: 'scan_source', label: 'Scan source', kind: 'bool', help: 'Off by default; the primary on/off toggle.' },
-      { key: 'scan_mode', label: 'Scan mode', kind: 'enum', options: ['targeted_jobs', 'broad'] },
+      { key: 'scan_source', label: 'Scan source', kind: 'bool', help: HOW_HINTS.source },
+      { key: 'scan_mode', label: 'Scan mode', kind: 'enum', options: ['', 'targeted_jobs', 'broad'] },
     ],
   },
   {
@@ -95,22 +101,23 @@ export const STAGES: Stage[] = [
     label: 'Wave planner',
     phase: 'plan',
     mutates: false,
-    purpose: 'Assign eligible tables to capped, ordered waves and stamp a fresh plan_run_id.',
-    note: 'Fails closed if any table is CONVERTING (would strand an in-flight wave).',
+    purpose: 'Replace the current plan for everyone. Group eligible tables into ordered waves with a new plan ID.',
+    note: HOW_HINTS.planning,
     fields: [
       { key: 'pilot_schema', label: 'Pilot schema', kind: 'text', placeholder: 'catalog.schema (blank = densest)' },
       { key: 'pilot_max_tables', label: 'Pilot cap', kind: 'text', placeholder: '15' },
       { key: 'wave_max_tables', label: 'Wave max tables', kind: 'text', placeholder: '300' },
       { key: 'wave_max_tb', label: 'Wave max TB', kind: 'text', placeholder: '25 (<=0 disables)' },
-      { key: 'wave_grain', label: 'Wave grain', kind: 'enum', options: ['catalog_schema', 'catalog'] },
+      { key: 'wave_grain', label: 'Wave grain', kind: 'enum', options: ['', 'catalog_schema', 'catalog'] },
     ],
   },
   {
     bundleKey: 'job_03_dry_run',
-    label: 'Dry-run',
+    label: HOW_LABELS.prepare,
     phase: 'prepare',
     mutates: false,
-    purpose: 'Run the 15 pre-flight checks; move tables to DRY_RUN_OK or BLOCKED.',
+    purpose: 'Check tables matching the filters and update migration records. A pass does not approve conversion.',
+    note: HOW_HINTS.filters,
     fields: [
       { key: 'catalog_filter', label: 'Catalog filter', kind: 'text', placeholder: '*' },
       { key: 'schema_filter', label: 'Schema filter', kind: 'text', placeholder: '*' },
@@ -123,68 +130,46 @@ export const STAGES: Stage[] = [
     phase: 'prepare',
     mutates: false,
     purpose: 'Optional: re-scan compaction actors and refresh the scoped action queue.',
-    note: 'Prefer an exact target_schema immediately before converting it.',
+    note: HOW_HINTS.maintenance,
     fields: [
       { key: 'target_schema', label: 'Target schema', kind: 'text', placeholder: 'catalog.schema' },
     ],
   },
   {
     bundleKey: 'job_03c_freeze',
-    label: 'Freeze',
+    label: HOW_LABELS.freeze,
     phase: 'prepare',
     mutates: true,
-    purpose: 'Pause attributed compaction and stop attributed streams; record exact prior state.',
-    note: 'Dry-run unless confirm_execute=true. Needs plan+wave or target_schema.',
-    fields: [
-      { key: 'target_schema', label: 'Target schema', kind: 'text', placeholder: 'catalog.schema' },
-      { key: 'plan_run_id', label: 'Plan run id', kind: 'text', placeholder: '<uuid>' },
-      { key: 'wave_id', label: 'Wave id', kind: 'text', placeholder: 'wave_03' },
-      { key: 'confirm_execute', label: 'confirm_execute', kind: 'bool', help: 'False plans only; true performs the freeze.' },
-    ],
+    purpose: 'Preview affected maintenance, streams, writers and schema settings. A preview does not pause workloads.',
+    note: HOW_HINTS.shared,
+    fields: PREVIEW_SCOPE,
   },
   {
     bundleKey: 'job_03d_lease_ownership',
-    label: 'Authorize',
+    label: HOW_LABELS.lease,
     phase: 'prepare',
     mutates: true,
-    purpose:
-      'Re-check what the run_as identity needs to SET MANAGED each in-scope table, then GRANT only the missing privileges it can grant itself. Ownership never changes.',
-    note: 'Each grant is recorded; 07 cleanup revokes exactly what was added (held through the 14-day rollback window). Dry-run unless confirm_execute=true. Needs plan+wave, batch_id or target_schema.',
-    fields: [
-      { key: 'target_schema', label: 'Target schema', kind: 'text', placeholder: 'catalog.schema' },
-      { key: 'plan_run_id', label: 'Plan run id', kind: 'text', placeholder: '<uuid>' },
-      { key: 'wave_id', label: 'Wave id', kind: 'text', placeholder: 'wave_03' },
-      { key: 'confirm_execute', label: 'confirm_execute', kind: 'bool', help: 'False re-checks and records the permissions only; true runs the GRANT statements.' },
-    ],
+    purpose: 'Preview what the convert identity can grant itself. Authorize grants only missing permissions and never changes ownership.',
+    note: HOW_HELP.grants,
+    fields: PREVIEW_SCOPE,
   },
   {
     bundleKey: 'job_04_convert',
-    label: 'Convert',
+    label: HOW_LABELS.convert,
     phase: 'convert',
     mutates: true,
-    purpose: 'Resolve a selector to plan-pinned waves and run ALTER TABLE … SET MANAGED.',
-    runtime: 'Serverless or DBR 17.0+ (UniForm truncate 17.2+)',
-    note: 'Reversible for 14 days. Re-verifies every gate — managed-location, recent-OPTIMIZE, compaction-coverage, stream-stop, and ownership-lease coverage — and fails closed at mutation time.',
-    fields: [
-      { key: 'target_schema', label: 'Target schema', kind: 'text', placeholder: 'catalog.schema' },
-      {
-        key: 'bucket',
-        label: 'Bucket',
-        kind: 'enum',
-        options: ['', 'pilot', 'normal', 'streaming', 'compat', 'share', 'final_large'],
-        help: 'A filter, not a standalone selector — except bucket=streaming.',
-      },
-      { key: 'wave_ids', label: 'Wave ids', kind: 'text', placeholder: 'wave_03 (one via CLI)' },
-      { key: 'include_streaming', label: 'Include streaming', kind: 'bool' },
-      { key: 'confirm_compaction_paused', label: 'confirm_compaction_paused', kind: 'bool', help: 'Runtime-required as true.' },
-    ],
+    review: 'convert',
+    purpose: HOW_HELP.review,
+    runtime: HOW_HELP.runtime,
+    note: HOW_HELP.maintenance,
+    fields: [],
   },
   {
     bundleKey: 'job_05_validate',
-    label: 'Validate',
+    label: HOW_LABELS.validate,
     phase: 'verify',
     mutates: false,
-    purpose: 'Validate converted tables with 8 checks; advance full passes to VALIDATED.',
+    purpose: 'Compare converted tables with their original snapshots. Schema filters may include other waves. Validation does not verify restarts.',
     fields: [
       { key: 'catalog_filter', label: 'Catalog filter', kind: 'text', placeholder: '*' },
       { key: 'schema_filter', label: 'Schema filter', kind: 'text', placeholder: '*' },
@@ -192,111 +177,82 @@ export const STAGES: Stage[] = [
   },
   {
     bundleKey: 'job_05b_unfreeze_verify',
-    label: 'Unfreeze + verify',
+    label: HOW_LABELS.unfreeze,
     phase: 'verify',
     mutates: true,
-    purpose: 'Restore jobs/PO/streams exactly from the freeze ledger, then verify.',
-    note: 'Dry-run unless confirm_execute=true. Needs plan+wave or target_schema.',
-    fields: [
-      { key: 'target_schema', label: 'Target schema', kind: 'text', placeholder: 'catalog.schema' },
-      { key: 'plan_run_id', label: 'Plan run id', kind: 'text', placeholder: '<uuid>' },
-      { key: 'wave_id', label: 'Wave id', kind: 'text', placeholder: 'wave_03' },
-      { key: 'confirm_execute', label: 'confirm_execute', kind: 'bool' },
-    ],
+    purpose: HOW_HELP.forward,
+    note: HOW_HELP.restart,
+    fields: PREVIEW_SCOPE,
   },
   {
     bundleKey: 'job_06_rollback',
-    label: 'Rollback',
+    label: HOW_LABELS.rollback,
     phase: 'recover',
     mutates: true,
-    purpose: 'Return converted tables to EXTERNAL with UNSET MANAGED (within 14 days).',
-    runtime: 'Serverless or DBR 17.0+',
-    note: 'Only within 14 days of a successful convert. Needs full_name or plan+wave, and a reason.',
-    fields: [
-      { key: 'full_name', label: 'Full name', kind: 'text', placeholder: 'catalog.schema.table' },
-      { key: 'plan_run_id', label: 'Plan run id', kind: 'text', placeholder: '<uuid>' },
-      { key: 'wave_id', label: 'Wave id', kind: 'text', placeholder: 'wave_03' },
-      { key: 'reason', label: 'Reason', kind: 'text', placeholder: 'why you are rolling back' },
-    ],
+    review: 'rollback',
+    purpose: HOW_HELP.history,
+    runtime: HOW_HELP.runtime,
+    note: HOW_HELP.deadlines,
+    fields: [],
   },
   {
     bundleKey: 'job_07_post_convert_cleanup',
-    label: 'Cleanup (VACUUM)',
+    label: HOW_LABELS.cleanup,
     phase: 'post',
     mutates: true,
-    purpose: 'After the rollback window, VACUUM old external data for validated tables.',
-    runtime: 'Serverless or DBR 17.0+',
-    note: 'Irreversible. Only after the 14-day window — never inside it.',
-    fields: [
-      { key: 'full_name', label: 'Full name', kind: 'text', placeholder: 'catalog.schema.table (blank = all eligible)' },
-      { key: 'max_tables', label: 'Max tables', kind: 'text', placeholder: '50' },
-    ],
+    review: 'cleanup',
+    purpose: HOW_HELP.cleanup,
+    runtime: HOW_HELP.runtime,
+    note: HOW_HELP.deadlines,
+    fields: [],
   },
   {
     bundleKey: 'job_08_conductor',
-    label: 'Conductor',
+    label: HOW_LABELS.recommendation,
     phase: 'post',
     mutates: false,
-    purpose: 'Compute the recommended next step (estate and per schema). Never touches a table.',
-    note: 'Leave pin_action=none to only refresh. add / remove / move / clear changes the team priorities (one schema per call, a reason for add). Pins only reorder the recommendation, after work already in flight.',
-    fields: [
-      { key: 'pin_action', label: 'Pin action', kind: 'enum', options: ['', 'add', 'remove', 'move', 'clear'] },
-      { key: 'pin_scope', label: 'Pin scope', kind: 'text', placeholder: 'catalog.schema' },
-      { key: 'pin_rank', label: 'Pin rank', kind: 'text', placeholder: '1 = first' },
-      { key: 'pin_reason', label: 'Pin reason', kind: 'text', placeholder: 'why it goes first (required for add)' },
-    ],
+    purpose: 'Write a fresh recommendation for the estate and each group. This does not execute the recommended step.',
+    note: HOW_HINTS.pins,
+    fields: [],
   },
   {
     bundleKey: 'job_08_reshare',
-    label: 'Re-share (D2D)',
+    label: HOW_LABELS.reshare,
     phase: 'post',
     mutates: true,
-    purpose: 'Remove and re-add converted D2D-shared tables WITH HISTORY, then verify.',
-    note: 'Dry-run unless confirm_execute=true. Needs plan+wave or target_schema. finish_action=defer sets a re-share the tool cannot close aside (with a reason) so it stops holding the wave; reopen undoes it.',
-    fields: [
-      { key: 'target_schema', label: 'Target schema', kind: 'text', placeholder: 'catalog.schema' },
-      { key: 'plan_run_id', label: 'Plan run id', kind: 'text', placeholder: '<uuid>' },
-      { key: 'wave_id', label: 'Wave id', kind: 'text', placeholder: 'wave_03' },
-      { key: 'confirm_execute', label: 'confirm_execute', kind: 'bool' },
-      ...FINISH_ACTION_FIELDS,
-    ],
+    purpose: 'Preview removal and re-addition of shared tables with history. Check recipients after any approved change.',
+    fields: [...PREVIEW_SCOPE, ...FINISH_ACTION_FIELDS],
   },
   {
     bundleKey: 'job_08b_enable_compat',
-    label: 'External readers (open APIs or Compatibility Mode)',
+    label: HOW_LABELS.compat,
     phase: 'post',
     mutates: true,
-    purpose: 'Settle how external readers connect: mark readers on the UC open APIs not needed, or enable Compatibility Mode with a human-supplied location.',
-    note: `Preferred: readers on the UC open APIs need no second copy — run finish_action=defer with defer_reason="${OPEN_APIS_REASON}" (quote it: the reason has a semicolon). Compatibility Mode fallback: dry-run unless confirm_execute=true. One EMPTY location per table: compat_location serves a single-table scope only. For several tables use the app’s external-readers step, or set compat_location_map in the Jobs UI. A blank/placeholder location stays manual. finish_action=defer with your own reason sets the step aside until a location is chosen; reopen undoes either.`,
+    purpose: 'Use UC open APIs first. Record that decision in External readers. Preview read-only Compatibility Mode only for clients that cannot use those APIs.',
+    note: HOW_HINTS.locations,
     fields: [
-      { key: 'target_schema', label: 'Target schema', kind: 'text', placeholder: 'catalog.schema' },
-      { key: 'plan_run_id', label: 'Plan run id', kind: 'text', placeholder: '<uuid>' },
-      { key: 'wave_id', label: 'Wave id', kind: 'text', placeholder: 'wave_03' },
-      { key: 'confirm_execute', label: 'confirm_execute', kind: 'bool' },
+      ...PREVIEW_SCOPE,
       { key: 'compat_location', label: 'Compat location', kind: 'text', placeholder: 'empty external path' },
       ...FINISH_ACTION_FIELDS,
     ],
   },
   {
     bundleKey: 'job_08c_enable_optimization',
-    label: 'Turn on liquid clustering',
+    label: HOW_LABELS.optimize,
     phase: 'post',
     mutates: true,
-    purpose: 'Turn on automatic liquid clustering on converted tables, then verify. A ZORDERed table keeps its ZORDER columns as the starting keys; manual keys switch to AUTO; a partitioned table stays manual.',
-    note: 'Dry-run unless confirm_execute=true. Needs plan+wave or target_schema. Predictive Optimization is already on after the convert; enable_po_on_convert=true (the guided app step) turns it on only where it reads off. auto_liquid_policy=recommend changes no table (the app\u2019s "Skip clustering for now").',
+    purpose: 'Preview clustering for converted tables. Valid ZORDER hints can supply starting keys. Partitioned tables stay manual.',
+    note: HOW_HELP.optimize,
     fields: [
-      { key: 'target_schema', label: 'Target schema', kind: 'text', placeholder: 'catalog.schema' },
-      { key: 'plan_run_id', label: 'Plan run id', kind: 'text', placeholder: '<uuid>' },
-      { key: 'wave_id', label: 'Wave id', kind: 'text', placeholder: 'wave_03' },
-      { key: 'enable_po_on_convert', label: 'enable_po_on_convert', kind: 'bool', help: 'True turns Predictive Optimization on where it reads off (it is already on after the convert unless someone turned it off); false leaves it alone.' },
+      ...PREVIEW_SCOPE,
+      { key: 'enable_po_on_convert', label: HOW_LABELS.previewOptimization, kind: 'bool', help: HOW_HINTS.optimization },
       {
         key: 'auto_liquid_policy',
         label: 'Liquid clustering',
         kind: 'enum',
         options: ['', 'enable_eligible', 'recommend', 'off'],
-        help: 'Blank = job default (enable_eligible: cluster eligible tables). recommend = change no table, keep the statements on the runbook. off = leave clustering alone.',
+        help: HOW_HINTS.clustering,
       },
-      { key: 'confirm_execute', label: 'confirm_execute', kind: 'bool' },
     ],
   },
   {
@@ -304,12 +260,10 @@ export const STAGES: Stage[] = [
     label: 'Campaign (GO / NO-GO)',
     phase: 'prepare',
     mutates: false,
-    purpose: 'Prepare one schema: resolve scope, dry-run, refresh Conductor, return GO/NO-GO.',
-    note: 'Does not convert. Requires a target_schema.',
+    purpose: 'Check readiness for one schema. GO means review the group, not approval to convert.',
     fields: [
       { key: 'target_schema', label: 'Target schema', kind: 'text', placeholder: 'catalog.schema' },
-      { key: 'confirm_compaction_paused', label: 'confirm_compaction_paused', kind: 'bool' },
-      { key: 'include_streaming', label: 'Include streaming', kind: 'bool' },
+      { key: 'include_streaming', label: 'Include streaming in verdict', kind: 'bool' },
     ],
   },
 ];
@@ -346,20 +300,20 @@ function val(state: BuilderState, key: string): string {
   return (state.params[key] ?? '').trim();
 }
 
-function isTrue(state: BuilderState, key: string): boolean {
-  return val(state, key) === 'true';
+/** Quote the whole POSIX shell argument, keeping action keys and free text together. */
+function argument(value: string): string {
+  return /^[a-zA-Z0-9_.,=@:/-]+$/.test(value) ? value : `'${value.replaceAll("'", "'\\''")}'`;
 }
 
-/**
- * Assemble the exact `databricks bundle run …` command for a builder state, plus any validation
- * issues. Params are emitted in the stage's field order (deterministic): text/enum when
- * non-empty, bool only when true. `--params` is added only when at least one param is emitted.
- */
+/** Never return a partial command: even an omitted filter can change what a job reads. */
 export function buildCommand(state: BuilderState): BuildResult {
   const stage = getStage(state.bundleKey);
   if (!stage) {
     return { command: '', issues: [{ level: 'error', message: `Unknown stage: ${state.bundleKey}` }] };
   }
+  if (stage.review) return { command: '', issues: [] };
+  const issues = validate(state, stage);
+  if (issues.some((issue) => issue.level === 'error')) return { command: '', issues };
 
   const parts: string[] = [];
   for (const f of stage.fields) {
@@ -371,138 +325,63 @@ export function buildCommand(state: BuilderState): BuildResult {
     }
   }
 
+  // Set this explicitly: deployed defaults can differ from the example.
+  if (stage.mutates) parts.push('confirm_execute=false');
   let command = `databricks bundle run ${stage.bundleKey} -t ${state.target}`;
   const profile = state.profile.trim();
-  if (profile) command += ` --profile ${profile}`;
-  if (parts.length) command += ` --params ${parts.join(',')}`;
+  if (profile) command += ` --profile ${argument(profile)}`;
+  if (parts.length) command += ` --params ${argument(parts.join(','))}`;
 
-  return { command, issues: validate(state, stage) };
+  return { command, issues };
 }
 
-/** Selector/gate validation, pinned to the jobs.md rules per stage. */
+/** Check the example's shape only. Live checks belong to the jobs. */
 function validate(state: BuilderState, stage: Stage): Issue[] {
   const issues: Issue[] = [];
   const has = (k: string) => val(state, k).length > 0;
-  const planWave = has('plan_run_id') && has('wave_id');
-  const planOrWaveHalf = (has('plan_run_id') || has('wave_id')) && !planWave;
-
-  switch (stage.bundleKey) {
-    case 'job_04_convert': {
-      const targetSchema = has('target_schema');
-      const bucket = val(state, 'bucket');
-      const waveIds = val(state, 'wave_ids');
-      const hasBucket = bucket.length > 0;
-      const hasWaveIds = waveIds.length > 0;
-
-      if (!targetSchema && !hasBucket && !hasWaveIds) {
-        issues.push({ level: 'error', message: 'Convert requires a selector: target_schema, bucket, or wave_ids.' });
-      }
-      if (hasWaveIds && (targetSchema || hasBucket)) {
-        issues.push({ level: 'error', message: 'wave_ids is exclusive with target_schema / bucket.' });
-      }
-      if (hasBucket && bucket !== 'streaming' && !targetSchema && !hasWaveIds) {
-        issues.push({
-          level: 'error',
-          message: `bucket=${bucket} is a filter, not a standalone selector — pair it with a target_schema (only bucket=streaming may stand alone).`,
-        });
-      }
-      if (hasWaveIds && waveIds.includes(',')) {
-        issues.push({
-          level: 'warning',
-          message: 'CLI --params is comma-delimited: pass ONE wave_id here. Set multiple wave_ids from the Jobs UI or run once per wave.',
-        });
-      }
-      if (!isTrue(state, 'confirm_compaction_paused')) {
-        issues.push({ level: 'error', message: 'Convert requires confirm_compaction_paused=true.' });
-      }
-      break;
-    }
-    case 'job_03c_freeze':
-    case 'job_03d_lease_ownership':
-    case 'job_05b_unfreeze_verify':
-    case 'job_08_reshare':
-    case 'job_08b_enable_compat':
-    case 'job_08c_enable_optimization': {
-      if (!has('target_schema') && !planWave) {
-        issues.push({ level: 'error', message: 'Needs a plan_run_id + wave_id pair, or a target_schema.' });
-      }
-      if (planOrWaveHalf) {
-        issues.push({ level: 'error', message: 'plan_run_id and wave_id must be supplied together.' });
-      }
-      if (!isTrue(state, 'confirm_execute')) {
-        issues.push({ level: 'warning', message: 'Dry-run only (confirm_execute=false) — plans and persists, mutates nothing. Set confirm_execute=true to run it.' });
-      }
-      const finishAction = val(state, 'finish_action') || 'run';
-      if (finishAction === 'defer' && !has('defer_reason')) {
-        issues.push({ level: 'error', message: 'finish_action=defer requires a non-blank defer_reason (recorded in the audit log).' });
-      }
-      if (has('action_keys') && finishAction === 'run') {
-        issues.push({ level: 'error', message: 'action_keys narrows finish_action=defer or reopen only.' });
-      }
-      if (val(state, 'action_keys').includes(',')) {
-        issues.push({
-          level: 'warning',
-          message: 'CLI --params is comma-delimited: pass ONE action_key here, or blank it to act on the whole scope.',
-        });
-      }
-      if (
-        stage.bundleKey === 'job_08b_enable_compat' &&
-        finishAction === 'run' &&
-        isTrue(state, 'confirm_execute') &&
-        !has('compat_location')
-      ) {
-        issues.push({ level: 'warning', message: 'No compat_location supplied — affected tables stay manual (the tool never invents a location).' });
-      }
-      if (
-        stage.bundleKey === 'job_08b_enable_compat' &&
-        finishAction === 'run' &&
-        isTrue(state, 'confirm_execute') &&
-        has('compat_location')
-      ) {
-        issues.push({ level: 'warning', message: 'compat_location is one path: if more than one table in this scope needs Compat, job_08b refuses a location shared by more than one table (they stay manual and the run fails). Give each table its own path with compat_location_map instead.' });
-      }
-      if (stage.bundleKey === 'job_08c_enable_optimization' && isTrue(state, 'confirm_execute')) {
-        const policy = val(state, 'auto_liquid_policy') || 'enable_eligible';
-        if (policy === 'recommend') {
-          issues.push({
-            level: 'warning',
-            message: 'auto_liquid_policy=recommend: the run changes no table. Each table\'s clustering statements stay on the runbook to run later, and the executed run still finishes the wave\'s optimize step (the app\'s "Skip clustering for now").',
-          });
-        } else if (!isTrue(state, 'enable_po_on_convert')) {
-          issues.push({
-            level: 'warning',
-            message: 'enable_po_on_convert=false: a table whose Predictive Optimization reads off stays off, and an executed run records "operator declined PO" for it; liquid clustering still runs on the eligible tables. To finish without changing any table, use auto_liquid_policy=recommend.',
-          });
-        }
-      }
-      break;
-    }
-    case 'job_06_rollback': {
-      if (!has('full_name') && !planWave) {
-        issues.push({ level: 'error', message: 'Rollback needs full_name, or a plan_run_id + wave_id pair.' });
-      }
-      if (planOrWaveHalf) {
-        issues.push({ level: 'error', message: 'plan_run_id and wave_id must be supplied together.' });
-      }
-      if (!has('reason')) {
-        issues.push({ level: 'error', message: 'Rollback requires a non-blank reason (recorded in the audit log).' });
-      }
-      issues.push({ level: 'warning', message: 'Only works within 14 days of a successful convert — after that the old external files are gone.' });
-      break;
-    }
-    case 'job_07_post_convert_cleanup': {
-      issues.push({ level: 'warning', message: 'VACUUM is irreversible and ends rollback viability — run only after the 14-day window.' });
-      break;
-    }
-    case 'job_10_campaign': {
-      if (!has('target_schema')) {
-        issues.push({ level: 'error', message: 'Campaign requires a target_schema.' });
-      }
-      break;
-    }
-    default:
-      break;
+  if (!TARGETS.includes(state.target) || /[\r\n]/.test(state.profile)) {
+    issues.push({ level: 'error', message: 'Check the target and profile.' });
   }
+  for (const [key, value] of Object.entries(state.params)) {
+    const field = stage.fields.find((f) => f.key === key);
+    if (!field || /[,\r\n"]/.test(value) || (field.options && !field.options.includes(value))
+      || (field.kind === 'bool' && value !== 'true' && value !== 'false')) {
+      issues.push({ level: 'error', message: `Unsupported ${key}. Use one value without commas, double quotes or line breaks.` });
+    }
+  }
+  const schema = val(state, 'target_schema');
+  if (schema && !/^[^.*?%\\;\s]+\.[^.*?%\\;\s]+$/.test(schema)) {
+    issues.push({ level: 'error', message: 'Choose one exact catalog.schema.' });
+  }
+  if (stage.bundleKey === 'job_10_campaign' && !schema) {
+    issues.push({ level: 'error', message: 'Campaign requires a target_schema.' });
+  }
+  if (stage.bundleKey === 'job_10_campaign' && schema.includes('_')) {
+    issues.push({ level: 'error', message: 'An underscore can match other schemas. Review the separate schema check in Advanced → Convert (expert).' });
+  }
+  if (stage.bundleKey === 'job_03b_compaction_scan' && !schema) {
+    issues.push({ level: 'error', message: 'Choose a schema for this maintenance scan.' });
+  }
+  if (!stage.mutates) return issues;
+
+  if (has('plan_run_id') !== has('wave_id')) {
+    issues.push({ level: 'error', message: 'plan_run_id and wave_id must be supplied together.' });
+  } else if (Boolean(schema) === has('wave_id')) {
+    issues.push({ level: 'error', message: 'Choose a plan_run_id + wave_id pair, or a target_schema.' });
+  }
+  const finishAction = val(state, 'finish_action') || 'run';
+  if (finishAction === 'defer' && !has('defer_reason')) {
+    issues.push({ level: 'error', message: 'Deferral requires a non-blank defer_reason.' });
+  }
+  if (has('action_keys') && finishAction === 'run') {
+    issues.push({ level: 'error', message: 'action_keys narrows defer or reopen only.' });
+  }
+  if (stage.bundleKey === 'job_08b_enable_compat' && finishAction === 'run') {
+    issues.push({ level: 'warning', message: has('compat_location')
+      ? 'A location shared by more than one table is refused. Choose a separate empty location per table.'
+      : 'Without an empty location, affected tables stay manual.' });
+  }
+  issues.push({ level: 'warning', message: HOW_HELP.preview });
   return issues;
 }
 
@@ -513,31 +392,21 @@ export interface Preset {
   state: BuilderState;
 }
 
-/** The two headline recipes; the estate pass is described in ESTATE_NOTE (a loop, not one run). */
+/** Illustrative preparation examples. Neither contains a review or a confirmation. */
 export const PRESETS: Preset[] = [
   {
-    id: 'adhoc_rollback',
-    label: 'Adhoc: roll back one table',
-    description: 'A single-table recovery within the 14-day window.',
+    id: 'dry_run',
+    label: HOW_LABELS.prepare,
+    description: HOW_HINTS.dryRun,
     state: {
-      bundleKey: 'job_06_rollback',
-      target: 'dev',
-      profile: '',
-      params: { full_name: 'main.sales.orders', reason: 'bad convert' },
+      ...defaultState('job_03_dry_run'),
+      params: { catalog_filter: 'main', schema_filter: 'sales' },
     },
   },
   {
-    id: 'whole_schema_convert',
-    label: 'Whole schema: convert',
-    description: 'Convert every eligible non-streaming wave in one schema.',
-    state: {
-      bundleKey: 'job_04_convert',
-      target: 'dev',
-      profile: '',
-      params: { target_schema: 'main.sales', confirm_compaction_paused: 'true' },
-    },
+    id: 'recommendation',
+    label: HOW_LABELS.recommendation,
+    description: HOW_HINTS.recommendation,
+    state: defaultState('job_08_conductor'),
   },
 ];
-
-export const ESTATE_NOTE =
-  'Whole estate = drive the safe path per schema: profiler → wave_planner → dry_run → convert per target_schema, then a separate bucket=streaming pass for streaming waves. There is no implicit convert-all; iterate schemas (or run the campaign GO/NO-GO per schema) rather than one estate-wide convert.';

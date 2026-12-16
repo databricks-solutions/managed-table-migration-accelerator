@@ -2,14 +2,15 @@
 -- @param schema STRING = migration
 -- @param refresh_token STRING
 -- @param row_limit INT = 100
--- Run-level ledger: one row per stage job run (convert / bulk convert / campaign), so the app
--- can show that a campaign/convert LAUNCHED even when it did no work. This is distinct from the
--- action-scoped audit_log (which only records per-table state transitions). `no_op` flags a run
--- that touched nothing; `job_run_id` deep-links to the Databricks run page.
+-- Best-effort wave and campaign summaries, not operation receipts. Preserve the
+-- original status and tallies. Even SUCCESS may include refused targets; this
+-- ledger has no repair/task identity and cannot certify a run.
 SELECT
   ledger_id,
   stage,
-  status,
+  CASE WHEN stage IN ('CONVERT', 'BULK_CONVERT') AND status = 'SUCCESS'
+       THEN 'UNVERIFIED' ELSE status END AS status,
+  status AS ledger_status,
   job_id,
   job_run_id,
   plan_run_id,
@@ -28,5 +29,5 @@ SELECT
   notes
 FROM IDENTIFIER(:catalog || '.' || :schema || '.stage_run_ledger')
 WHERE :refresh_token IS NOT NULL  -- cache-bust (always true)
-ORDER BY started_at DESC
+ORDER BY started_at DESC, ledger_id DESC
 LIMIT :row_limit

@@ -5,6 +5,195 @@ The mockup is a fixed artifact and will **not** be updated; this file is the sou
 truth for "why doesn't the app match the mockup here." Each row is an intentional
 decision, not a bug or a TODO.
 
+## Guided review and secondary reads
+
+**Before:** closed Workstreams fetched counts on the initial Migration render.
+**Now:** a secondary disclosure can delay mounting its contents until first
+opened, then retain them until the page unmounts. Notices, warnings, checks
+and submission locks do not wait for disclosure. The [offline render check](guided-performance.md)
+measured 10 → 9 initial query calls at 1, 30 and 300 groups. No per-group
+detail reads until requested. This does not measure network or interaction time.
+
+Navigation, focus and late replies must not repeat a request. Activity retains
+the alias and request ID of uncertain submissions even if the original dialog
+has unmounted. This list is in memory, scoped to the user, workspace and
+control namespace. Dismissing a notice does not verify the operation.
+
+The [offline replay](guided-contract-replay.md) covers 21 shared cases and the
+four reviewed request shapes. Offline Chromium checks cover keyboard navigation,
+focus return, named picker dialogs and responsive layout. Real assistive technology
+and user comprehension await the [walkthrough](guided-usability-review.md).
+Both expert schema pickers add the decimal table counts returned by AppKit:
+the inherited fixture's `1`, `118` and `2` are 121 tables, not `11182`.
+An absent or invalid wave count makes the displayed total unknown. These
+are plan annotations; they neither select tables nor authorize a launch.
+These changes describe the local candidate, not an accepted H7 release.
+
+## Installation handoff
+
+**Before:** operators had to interpret individual query results to decide
+whether to start again. **Now:** [Finish setup](../../docs/12-using-the-app.md#finish-setup)
+at `/settings` offers a next review, with details under **Query health**.
+A teammate's current plan leads to **Continue migration** without another scan.
+No plan and inconclusive evidence are different outcomes. The handoff neither
+installs the app nor certifies the deployment.
+
+Permission scope, assessment filters, pilot and conversion target are separate
+choices. The signed-in installer reviews the deployed job identity and grant
+plan. Hand-back has its own approval and shows waiting and refused scopes.
+
+**Offline fixtures:** `handoff.pure`, `handoff.render` and `overviewLanding`
+cover unassessed, assessed-empty, unplanned and inherited plans, denied reads,
+warehouse failures and incomplete results. H7 upgrade scenarios distinguish a
+missing column or view from access gaps and warn about older jobs even when
+reads succeed. `PermissionsPanel.render` uses `provision_cases.json` for
+identity drift (`moved_to_person`), separate approvals (`ready_only`) and
+refusals (`empty_ready`, `held_sibling`, `missing_member`, `ambiguous_history`).
+Mocked checks do not satisfy live H7 qualification.
+
+## Resolve issues without losing context
+
+**Before:** a list of blocked tables could not explain why a planned group still
+needed work. **Now:** [Needs attention](../../docs/12-using-the-app.md#resolve-an-issue)
+separates assessment holds, plan problems, required follow-up and advisories or
+deferred decisions. Two reasons for one held table count once. A failed read
+does not mean zero. Published obligations remain visible without a queue row.
+
+Across all eight [workstreams](control_plane.md#32-workstreams-index), a link
+can highlight a table but cannot narrow a scan or grant. Return to the original
+group requires a unique, complete, current match in the same plan. Otherwise
+the app explains why and offers the current recommendation.
+
+**Offline fixtures** (`attention.pure`, `attention.render`, `IssueHandoffs`,
+`issueOrigin`, `IssueReturn`): E01 distinguishes missing discovery from missing
+historical records. E02 and related cases distinguish recent VACUUM, incomplete
+history and an unconfirmed window. W02 inspects pending workload changes;
+D01 keeps interrupted conversion and restart work visible; R04 inspects the
+original rollback. S01 discards old approvals. O02 directs validation questions
+to Activity without inferring a failed check or a restart. These are pure and
+mocked render checks, not live qualification.
+
+## Navigation and exact table lookup
+
+**Before:** operators had to know which wave or issue list to open. Bulk
+conversion was a URL-only destination. **Now:** Migration, Tables, Needs attention
+and Activity lead the sidebar. Advanced includes Bulk convert and opens on deep
+links. Support keeps How it works and Connection & policy available. Tours are opt-in.
+
+[Tables](../../docs/12-using-the-app.md#find-a-table-by-full-name) looks up one
+submitted `catalog.schema.table` in migration records, not the entire catalog.
+Browsing loads members only on expansion. A match is not a group review:
+other tables may be affected. An unverified group gets no direct group link.
+The rollback link highlights a name, never selects or approves an operation.
+
+**Offline tests:** `nav`, `AppShell` and `tourSteps` check destinations, active
+links and tour controls. `tableLookup` checks query arguments, ambiguous and
+failed reads, plan drift and incomplete membership. These are not live UI checks.
+
+## Current guided Overview (supersedes older landing and completion descriptions)
+
+**Before:** estate progress and the step for one wave could look like the same
+thing. **Now:** Migration (`/overview`) names the purpose and focus, flags urgent work and
+offers one current review or an inspection route. Discover → Prepare → Convert →
+Verify → Finish describes the selected group only. `done` is not a sixth stage.
+**Why this group?** explains the choice; **Technical details** holds evidence.
+Waves lists available groups. Direct Path teaches preparation and previews,
+not shortcuts around conversion, rollback or cleanup reviews.
+
+The first card uses the backend's published disposition, not the presence of a job
+command, a progress percentage, or a `done` step. A focused recommendation must
+match the estate publication, scope, plan and pin evidence. A current plan is
+checked only when the publication names one. Missing, mixed or stale evidence
+withdraws the action. Refreshing status only reads; recomputing the recommendation
+is a separate, confirmed job. A finished plan with held tables remains a review.
+Historical checks identify the source and observation time; they never authorize
+conversion. Recorded deferrals stay separate from required work.
+
+**Offline render tests** (`GuidedSummary.test.tsx`, not live verification):
+- 132 discovered, 121 planned, 2 migrated, 11 held: 119 left to convert,
+  **one** table under review. Assessment, empty scope and planning have distinct entries.
+- Estate and focus show inspection without a stage or operational launch for
+  D01 (interruption with a recorded stream pause), D02 (blocked despite rounding
+  to 100%), D03 (finished plan, four still held) and D04 (rolled back).
+- The scheduled writer example separates pause, conversion, validation and
+  restart review. Restoring a schedule does not prove the writer ran. Only
+  after the restart obligation clears does **Review optimization** appear.
+
+## Current conversion review (supersedes earlier launch descriptions)
+
+**Before:** a schema or bucket could stand in for the intended wave, and
+individual checks could look like batch approval. The legacy requests lacked
+the reviewed digest and independent VACUUM confirmation.
+
+**Now:** Migration (including Focus), Waves, Convert (expert) and Streaming open the same
+single-wave review. `/bulk` reads the published decision and reviews the entire
+parallel batch, including completed siblings. The review lists exclusions;
+**Convert N tables** counts only the targets. An interrupted member means inspect
+Activity, not resume. Pause, Authorize, validation, restart and finish stay separate.
+Rollback and cleanup have [independent reviews](#run-inspection-and-recovery).
+
+Type the exact ID and acknowledge recency, any reader warning, the compaction
+pause and the all-client VACUUM window. Confirmation consumes the review before
+the final read. A changed or failed review sends nothing. One matching review
+permits at most one checked request; an uncertain reply requires inspection,
+not a retry. See [the submission contract](control_plane.md#27-checked-submission).
+
+**Offline fixtures:** `hardening_cases.json` S01–S02, C01–C02, E01–E02,
+E02_WINDOW and D01 cover stale scope, ownership, evidence and interrupted work.
+`reviewed_scope_cases.json` contains `CONVERTING`: a negative launch case even
+with a valid digest. `reviewWave.testutil.ts` and `batchReview.testutil.ts`
+supply synthetic reviews. `reviewedRequests.fixture.json` pins the batch and
+historical wave rollback request shapes, not deployment readiness.
+
+**Guard scope:** the bulk journey guard compares the outgoing request to the
+single completed, matching review GET observed during confirmation. It consumes
+that evidence on the first attempt, rejects digest mismatches and blocks `/run`.
+Wave rollback requires the historical impact digest and exact reason, never a
+table recovery ID. The old `e2e_app_ui.py` selectors (**Convert scope…**,
+**Bulk convert**, exact **Convert**) are **not qualified for these dialogs**.
+Neither guard coverage nor previous live runs qualify the new UI for rollout.
+
+## Current workload inspection
+
+**Before:** a pause record could read as live status, and a restored schedule
+or completed validation could look like a successful stream restart.
+
+**Now:** a notice across pages links to [Workload inspection](../../docs/12-using-the-app.md#inspect-workload-changes).
+It keeps earlier plans, pending operations and manual work visible. `/freeze`
+is read-only. Separate pause and restart confirmations recheck the selected
+group and its shared workloads. A restart needs evidence for this cycle.
+
+**Offline fixtures** in [`hardening_cases.json`](../../backend/src/tests/fixtures/hardening_cases.json):
+W01 permits preview only for a continuous trigger with two active runs;
+W02 requires inspection of a pending pause, including after a timeout, never a repeat;
+W03 rejects schema A's Predictive Optimization pause as evidence for B;
+W04 separates waves that use the same job for maintenance and writing.
+These cases do not qualify the live UI.
+
+## Run inspection and recovery
+
+**Before:** a finished job could look like a verified result. The old rollback
+picker used today's plan, and neither recovery card supplied the required approval.
+
+**Now:** [Activity](../../docs/12-using-the-app.md#inspect-a-run) keeps the
+alias and parent run ID separate from current inventory. The browser reports
+Jobs status, not a verdict on the operation, validation or restart. **Convert
+(expert)** can submit a reviewed table or historical wave rollback and a
+separately approved, irreversible one-table cleanup on compatible deployments.
+Cleanup has no cycle digest. `recover_operation_id` is an operator handoff only.
+
+**Offline tests:** `runReceipt` replays O01–O02 (mixed results and failed
+validation) and receipt variants without certifying outcomes. `recoveryReview`
+and `useRollbackImpact` cover R01–R04 and C02: interrupted owners, deadline
+equality, superseded cycles and missing revisions. Mocked card and request
+tests check stale approvals, exact request bodies, skipped cleanup and uncertain
+replies. They do not qualify live execution or the old **Roll back…** selector.
+
+## Design history
+
+Earlier controls, labels and test observations below describe their original
+versions. For current behavior use the [operator guide](../../docs/12-using-the-app.md#conversion-preflight).
+
 | ID | Area | The mockup shows | The app does | Why |
 |----|------|------------------|--------------|-----|
 | D1 | All data tables | A `DataTable` component that renders a query by key | A `PagedTable` built on the `Table` primitives, fed by `useMigrationQuery` | AppKit's `DataTable` **requires** `queryKey` + `parameters` and fetches internally via `useAnalyticsQuery`. That bypasses `useMigrationQuery`, which injects `catalog` + `schema` + `refresh_token` — so a `DataTable` would run against an unscoped catalog and ignore the central cache-bust. It also trips the `react/forbid-component-props` lint guardrail on `queryKey`. Every read must go through `useMigrationQuery`, so tables are hand-built with client-side row-cap + pagination. |
@@ -23,23 +212,23 @@ decision, not a bug or a TODO.
 | C1 | App chrome | A per-screen "spec bar" (ROUTE / READS / TRIGGERS + a SURFACE STATE selector) under the header | Omitted from the production shell | The spec bar is a design-time annotation and a state-preview toggle for the mockup, not a production surface. Its scaffold paths were used to place the route files; the live states are driven by real query results via `DataSurface`. |
 | C2 | Sidebar footer | A named persona ("Mira Oduya · Migration operator") | The **real signed-in user** (`IdentityChip`): the `x-forwarded-*` identity resolved server-side and exposed as `user` on `/api/config`, over "Migration control plane" — falling back to the neutral "Admin only" chip when no identity is present | The mockup persona was filler. Identity is now wired: the footer shows the actual signed-in human, resolved from the Databricks Apps `x-forwarded-preferred-username` (the display name) / `x-forwarded-email` headers via `resolveDisplayName()` (unspoofable — read from headers, never the body). Job attribution reads the same headers in the reverse order (`resolveOperator()`, email first) so `audit_log.operator` holds the same email form that `current_user()` records on CLI runs; audit rows written before that fix may still hold the display name. In local dev / non-Apps runtimes the headers are absent → `user` is null → it renders the prior neutral "Admin only" label rather than inventing a person. Still non-interactive: the footer is the identity/context slot, not a nav target. |
 | C3 | Estate dashboard | An embedded AI/BI dashboard iframe | **Built** — embeds the **published** dashboard via `<host>/embed/dashboardsv3/<id>` (`lib/dashboard.pure.ts`), built from `workspace_host` + `dashboard_id` on `/api/config`, with an always-present **Open in Databricks ↗** fallback and a blank-frame hint | Closed: `workspace_host` now flows through `/api/config` (the original blocker the earlier deferral cited), so the iframe URL is built client-side. Rendering still depends on two **operational** prerequisites the app cannot set from code — the app's domain must be on the workspace's approved embedding domains (Settings → Security → External access → Embed dashboards), and the viewer must allow third-party cookies — hence the fallback link + hint rather than assuming the frame paints. The optional `?o=<workspace-id>` embed param is omitted on purpose: the per-workspace host implies the workspace, matching the host-only convention already used for run-page deep links (`jobRunUrl`). |
-| C4 | Genie (docked panel) | A docked, read-only Genie panel on every route that **deep-links to the Genie room** | **Built** — the docked pill + drawer mounts AppKit's `<GenieChat alias="default">` when Genie is live, states the read-only boundary ("cannot trigger a job or change a table"), and carries static suggested questions; the **"open the Genie room" deep link is deferred** | The room URL is `https://<workspace-host>/genie/rooms/<space_id>` — the **workspace** host is now available via `/api/config` (same source as C3), but the space id is still exposed only as a boolean (`genie_space_configured`), never the id itself. Front-of-house only per scope. The panel also handles the two non-live states off the existing config booleans: `genieSpaceConfigured && !genieAvailable` → "ready, redeploy to load it"; `!genieSpaceConfigured` → "run `job_99_setup` first" (the dead-end-breaking pair the config route was built for). The host blocker is now closed with C3; revisit the deep link if `/api/config` surfaces the space id. |
-| T5 | Overview → next-step CTA | The guided "next step" launches the recommended job directly | **Convert/resume** open `ConvertGateDialog` **in place** (same gate as Waves; scope fixed by `next_selector` / `next_wave_id`; no knobs). **Update (M3):** every other kind that has a job now fires in place too: `validate` / `prep` (read-only triggers), `freeze` / `lease` (their guided cards), and `unfreeze` / `reshare` / `compat` / `optimize` (the shared `FinishStepCta`). See T44 and "Overview CTA is kind-complete" below. `actions` renders its guided card in place (it has no job of its own; see T30–T32). Only `replan` / `blocked` / `done` navigate to Waves, as does any step whose selector yields no scope. Convert (expert) is the hand-scoped on-ramp, never the guided landing. | Firing non-convert kinds was first deferred until `migration_next_actions.next_job_alias` reached the generated types — **not** a TS kind→alias map. Convert did not wait on that column: `ConvertGateDialog` already owns alias `convert` and is the one mutation confirm. Dumping the guided CTA onto `/convert` (the expert page) was the earlier temporary; it mixed the two on-ramps. **Update (M3):** the other kinds no longer wait on `next_job_alias`. Each fires through a component that hardcodes ONE already-bound alias (the GUIDED-LAUNCH CONTRACT on `NextStep` in `OverviewPage.tsx`), which is still not a kind→alias map and adds no binding; see T44. **Confirm-token unification (`guidedConvertScope.pure`):** the type-to-confirm box is labeled by selector kind ("wave id" / "schema" / "bucket") across all three surfaces (Overview, Waves, Convert expert). When the guided Overview recommendation is a **single-wave** schema scope (the `group_key` spans exactly one wave, e.g. the pilot), it confirms **and sends the wave id** — identical to the Waves board (`resolve_wave_targets` selects the same wave either way). Multi-wave schema recommendations stay schema-scoped (confirm + send `target_schema`). The single-wave decision is gated on the plan being loaded so the token never flips mid-load. |
+| C4 | Genie (all routes) | A docked, read-only panel with a room link | **Ask Genie** in the header opens an AppKit `Sheet`. It refreshes unavailable configuration on open and mounts `GenieChat` when available. It cannot trigger jobs or change tables. No room link. | At 390px the floating control obscured workload warnings and keyboard focus escaped the drawer. The sheet manages focus and dismissal. The client receives availability, not the space ID needed to link the room. |
+| T5 | Overview → next-step action | Launch the recommendation directly | `ConvertGateDialog` reviews one current plan/wave pair. A streaming start requires explicit selection. Job, group and table schedule estimates appear separately from recorded pause coverage. | Even in Focus, a schema with two waves is not consent to convert both. `MUST_STOP` is an estimate, not evidence that a verified pause should be repeated. The backend supplies the recommendation; each action has its own scope. |
 | T6 | Overview → Resolution card | The advisory **CONVERT WINDOW** line reads *"412/412 idle now · window closes ~HH:MM · confidence high"* (Part 2.10) | The card shows an advisory head-room line (*"~N min of idle head-room · confidence advisory"*) with the Part 2.10 tooltip, gated on `min_slack_min > 0` | `migration_next_actions` carries only `min_slack_min`. It has no `window_scanned_at`, no idle counts (`idle/total`), and no confidence grade — so the full 2.10 body cannot be rendered without fabricating those facts. The reduced line keeps the honest advisory framing (not a schedule, not a lock) and the exact 2.10 tooltip. Revisit if the view gains the window-scan columns. |
 | T7 | Overview → Resolution card | A **running strip** on the card with a deep link to the live run (`run_page_url`, control_plane line 661) | **Built** — both the global header run pill AND the card-local strip | Closed. The `ActiveRunsProvider` polls `GET /api/jobs/active` and feeds two surfaces off one shared state: the global `RunPill` in the header (§5.4, #27 — the one state every trigger reads for 409-dedup) and, on the Resolution card, a **card-local running strip** that appears only while _this recommended step's own job_ is active, with the `run_page_url` deep link. The strip matches the card's job to an active run by resource suffix (`activeRunForJobToken`, e.g. `job_04_convert`→`convert`), which avoids substring collisions like `job_07_post_convert_cleanup`→`convert` and `job_05b_unfreeze_verify`→`freeze` (pinned by `activeRuns.pure.test.ts`). When the run finishes the provider bumps the global refresh token, so the strip clears and every screen re-reads automatically. |
 | R1 | Estate refresh (new capability, not in the mockup) | — | Three tiers, each placed next to what it produces: header **Refresh** = RE-READ (re-fetch all reads via `bumpRefresh`, no job, with a `MAX(assessed_at)` staleness stamp); **Rescan estate** (Overview/Settings) / **Recalculate** (Overview) / **Re-profile a schema** (Workstreams/Blocked) = RE-DERIVE (non-mutating profiler/conductor runs, lightweight inline confirm stating scope + duration, tracked by the run pill); **Re-plan** (Waves) = GUARDED | Drift is real (people convert outside the app) and the manifest is stale until the profiler re-runs, so refresh must be first-class. Tiers match blast radius: a safe re-read is one click; a slow-but-safe rescan states its cost; a plan-invalidating re-plan gets mutation-grade friction. The button lives beside the thing it changes so a slow global refresh never feels like the app broke. |
 | R2 | Re-plan guard (GUARDED tier) | — | **Re-plan** (`job_02_wave_planner`) is disabled outright while **any** wave is CONVERTING, and otherwise requires **typing the current `plan_run_id`** to confirm | Re-plan overwrites `wave_plan` and mints a new `plan_run_id`, invalidating the `(plan_run_id, wave_id)` pins convert/rollback consume — mid-conversion it breaks the run in flight. The client lock makes the app reflect the risk directly; `job_02`'s fail-closed CONVERTING guard is named in the dialog as the **backstop**, not the first line. Type-to-confirm is deliberate friction, matching how mutating triggers gate. |
 | R3 | Scoped re-profile requires an explicit scope | — | On **Blocked** and **Workstreams**, **Re-profile a schema** prefills `catalog`/`schema` from the rows in view only when they share a single scope, and **requires** a non-empty scope before it runs | These views span many schemas, so there is no single correct default. Requiring a scope guarantees a control labelled "a schema" can never silently launch a full-estate profiler run; the full estate scan is a separate, explicitly-labelled control on Overview/Settings. |
 | O1 | Runs → Active-runs panel | Per-run progress reads *"converting 128/412"* (§3.7) | The panel reports the **lifecycle state** (RUNNING / PENDING / TERMINATING) + how long it has run, not a table-level count | `GET /api/jobs/active` (`mapActiveRun`) projects only `run_id`, `run_page_url`, `state`, `start_time` — the SDK `listRuns` summary carries no per-table progress, and a numeric count isn't attributable to a wave without the run's params. Rather than fabricate "128/412", the panel shows the real lifecycle + elapsed and deep-links to the Databricks run for task-level detail. The whole panel reads the shared `ActiveRunsProvider` state (7s poll) — no second poller. Revisit if the active-runs wire shape gains a progress field. |
-| T8 | Convert → scope by bucket | A `bucket` selector alone launches a convert scope | A non-streaming `bucket` alone **cannot enable** the convert trigger — the operator must also pick a `target_schema` (searchable `SchemaPicker`) or a wave; `bucket=streaming` remains a valid standalone scope | `bucket` is a filter that narrows a `target_schema`, so a bucket alone would convert that bucket across **every** schema in the plan (an unbounded blast radius). The guardrail is enforced authoritatively at the **engine** (`lineage.resolve_wave_targets` rejects non-streaming bucket-only), mirrored at the **app server** (`job-params.ts` refine) and the **client** (`convertScope.pure` disables the trigger with a reason). `streaming` is exempt because a `target_schema` scope deliberately excludes streaming waves, so `bucket=streaming` is the documented way to convert them — a streaming-only scope spanning more than one `group_key` shows a blast-radius warning. |
+| T8 | Convert → scope by bucket | A `bucket` selector launches conversion | Schema, bucket and deep links filter the finder only, including for streaming. | Only one explicitly selected wave reaches review. |
 | M1 | Runs → Maintenance (now on **Convert (expert)**) | A single **Maintenance** card with cleanup + rollback as two free-text-`full_name` columns | **Two separate cards** — *Post-convert cleanup* and *Roll back a conversion* — each with a **searchable `TablePicker`** sourced from a candidate query (`cleanup_candidates` = `VALIDATED` tables already past the 14-day window, inner-joined to a proven `CONVERT`-`SUCCESS` audit; `rollback_candidates` = `CONVERTED\|VALIDATED` with a success audit, annotated with days-left). Rollback scope is **table XOR wave** (picking one greys the other, via `maintenance.pure`). Both cards now live on **Convert (expert)** (extracted to `pages/convert/postConvertActions.tsx`), under lifecycle `SectionHeading`s — *Convert → Roll back → Post-convert cleanup* — after the Scope preview; **Runs & history is now purely observational** (active-runs panel + audit feed) and hosts no mutating triggers. | Cleanup and rollback are orthogonal operations at different lifecycle points, so a shared card and identical free-text inputs mislead. Typing an exact `catalog.schema.table` contradicts the app's own "pick, don't type — no id to mistype" pattern (`WavePicker`/`BucketPicker`); the pickers list only tables in the correct state (and, for cleanup, past the window job_07 enforces) so a destructive trigger can't be aimed at an ineligible table. The `full_name` param sent to `job_07`/`job_06` is unchanged — same trigger contract, safer construction. Candidate types were authored in `analytics.d.ts` matching what an online `npm run typegen` infers (typegen degraded to `unknown` when run offline). **CUJ rationale for the move:** a read-only history surface should never fire an irreversible job; rollback (`UNSET MANAGED`, undo of convert within the 14-day window) and cleanup (day-14 `VACUUM`, terminal finalize) are the post-convert bookends of convert, so they belong on the expert direct-mutation surface next to convert-by-scope. Pure relocation — job aliases (`rollback`/`cleanup`), `job-params.ts` schemas, candidate queries, and every app-layer guard (picked-table / reason + XOR scope + type-to-confirm / `irreversible`) are unchanged. |
 | T9 | Convert gate → readiness provenance (new capability, not in the mockup) | — | `ConvertGateDialog` shows a **"Last readiness check"** line for a single-wave scope: verdict, which job wrote it, how long ago, operator, and the run id — with a link chosen in priority order **(a)** a readiness run in flight now (`dry_run`/`campaign`) → its live `run_page_url`, **(b)** else a stored `job_run_id` + the workspace host → a historical `…/jobs/runs/<id>` deep link, **(c)** else the run id as plain text. `null` = an honest empty state ("run the schema readiness check first"), never a fabricated verdict. Sourced purely from `wave_gate_latest` (`readinessProvenance` picks the most recent of `CAMPAIGN_GO_NOGO`/`COMPACTION_COVERAGE`/`STREAM_STOP_COVERAGE`); stale past `COVERAGE_STALE_MINUTES`. | Enterprises converting precious data get provenance for the `dry-run → DRY_RUN_OK → convert` chain instead of an opaque button. It reuses the existing `wave_gate_latest` provenance columns (`source`/`evaluated_at`/`job_run_id`/`operator`/`verdict`/`passed`) — **no** Delta/typegen/backend change — and the shared `coverage.ts` helpers (`formatAge`/`isCoverageStale`/`sourceLabel`, extended to map the `08_campaign_gate` family). Shown inside the gate only (the one commit surface all three on-ramps share); the line is omitted for multi-wave/bucket scopes where a single wave's provenance is meaningless. **`/api/config` now exposes `workspace_host`** (from `DATABRICKS_HOST` via `normalizeHost`, nullable in local dev), read as `useCatalog().workspaceHost` — **partially lifting the C3/C4 blocker**: the workspace host is now available client-side (the dashboard embed and Genie room deep link remain separate follow-ups, but the "not derivable client-side" constraint is gone). |
-| T10 | Overview → convert CTA when readiness is unevaluated | The card always leads with the convert gate once a wave is runnable | When the conductor recommends convert but `migration_next_actions.readiness_evaluated` is **explicitly `false`**, the Overview leads with **"Run readiness check first (recommended)"** (`campaign`, scoped to `next_selector`) and demotes convert to a secondary **"Convert anyway…"**. Convert is never removed. | **Option 2 + Option 1, deliberately NOT Option 3.** The engine still recommends `STEP_CONVERT` and `job_04_convert` stays the fail-closed authority — runnable stays a resumability condition (control_plane.md L157), so CLI/headless and resume are unchanged. The conductor stamps `readiness_evaluated` from `wave_gate_latest` (`readiness_evaluated_for_wave`) so the app **reflects a column** and never re-derives the verdict (SR13). Only an explicit `false` demotes; `null`/`undefined` (pre-column snapshots) keep convert-primary. The per-table dry-run (`DRY_RUN_OK`, state-machine.md L27) remains the real precondition and is already enforced by `classify_next_step`. |
+| T10 | Overview → readiness | A runnable count enables conversion | Only the current reviewed offer can enable confirmation. | A historical campaign verdict or a dry run cannot substitute for fresh evidence. |
 | T11 | Convert (expert) → card order & in-scope readiness nudge | Part 3.5 orders the page **scope picker + gate → "Prep a schema (campaign)"** — convert leads, the campaign readiness check sits below it | The cards are **reordered to "Campaign — schema readiness check" first, then "Convert by scope", then the Scope preview board** (assess → act → inspect). Inside Convert-by-scope, a **schema scope** shows an **advisory readiness strip** (`scopeReadiness.pure` → `scopeReadinessState`): `unevaluated`/`stale` nudge **"run the readiness check first…"** (seeds + scrolls to the campaign card via the existing `checkReadinessFor`), `nogo` notes the gate skips blocked tables, `go` is a quiet confirmation. Wave/bucket scopes show nothing extra. | The expert page led with the irreversible mutation and buried the assessment that should precede it, inverting the safe reading order. Reordering makes the readiness check lead (mirroring the T10 Overview stance) without adding any capability: the strip is **advisory only — it never disables or gates the Convert trigger (SR1/SR8)**, never chains one job to the other (SR11, still two deliberate clicks), and invents no verdict (SR13) — it reflects the last `CAMPAIGN_GO_NOGO` in `wave_gate_latest`, rendering `unevaluated` when none has run. It reuses `latestCampaignVerdict` + `isCoverageStale` (staleness checked before GO/NO-GO so an old PASS is never a live green) and the page's existing seed-and-scroll `checkReadinessFor`; the strip is schema-only because the campaign check is schema-scoped, while a single-wave scope already surfaces per-wave provenance inside `ConvertGateDialog` (T9). Branch logic is pinned by `scopeReadiness.pure.test.ts`. |
 | T12 | Query booleans → central coercion in `useMigrationQuery` (transport quirk, not a mockup delta) | — | Every `BOOLEAN` query column is coerced from its wire form back to a real boolean **once**, in `useMigrationQuery` (`coerceQueryBooleans`), before any page or pure helper sees it. Pages therefore read query booleans **directly** (`n.mutates ? …`, `row.passed === true`) with no per-site guard. | AppKit's default `JSON_ARRAY` delivery serializes **every** scalar cell as a string — including booleans, emitted as `String(v)` → `"true"`/`"false"` (see `@databricks/appkit/dist/plugins/analytics/result-delivery.js`) — even though the generated `analytics.d.ts` types them `boolean`. That type/runtime gap silently broke strict reads (`readiness_evaluated === false` never matched → T10 stayed convert-primary) and truthy reads (`needs_* ? owed` always owed, `Boolean(plan_stale)` always stale). Fixing it at the **single ESLint-sanctioned read boundary** (all reads go through `useMigrationQuery`, never `useAnalyticsQuery`) makes runtime match the generated types, so every consumer — current and future, strict or truthy — is correct without scattering guards. Only the exact whole-cell tokens `"true"/"false"` convert; numbers stay strings (callers rely on `count > 0` coercion and `formatMinutes`), and no control-plane STRING column has a whole value of lowercase `"true"/"false"`. **T10's `readiness_evaluated === false` depends on this coercion.** |
 
 | T13 | Convert (expert) → naming of the pilot scope | — | The `SchemaPicker` option (label **"`<schema>` · pilot wave"**) and every prose scope surface (**"the pilot wave (`<schema>`)"**) resolve and show the pilot wave's real schema instead of a bare **"pilot"**. The value emitted into `target_schema` stays the raw `pilot` the engine resolves; the picker still shows that raw value on its mono sub-line. **Since T14** the planner stamps the pilot's real `catalog.schema` as its `group_key`, so this branch only applies to a legacy plan written before T14 (until its next re-plan); a current plan's pilot is a normal schema option, and a schema scope includes the pilot wave. | The engine selector matches `group_key`, and the pilot bucket's `group_key` was the literal string `"pilot"` (`lineage.py`; superseded by T14) so the pilot wave stays isolable from the rest of its `catalog.schema`. Surfacing only `"pilot"` in the UI read as a `pilot.pilot_wave` schema path. **Display-only** fix: one pure helper pair (`schemaOptions.labelFor` for the picker, `schemaOptions.scopePhrase` for prose, both reused via `ConvertPage`'s `ScopeName`) resolves the real `wave_schema` from `wave_plan_status`. Deliberately **not** an engine/param/contract change — renaming `target_schema` (or sending `wave_ids` for single-wave groups) would ripple through `job-params.ts`, `jobs.md`, and every CLI/headless caller; the label leak was the only thing that actually misled. Pinned by `schemaOptions.pure.test.ts`. |
-| T24 | Bulk convert screen (new capability, not in the v4 mockup) | — | A **Bulk convert** screen (`/bulk`) runs a parallel-safe batch of non-conflicting waves as a bounded campaign — one card per `batch_id`, three deliberate launches (Bulk freeze → Bulk convert → Bulk unfreeze, with Bulk validate between), reflecting `wave_parallel_groups ⋈ wave_status` and triggering the four `job_11*` bulk jobs (`bulk_freeze`/`bulk_convert`/`bulk_validate`/`bulk_unfreeze`) | The parallel-wave bulk-convert feature adds a screen with no v4 antecedent — the app twin of the `11_bulk_cockpit` notebook. Readiness/rollup is a **pure client-side helper** (`batchReadiness`/`nextBulkStep` in `bulkBatches.pure.ts`, `open_freeze` via `openFreeze.pure.ts`) mirroring the backend `batch_readiness`/`next_bulk_step` (precedent: `readinessProvenance`/`coerceQueryBooleans`, T9/T12) — **read + trigger only**: no batch computation (the planner owns that), no sequencing (the operator clicks each step), no state writes (SR13). **SR11** (one click = one job) and **N1** (Bulk convert exposes no `require_*` gate-downgrade knobs — it sends only `{ plan_run_id, batch_id, confirm_compaction_paused }`) are preserved, so the app can never weaken a gate. Streaming stays serial (never batched by the planner) and surfaces only in the "Serial waves" list. **Temporarily hidden (2026-09):** the Bulk convert screen is out of the sidebar (its `nav.ts` entry removed) and its four `mtm_bulk_*` tools are withheld from the Genie Code MCP endpoint (`MCP_HIDDEN_ALIASES` in `job-tools.ts`) pending the design §8 Q1 decision (below). The `/bulk` route, the page, the `bulk_*` REST triggers, and the `job_11*` jobs all remain — only the discovery surfaces are suppressed, restorable by re-adding the nav entry and emptying `MCP_HIDDEN_ALIASES` (and, since M6.3, `MCP_HIDDEN_TOOLS`). **Update (M6.2):** the screen now launches every step of the batch journey (T45). **Decision (M6.3, design §8 Q1):** every bulk surface stays withheld — the sidebar entry, the four `mtm_bulk_*` tools, and the read tool `mtm_get_bulk_status` (`MCP_HIDDEN_TOOLS`) — until customers ask for it. It is built and tested meanwhile; the M6.4 live proof runs through the unlisted `/bulk` route. **M6.4:** proved live on the e2e workspace 2026-10-01 (`batch_01`); still withheld. **Update (2026-10-01, §8 Q4):** a batch with a rolled-back member reads `ROLLED_BACK` and offers the per-schema dry run (T45). |
+| T24 | Bulk convert | — | Advanced links to `/bulk`. The browser can launch a reviewed parallel batch via HTTP; bulk MCP tools remain withheld. Streaming starts stay serial. | The planner owns membership and `bulk_decisions` owns advice. N1 now requires the exact plan, batch, `expected_batch_digest` and both maintenance confirmations, without overrides. The 2026-10-01 M6.4 run covered the former UI only. |
 | B1 | App resource bindings vs the 20-resource cap (platform constraint, not a mockup delta) | — | The app binds **19 operator jobs + the SQL warehouse** (`sql-warehouse`, `permission: CAN_USE`) = 20 resources, exactly at the Databricks Apps hard cap of 20. Two jobs are deliberately **NOT** bound: `job_03b_compaction_scan` (its slot went to the warehouse) and `job_01_source_scan` (folded into the profiler discovery chunk — see B4); the slot B4 freed now holds `job_03d_lease_ownership`. **Update (M5):** `job_09_get_started` is now the un-bound one — its `get_started` binding was swapped for `job_08c_enable_optimization` (bound as the `enable_optimization` alias, the Maintenance gated trigger — see T4h). `job_09_get_started` stays bundle-deployed + CLI-runnable; the count is unchanged at 19 jobs + warehouse = 20. | Databricks Apps cap an app at 20 resources. Binding the warehouse (rather than passing it as a plain env var + granting `CAN_USE` out-of-band from `job_99_setup`) keeps the App SP's warehouse permission **declarative** — the binding grants `CAN_USE` directly, so no install-time grant/verify machinery is needed. `03b` was a safe slot to free: nothing in the app triggers or live-surfaces it (confirmed — no `JobTriggerDialog alias="compaction_scan"`, no active-run banner), and its job-to-be-done (refresh a schema's compaction attribution before converting) is already covered by the scoped profiler **"Re-profile a schema"** (`RederiveAction alias="profiler"`, `catalog_filter`/`schema_filter`). `03b` remains bundle-deployed and CLI-runnable; only its app binding + `job-params.ts` alias were removed. The `source_scan` binding was then folded into the profiler (B4), freeing a second slot now held by `job_03d_lease_ownership` (the ownership lease bracket). Kept in lockstep by `test_install.py` (`OPERATOR_JOB_LABELS` == the 19 app-bound jobs; parses `app.yml` for the `${resources.jobs.<key>.id}` bindings). |
 | B2 | Settings → grants provisioning (new capability, not in the mockup) | — | A **"Grants the App SP needs"** panel generates Tier 1/Tier 2 grant SQL (parameterized from `SELECT current_user()` + control/target namespaces) and verifies each securable via a `SHOW GRANTS` read-back (`present: yes/no/unknown`), plus a per-table `ALTER … OWNER TO` download (`GET /api/grants/ownership.sql`) for Plan 3 `LEASE` tables. The app **generates + verifies only** — it never executes a `GRANT`/`OWNER TO` (SR12/§0.2). TS ports `backend/src/migration/grants.py` (specs/statements/`sp_has_grant`) rather than importing it (app/backend split). Honest states: targets unknown before the profiler → an explicit "run the profiler" note, never an empty block; a `SHOW GRANTS` read error → `unknown`, never `present`; ownership degrades to "not available yet" when Plan 3's `comms_feed.ownership_change` is absent. On a large estate Tier 2 opens on a summary with a Missing-only view, grouped by catalog (`USE CATALOG` once each), with Copy all missing / Copy all / Download .sql over the whole view, and the scope picker is grouped, filterable and height-capped; the server reads each catalog and schema once, at most 8 at a time, reusing a read for 60 s unless Refresh is pressed. |
 | B3 | Settings → OBO estate discovery (new capability, not in the mockup) | — | `GET /api/estate/obo-discovery` builds a **user-scoped (OBO)** client from the forwarded `x-forwarded-access-token` (`createWorkspaceClient({ token, host, authType:'pat' })`) and lists the UC REST APIs (paged `catalogs`, then one paged `table-summaries` per catalog, eight at a time, inside a 20 s deadline and a 2,000-call cap) to find the EXTERNAL tables the signed-in admin can see, aggregated to `catalog.schema` counts. A stopped walk returns `truncated` + `coverage` and the panel shows "Scanned X of Y catalogs"; results are cached per user for 5 minutes (`?refresh=1` rescans). Requires `user_api_scopes` `catalog.catalogs:read` / `catalog.schemas:read` / `catalog.tables:read` (scopes are not resources → no 20-resource-cap impact, B1). **Labelled the admin's visibility, never "the estate"** (SR7). The schemas are **opt-in suggestion chips** beside a manual add-scope input: ticked or typed scopes are sent as `GET /api/grants/plan?scopes=…` (server re-validates a strict `catalog.schema` pattern, max 50) and get Tier 2 SQL before the first profiler run, labelled "you picked this schema"; the selection lives in browser storage, never a control table. **Never** triggers a job (authorization stays App `CAN_USE`, execution stays the SP). Degrades honestly to "unavailable" (with the reason) when the token/host is absent (local dev) or a listing is denied. |
@@ -51,7 +240,7 @@ decision, not a bug or a TODO.
 | T29 | Overview guided actions → runbook deep link scope | The guided actions card sends operators to a bare `/runbook`, which opens the estate-wide runbook with no cue for which row applies to the clicked scope | The card now deep-links `/runbook?scope=<catalog.schema>` via `runbookHref`, and `RunbookPage` narrows client-side to that scope with a "Scoped to … / Show all items" banner (`filterRunbookToScope`) | This is a scope filter, not a plan filter: `migration_runbook` rows include `catalog` + `schema` across branches, so narrowing is lossless and still shows BLOCKER rows with `plan_run_id = NULL` when in scope. Backward compatibility is preserved: without `?scope`, `RunbookPage` behavior is unchanged (full estate-wide runbook). |
 | T30 | Overview guided actions de-jargon | The actions journey and card copy exposed internal terms (`papercut`, `Housekeeping`, raw `ACTION_KIND` enum fallback) | The guided actions step is de-jargoned: the backend title is now `Clear the open items before converting` (was `Resolve open papercut actions`); the step description drops `Housekeeping`/`action items`; the card headline reads `N items to handle before converting <scope>`; and each row uses `actionKindLabel(kind)` so an untitled action shows an operator phrase instead of the raw ACTION_KIND enum. | The title is backend-authored (`conductor._STEP_TITLES[STEP_ACTIONS]` → `migration_next_actions.next_step_title`), so this was fixed at the source and then reflected in app copy. That keeps app, Genie, and dashboard aligned while preserving the real convert-gate safety guardrail text (`FILE_VALIDATION_FAILED`) unchanged. |
 | T31 | Overview guided actions → per-item next move hint | The card listed open items without a per-item directional hint | Each open item on the guided actions card now shows a per-item 'Next: …' hint from the pure `actionNextMove(row)` classifier, which reads the action's actor (via `isAutoFreezableAction`) and kind/phase and names the one exit that clears it (freeze / wait-and-skip / fix-and-re-scan / after-convert / lease / manual). Hint runs only on the card — `migration_runbook` lacks the actor columns. | Documents the in-card per-row hint wiring for operators, while keeping runbook behavior unchanged. |
-| T32 | Overview guided actions → in-card conscious skip | Converting despite an open item required navigating away to the Convert gate | The guided actions card can now convert with a conscious skip in place: it mounts the same `ConvertGateDialog` (via the extracted `GuidedConvertGate`, skip mode) with `require_pre_convert_actions_cleared=false` + `require_compaction_frozen=false` (`consciousSkipConvertParams`), gated by type-to-confirm plus an `actions` ack ('overriding N open items') and — only when a by-hand OPTIMIZE/VACUUM hold (`WAIT_AND_SKIP`, via `requiresRecencyAck`) is among them — a conditional `recency` ack. The recency ack is a self-attestation; `04_convert` re-checks the recent-OPTIMIZE window from live history and fails closed regardless. Replaces the navigate-away round-trip; the guardrail paragraph is retained as safety copy. | Keeps the override in place while preserving the fail-closed job re-check and the guardrail copy; the recency ack surfaces only when a compaction the freeze bracket cannot pause is being skipped. |
+| T32 | Overview → manual holds | Earlier in-card skip | The actions card now links to the scoped runbook and Blocked & review only. | An acknowledgement cannot stop maintenance or waive an open action. Resolve it before reviewing conversion. |
 
 ### T14 · Pilot group_key is a real schema; readiness verdict is schema-aware
 
@@ -105,27 +294,14 @@ migrated". Two coordinated changes fix this:
   now runs `job_08_conductor` at the end of `job_04_convert`, `job_05_validate`, and
   `job_06_rollback`, so the recommendation is refreshed after every mutating stage. See
   `backend/docs/contracts/jobs.md`.
-- **App (backstop).** `convertCtaMode` gains a `stale-recompute` mode (ahead of `prep-first`)
-  driven by the pure `isConvertRecommendationStale` (`willAct === 0 && alreadyDone > 0` on a
-  convert step). When stale, the Overview card leads with **Recalculate next step** and
-  demotes Convert to a quiet "Convert anyway…" (idempotent no-op), covering the window before
-  the engine refresh lands or when the recompute is disabled. Presentation only — convert is
-  never blocked, and loading/empty/blocked scopes (nothing already migrated) never trip it.
+- **App (backstop).** A stale recommendation points to plan inspection or refresh.
+  It does not expose a secondary launch.
 
 ### T17 · Convert dialog: truthful count + willAct==0 empty-state
 
-The convert gate's "Tables this will change" count previously showed the whole non-BLOCKED
-membership, so "Tables this will change: 15" sat beside the headline "Convert 0 of 15". The
-dialog now takes an optional `impact?: ConvertImpact` and, when present, shows `impact.willAct`
-(what convert actually acts on) and lists only runnable-state members (`DRY_RUN_OK` /
-`CONVERTING`) — so the count, the names, and the headline agree. When `willAct === 0` the
-dialog renders a neutral **"Nothing to convert here"** panel whose copy adapts via the pure
-`convertEmptyReason` (already-converted / all-blocked / not-yet-dry-run / none), hides the
-type-to-confirm input, and disables Convert (a convert would be an idempotent no-op). All
-three surfaces pass impact: Overview and Waves derive it per-member via
-`convertImpactFromMembers`; Convert (expert) reuses the schema-rollup `computeConvertImpact`.
-This is the safety net behind the Overview-only T16 staleness guard, and the primary
-protection on Waves + Convert-expert (which T16 never covered).
+The former impact count could include interrupted tables. The review now
+separates the complete list from the actionable subset and requires a nonempty
+subset. Any `CONVERTING` member makes the review inspection-only.
 
 ### T18 · Completed-run success banner (symmetric to failures)
 
@@ -164,6 +340,10 @@ raises a success/failure banner for a run the user did not watch.
 
 ### T19 · Validate is triggerable in-app (sanctioned exception to the T5 guided-launch contract)
 
+> **Scope update:** the former estate-wide fallback below is retired. Guided,
+> Waves and Streaming checks name one schema, including matching sibling tables.
+> A multi-schema wave requires separate choices.
+
 T5 defers wiring non-convert recommended steps until `migration_next_actions.next_job_alias`
 lands, to avoid a drift-prone client `kind → job` map. **Validate is carved out as an
 exception** because it is the safest possible stage to surface: `job_05_validate` is
@@ -192,6 +372,9 @@ planner doc) were reworded to read as clear advisory scheduling guidance rather 
 detected team calendar.
 
 ## T20 · Convert gate surfaces "Freeze again" when coverage is stale
+
+> **Superseded:** the review now links to pause inspection. It does not run
+> freeze or allow conversion on missing required coverage.
 
 The gate already offered a **"Freeze first"** action (fires `freeze`, `confirm_execute=true`)
 in the hard **`gap`** state. But when a PASS was **HELD but past the freshness window**
@@ -414,14 +597,16 @@ four-state landing and the completed profile→plan→convert path.
 
 ## Conventions this record reflects
 
-- **Reads:** always `useMigrationQuery` (never `useAnalyticsQuery` directly) — enforced by lint.
+- **Analytics reads:** always `useMigrationQuery` (never `useAnalyticsQuery` directly) — enforced by lint. The checked preflight uses HTTP.
 - **Writes:** status and resolution are engine-owned and render as read-only `Badge`s; only `notes` and `assignee` are writable, via `POST /api/actions/update`, followed by a central `bumpRefresh()`.
-- **Triggers:** only `POST /api/jobs/:alias/trigger` (never `/api/jobs/:alias/run`, which silently drops parameters); each carries a client-generated `request_id` idempotency token and treats a `409` (active run) as a clear message, not an error.
+- **Triggers:** only `POST /api/jobs/:alias/trigger` with a client-generated `request_id`. A `409` identifies an active run, not a successful submission. The plugin `/run` rejects conversion, rollback and cleanup.
 - **Display strings:** `owners` and `downstream_consumers` are comma+space display strings — rendered as text, never split into chips.
 
 ## Overview CTA is kind-complete for the reversible-metadata / post-convert steps
 
-> **Partly superseded by T51**: the `lease` trigger is no longer disabled for a missing owner group (`ownerGroupConfigured` is removed; Authorize needs no group). The rest stands.
+> **Scope update:** guided pause, Authorize and finish use a complete plan/wave
+> pair; a missing pin never widens to a schema. Pause and Authorize separate
+> preview from execution. Authorize needs no owner group (T51).
 
 The Overview `ResolutionCard`'s next-step CTA now offers an in-place, gated one-click for
 `lease`, `freeze`, `unfreeze`, `reshare`, `compat`, and `optimize` — not just the spine
@@ -432,15 +617,8 @@ Compat / optimize — T44)) and **hardcodes one alias** per kind (`lease_ownersh
 map, per the `NextStep` contract note.
 
 Conventions:
-- **Scope**: freeze and lease use the recommendation's `next_selector` (`catalog.schema`) via
-  `parseSchemaScope` (lease) / `parseScopeSelector` (freeze). The finish steps use `finishScope`: the wave pin (`plan_run_id` +
-  `next_wave_id`) when complete, else `target_schema`. With neither, they fall back to
-  `ReviewInWavesButton` (never fire unscoped).
-- All send `confirm_execute: true` (optimize's **Review plan** is the explicit dry-run).
-- **`lease`** renders a DISABLED trigger with the reason "No owner-group lease target configured
-  — set `var.table_owner_group`." when no owner group is configured (`ownerGroupConfigured` false)
-  — the job would otherwise no-op to MANUAL. This surfaces the step honestly (mirrors the compat
-  gate) rather than silently routing to Waves. A non-schema selector still falls back to Waves.
+- **Scope**: the displayed schema is not a substitute for `plan_run_id` and `wave_id`.
+  Executions use `confirm_execute: true`; previews use `false`.
 - **`compat`** takes one empty location per flagged table, sent as `compat_location_map`
   (`compatCtaState`, `lib/compatLocationMap.pure.ts`; see the T44 M6.2 update); the trigger is
   disabled until every filled path is valid and none repeats (placeholders/empty rejected). The
@@ -449,11 +627,8 @@ Conventions:
 
 ### Guided Freeze card CTA is posture-driven
 
-`GuidedFreezeCard` now derives its primary action from `freezeCtaModel(posture)`: `MANUAL_ONLY`
-leads with **Resolve open actions** (→ `/runbook`) and demotes freeze to a ghost escape hatch;
-`EMPTY` leads with **Continue to the convert gate** (→ `/waves`) and drops the freeze trigger
-entirely; `FREEZABLE` is unchanged. Rationale: freeze only pauses auto-pausable actors, so
-leading with "Freeze anyway…" was misleading when nothing can be frozen.
+`GuidedFreezeCard` offers execution only for `FREEZABLE`. `MANUAL_ONLY` and
+`EMPTY` lead to **Resolve open actions**. Missing attribution is not clearance.
 
 ## Grants panel defers the ownership story to the Ownership workstream
 
@@ -1052,11 +1227,10 @@ and the workstream rail no longer offers one path for a whole schema.
 
 ## T45 · Bulk Convert walks the whole batch journey (M6.2)
 
-The Bulk Convert card (`BatchCard`, `/bulk`, still hidden from the sidebar per T24) launches every
-step of a parallel batch's journey: freeze → lease → convert (or resume) → validate → unfreeze →
-re-share → Compat → optimize. Gating is pure (`batchGates.pure.ts`) and reads the M6.1 rollup:
-- **Resume:** convert is enabled on `convert_ready || resume_convert`. The resume relabels the
-  button and its copy ("converts only the members still left") but sends the same N1 params.
+`BatchCard` (`/bulk`, unlisted per T24) separates pause, Authorize, conversion,
+validation, restart and finish. It reads the published batch decision.
+- **Remaining targets:** only an actionable `bulk_convert` decision opens the
+  full batch review. Completed waves stay visible, interruptions require inspection.
 - **Validate** is enabled only while a table is CONVERTED (`converted_unvalidated > 0`).
 - **A rolled-back member** (since 2026-10-01, design §8 Q4): a member with `wave_status.rolled_back
   > 0` makes the batch `ROLLED_BACK` and its next step `bulk_dry_run`, ahead of every other step
@@ -1086,23 +1260,14 @@ no job default change. The MCP finish tools' schemas omit `batch_id` (since 2026
 `bulkLease.pure.test.ts`, `bulk-lease.test.ts`, `finish-builders.test.ts`, `finishScope.pure.test.ts`,
 `bulkBatches.pure.test.ts`, `bulkStatus.pure.test.ts`, `test_parallelism.py`, `test_bulk_journey_oracle.py`.
 
-**Update (M6.3):** the Bulk convert confirm shows per-member pre-convert checks (T46).
+**Update:** individual wave checks remain available separately (T46).
 
 ## T46 · Bulk convert shows per-member pre-convert checks (M6.3)
 
-The one-wave `ConvertGateDialog` previews four facts before a convert (dry run, permission, freeze,
-managed location). The Bulk convert confirm (`BatchCard`, still unlisted per T24) now shows the same
-four, rolled up across the members it converts: one `GET /api/convert/preflight?target=wave:<id>&for=bulk_convert`
-per member (all members, or only those with work left on a resume), capped at `bulk_max_parallel`
-(members over the cap are named "not checked"). `for=bulk_convert` checks ownership against the bulk
-convert job's run_as (D5), not job_04's. Each check reads the worst member status and names the
-members (by `group_key`, or the `wave_id` when there is none: the names the card uses); a
-member whose preflight is loading or failed reads unknown, never pass.
-
-It is display only: no button is disabled by it, the dialog's params stay N1, and the job re-checks
-every gate per member. `ConvertGateDialog` is not reused — it is wired to the one-wave convert,
-freeze, and lease aliases; the bulk freeze and lease stay on the card's own buttons. The panel lives
-in a new optional `JobTriggerDialog` slot (`preflightSlot`), mounted only while the dialog is open.
+**Inspect individual wave checks** opens `BulkPrechecksPanel` on the card.
+Its `wave:<id>&for=bulk_convert` reads are optional context. Failed reads
+are unknown; members above the preview cap are not checked there. They cannot
+replace the focused batch review in `BatchReviewDialog`.
 Pinned by `bulkPrechecks.pure.test.ts`, `convert-preflight.test.ts`, `preflight.test.ts`.
 
 ## T47 · Plain-language section headers
@@ -1235,18 +1400,10 @@ Every surface renders `preconvertReaderWarning` verbatim.
 classifies the app as `NOT_PROVISIONED`, so depending on it would blank the convert gate on a
 deploy that has not re-bootstrapped. The view serves Genie and the `03`/`04` jobs.
 
-**Convert gate.** `impacts.external_readers` lists the `UNDECIDED` and `FGAC_REQUIRED` tables that
-still have to convert. The prechecks list shows them as **advisories**, separate from `checks`, so
-they never change `anyBlocked`. `AfterStage` adds a "Disrupts" bullet per case with links. The
-checklist adds a `readers` acknowledgement ("I told the reader teams…") when the count is above 0.
-Like `recency`, it is UI-only: the job never re-checks it.
-
-**Bulk convert.** `wave_parallel_groups.sql` carries `readers_undecided` / `readers_fgac_required`
-from `wave_status`. `BatchCard` shows `readerStepNote` (parity with `parallelism.reader_step_note`)
-and passes an `acknowledgement` to `JobTriggerDialog`, which keeps the confirm button disabled
-until it is ticked (`confirmLock`). `BulkPrechecksPanel` shows the summed advisory. On a stale
-deploy whose `wave_status` lacks the two columns, the read fails as `SCHEMA_STALE` and the
-existing self-heal card recreates the view.
+**Wave and batch.** `impacts.external_readers` names `UNDECIDED` and `FGAC_REQUIRED`
+tables for the wave. The batch review checks the corresponding published counts.
+Both dialogs require acknowledgement when warned. Like recency, notification
+is UI-only; neither acknowledgement supplies a job parameter.
 
 **Row filters or column masks.** These tables are never flagged `needs_compatibility_mode`, so the
 `compat_mode` workstream list misses them. The workstream adds a `compat_fgac` filter to
@@ -1289,16 +1446,10 @@ unless it owns the table. One Python rule (`migration/authority.py`) decides it 
   so the "checking ownership" state is gone and the bulk journey oracle treats a lease disagreement
   between the card and the cockpit as a real FAIL.
 
-- **Convert modal (M5b).** The Permissions stage renders a **Convert permission** panel from
-  `impacts.authority` (or, while the preflight loads, the wave's stored counts): the stored wave
-  sentence, then per blocked table a status badge, a basis chip ("Has: MANAGE on the schema"), one
-  chip per missing privilege, and one "Who can grant this" line per grant request (`ask_text`,
-  verbatim). **Copy the grant script** copies the grantor-grouped script; **Check permissions again**
-  runs 03d as a dry run, which re-reads and stores every verdict. **Authorize first** shows only when
-  `authorize_can_close` (Authorize can grant everything still missing). The "checking ownership" state
-  is gone: both sources read the same verdicts. The Permissions acknowledgement stays, because 04
-  re-checks live and stops before any change; the old "tables the app cannot own are skipped" line was
-  wrong and is removed.
+- **Wave review.** `impacts.authority` supplies the verdicts and verbatim grant
+  requests. When `authorize_can_close` covers a permission gap, the link leads
+  to a separate Authorize review; it does not run `03d`. Granting rights in
+  the app invalidates the displayed review. `04` checks live privileges again.
 - **Labels (M5b).** User-facing "lease" wording becomes Authorize: the bulk card step ("Bulk
   authorize"), the Runs page job label, the streaming cockpit stage, the How It Works step ("Prepare:
   dry run, then optionally freeze and authorize"), the principle "Ownership never changes", the Waves
@@ -1324,12 +1475,9 @@ copy of that order would drift and fire the wrong job. So the decision stays in 
 untouched: with no `?focus=` the card renders exactly as before (the per-scope query only feeds
 the picker, and an unreadable per-scope table only hides it).
 
-**Wave pin.** A focused schema is walked one wave at a time, so focus mode forces the wave scope:
-`guidedConvertScope({ forceWave })` sends `wave_ids=<wave>` (never the whole schema), and the
-freeze card sends `plan_run_id`+`wave_id` and lists only that wave's tables under "What pauses"
-(`freeze_plan_for_scope` filtered by `wave_members`). Authorize and the finish steps were already
-wave-pinned (`finishScope`). The flag travels by context (`focusModeContext`), so no estate
-component changes shape. "Previously" keeps only the focused schema's tables.
+**Wave pin.** Both guided modes now use the same exact wave selection.
+The pause list checks wave membership and keeps schema-wide PO effects.
+“Previously” keeps only the focused schema's tables.
 
 **Not a readiness probe.** `migration_next_actions_by_scope` is not in `OBJECT_PROBES`, and the
 estate query (`migration_next_actions.sql`) is unchanged, so a deploy before the first conductor
@@ -1342,6 +1490,9 @@ Pinned by `focus.pure.test.ts` (incl. a parity check of the scope statuses again
 copy guards (`FOCUS_COPY` is registered in `copyEntries`).
 
 ## T53 · The next-step card is layered: decide, then details, then do it yourself
+
+> **Update:** a CLI alternative is limited to an exact matching preparation
+> command. No broader command substitutes for a reviewed conversion.
 
 **What.** The Overview's guided card (`ResolutionCard`, estate and focus mode) shows only the
 decision on its face: the scope, the tables, whether it can be undone and, on a convert, the max

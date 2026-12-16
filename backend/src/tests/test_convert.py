@@ -1,5 +1,6 @@
 """Unit tests for convert + audit pure logic. No Spark required."""
 
+import json
 import os
 import sys
 
@@ -64,40 +65,63 @@ def test_classify_none_message():
 # Type verification
 # --------------------------------------------------------------------------- #
 
+_HEADER = ("# Detailed Table Information", "", "")
+_JSON_SQL = "DESCRIBE TABLE EXTENDED c.s.t AS JSON"
+_TEXT_SQL = "DESCRIBE EXTENDED c.s.t"
+
+
 def test_extract_and_is_type_managed_from_tuples():
-    rows = [("Catalog", "c"), ("Type", "MANAGED"), ("Provider", "delta")]
+    rows = [("type", "string"), _HEADER, ("Catalog", "c"), ("Type", "MANAGED"), ("Provider", "delta")]
     assert cv.extract_describe_extended_type(rows) == "MANAGED"
     assert cv.is_type_managed(rows) is True
 
 
 def test_is_type_managed_external():
-    rows = [("Type", "EXTERNAL")]
+    rows = [("type", "MANAGED"), _HEADER, ("Type", "EXTERNAL")]
     assert cv.is_type_managed(rows) is False
+    assert cv.is_type_external(rows) is True
 
 
 def test_is_type_managed_table_type_key():
-    rows = [("Table Type", "MANAGED")]
+    rows = [_HEADER, ("Table Type", "MANAGED")]
     assert cv.is_type_managed(rows) is True
 
 
-def test_is_type_managed_missing():
-    rows = [("Provider", "delta")]
+@pytest.mark.parametrize("rows", [
+    [("Provider", "delta")],
+    [("type", "EXTERNAL")],
+    [("Type", "MANAGED"), _HEADER, ("Provider", "delta")],
+    [("# Detailed Table Information", "string"), ("Type", "EXTERNAL")],
+    [_HEADER, ("Type", "MANAGED"), ("Table Type", "EXTERNAL")],
+    [_HEADER, ("Type", "MANAGED"), ("Type", "MANAGED")],
+    [_HEADER, ("Type", None), ("Type", "EXTERNAL")],
+    [_HEADER, ("Type", "EXTERNAL"), _HEADER],
+    [_HEADER, ("# Constraints", ""), ("Type", "MANAGED")],
+    [_HEADER, ("Type",)],
+])
+def test_text_type_requires_one_unambiguous_detail_row(rows):
     assert cv.extract_describe_extended_type(rows) is None
     assert cv.is_type_managed(rows) is False
+    assert cv.is_type_external(rows) is False
 
 
 # --------------------------------------------------------------------------- #
-# build_convert_command re-export
+# build_convert_command
 # --------------------------------------------------------------------------- #
 
-def test_build_convert_command_reexport():
+def test_build_convert_command_variants():
     assert cv.build_convert_command("c.s.t", False) == "ALTER TABLE c.s.t SET MANAGED;"
     assert cv.build_convert_command("c.s.t", True) == "ALTER TABLE c.s.t SET MANAGED TRUNCATE UNIFORM HISTORY;"
 
 
 # --------------------------------------------------------------------------- #
-# reassert_gating — managed-location hard blocker
+# reassert_gating and live metadata reads
 # --------------------------------------------------------------------------- #
+
+class _Row(dict):
+    def asDict(self):
+        return dict(self)
+
 
 class _FakeDF:
     def __init__(self, rows):
@@ -108,24 +132,129 @@ class _FakeDF:
 
 
 class _FakeSpark:
-    """Returns configurable rows for DESCRIBE EXTENDED; truthy rows otherwise."""
+    """Recording metadata reader. A successful text reply must never mask a bad JSON read."""
 
-    def __init__(self, describe_type=None):
-        self._type = describe_type
+    def __init__(self, json_rows, *, text_rows=None, detail_rows=None):
+        self.queries = []
+        self.json_rows = json_rows
+        self.text_rows = text_rows if text_rows is not None else [_HEADER, ("Type", "EXTERNAL")]
+        self.detail_rows = detail_rows if detail_rows is not None else [_Row(properties={})]
 
     def sql(self, q):
-        if "DESCRIBE EXTENDED" in q:
-            return _FakeDF([("Type", self._type)] if self._type else [("Provider", "delta")])
-        return _FakeDF([("ok",)])  # DESCRIBE DETAIL succeeds
+        self.queries.append(q)
+        rows = {
+            _JSON_SQL: self.json_rows,
+            _TEXT_SQL: self.text_rows,
+            "DESCRIBE DETAIL c.s.t": self.detail_rows,
+        }[q]
+        if isinstance(rows, Exception):
+            raise rows
+        return _FakeDF(rows)
 
 
-def _gate(describe_type=None, **kw):
+def _gate(describe_type="EXTERNAL", *, spark=None, **kw):
     base = dict(
         full_name_bt="c.s.t", uniform_iceberg_enabled=False,
         has_path_based_access=False, supports_truncate_uniform=True,
+        managed_location_status=loc.ML_CONFIGURED,
     )
     base.update(kw)
-    return cv.reassert_gating(_FakeSpark(describe_type), **base)
+    if spark is None:
+        spark = _FakeSpark([(json.dumps({"type": describe_type}),)])
+    return cv.reassert_gating(spark, **base)
+
+
+@pytest.mark.parametrize("kind,disposition", [
+    ("EXTERNAL", "READY"), ("MANAGED", "ALREADY_MANAGED"),
+])
+def test_live_and_post_reads_use_json_table_type_not_a_column(kind, disposition):
+    payload = {"type": kind, "columns": [{"name": "type", "type": {"name": "string"}}]}
+    spark = _FakeSpark([(json.dumps(payload),)])
+    assert _gate(spark=spark) == {"disposition": disposition, "blockers": []}
+    assert cv.verify_managed(spark, "c.s.t") is (kind == "MANAGED")
+    assert cv.verify_external(spark, "c.s.t") is (kind == "EXTERNAL")
+    assert spark.queries.count(_JSON_SQL) == 3
+    assert _TEXT_SQL not in spark.queries
+
+
+@pytest.mark.parametrize("rows", [
+    [], [(None,)], [("not JSON",)], [('["EXTERNAL"]',)],
+    [('{"columns":[{"name":"type","type":"MANAGED"}]}',)],
+    [('{"type":null}',)], [('{"type":" "}',)], [('{"type":false}',)],
+    [('{"type":"MANAGED","type":"EXTERNAL"}',)],
+    [('{"type":"EXTERNAL","type":"EXTERNAL"}',)],
+    [('{"type":"EXTERNAL","Type":"MANAGED"}',)],
+    [('{"type":"EXTERNAL","table_type":"MANAGED"}',)],
+    [('{"type":"EXTERNAL","num_rows":NaN}',)],
+    [('{"type":"MANAGED"}',), ('{"type":"EXTERNAL"}',)],
+    [('{"type":"MANAGED"}', "extra")],
+    [_HEADER, ("Type", "EXTERNAL")],
+])
+def test_missing_or_ambiguous_json_never_falls_back_or_verifies(rows):
+    spark = _FakeSpark(rows)
+    assert _gate(spark=spark) == {"disposition": "BLOCKED", "blockers": ["table_type_unavailable"]}
+    assert not cv.verify_managed(spark, "c.s.t")
+    assert not cv.verify_external(spark, "c.s.t")
+    assert spark.queries == [_JSON_SQL] * 3
+
+
+@pytest.mark.parametrize("error", [
+    PermissionError("permission denied for DESCRIBE TABLE EXTENDED c.s.t AS JSON"),
+    TimeoutError("AS JSON timeout"),
+    PermissionError("[PARSE_SYNTAX_ERROR] Syntax error at or near 'AS'."),
+    TimeoutError("[PARSE_SYNTAX_ERROR] Syntax error at or near 'JSON'."),
+    RuntimeError("[PARSE_SYNTAX_ERROR] Syntax error at or near 'c'."),
+    RuntimeError("unsupported operation"),
+])
+def test_type_read_failure_is_not_a_legacy_syntax_signal(error):
+    spark = _FakeSpark(error)
+    assert _gate(spark=spark) == {"disposition": "BLOCKED", "blockers": ["table_type_unavailable"]}
+    # Post-read failures retain the original exception for the worker's failure audit.
+    for verify in (cv.verify_managed, cv.verify_external):
+        with pytest.raises(type(error)):
+            verify(spark, "c.s.t")
+    assert spark.queries == [_JSON_SQL] * 3
+
+
+@pytest.mark.parametrize("kind,disposition", [
+    ("EXTERNAL", "READY"), ("MANAGED", "ALREADY_MANAGED"),
+])
+def test_only_unsupported_json_syntax_enables_scoped_legacy_read(kind, disposition):
+    error = RuntimeError("[PARSE_SYNTAX_ERROR] Syntax error at or near 'AS': extra input 'AS'.")
+    spark = _FakeSpark(error, text_rows=[
+        _Row(col_name="type", data_type="string"),
+        _Row(col_name="# Detailed Table Information", data_type=None),
+        _Row(col_name="Type", data_type=kind),
+    ])
+    assert _gate(spark=spark) == {"disposition": disposition, "blockers": []}
+    assert cv.verify_managed(spark, "c.s.t") is (kind == "MANAGED")
+    assert cv.verify_external(spark, "c.s.t") is (kind == "EXTERNAL")
+    assert [q for q in spark.queries if "EXTENDED" in q] == [_JSON_SQL, _TEXT_SQL] * 3
+
+
+def test_unsupported_json_and_ambiguous_legacy_type_still_blocks():
+    class ParseError(Exception):
+        def getCondition(self):
+            return "PARSE_SYNTAX_ERROR"
+
+        def getMessageParameters(self):
+            return {"error": "'JSON'"}
+
+    spark = _FakeSpark(ParseError(), text_rows=[_HEADER, ("Type", "MANAGED"), ("Type", "EXTERNAL")])
+    assert _gate(spark=spark) == {"disposition": "BLOCKED", "blockers": ["table_type_unavailable"]}
+    assert not cv.verify_managed(spark, "c.s.t")
+    assert not cv.verify_external(spark, "c.s.t")
+    assert spark.queries == [_JSON_SQL, _TEXT_SQL] * 3
+
+
+def test_spark_error_class_can_identify_json_syntax_without_message_prefix():
+    class ParseError(Exception):
+        def getErrorClass(self):
+            return "PARSE_SYNTAX_ERROR"
+
+    spark = _FakeSpark(ParseError("Syntax error at or near 'AS'."))
+    assert cv.verify_external(spark, "c.s.t")
+    assert spark.queries == [_JSON_SQL, _TEXT_SQL]
 
 
 def test_reassert_gating_has_no_columnmapping_gate():
@@ -165,11 +294,19 @@ def test_reassert_gating_ready_when_managed_location_configured():
     assert res["blockers"] == []
 
 
-def test_reassert_gating_ready_when_status_omitted():
-    # None => caller did not check (backward-compatible); does not block on its own.
-    res = _gate()
-    assert res["disposition"] == cv.DISPOSITION_READY
-    assert "no_managed_location" not in res["blockers"]
+def test_reassert_gating_blocks_when_status_omitted():
+    res = cv.reassert_gating(
+        _FakeSpark([('{"type":"EXTERNAL"}',)]), full_name_bt="c.s.t", uniform_iceberg_enabled=False,
+        has_path_based_access=False, supports_truncate_uniform=True,
+    )
+    assert res == {"disposition": "BLOCKED", "blockers": ["managed_location_unresolved"]}
+
+
+@pytest.mark.parametrize("status", [None, "", "UNKNOWN", "CONFIGURED?", True])
+def test_only_configured_is_positive_location_evidence(status):
+    assert _gate(managed_location_status=status) == {
+        "disposition": "BLOCKED", "blockers": ["managed_location_unresolved"],
+    }
 
 
 def test_reassert_gating_blocks_when_no_managed_location():
@@ -184,6 +321,57 @@ def test_reassert_gating_blocks_when_managed_location_unresolved():
     assert res["disposition"] == cv.DISPOSITION_BLOCKED
     assert loc.NOTE_MANAGED_LOCATION_UNRESOLVED in res["blockers"]
     assert loc.NOTE_NO_MANAGED_LOCATION not in res["blockers"]
+
+
+@pytest.mark.parametrize("flag,blocker", [
+    ("has_path_based_access", "access_evidence_unavailable"),
+    ("path_redirect_held", "access_evidence_unavailable"),
+    ("uniform_iceberg_enabled", "uniform_evidence_unavailable"),
+    ("recent_compaction", "compaction_history_unavailable"),
+    ("recent_write", "write_history_unavailable"),
+    ("recent_vacuum", "vacuum_history_unavailable"),
+])
+@pytest.mark.parametrize("unknown", [None, 0, "false"])
+def test_only_boolean_gate_flags_are_evidence(flag, blocker, unknown):
+    assert _gate(**{flag: unknown}) == {"disposition": "BLOCKED", "blockers": [blocker]}
+
+
+def test_unknown_and_disabled_checks_do_not_erase_positive_blockers():
+    result = _gate(has_path_based_access=True, path_redirect_held=None,
+                   recent_compaction=None, recent_write=False, recent_vacuum=True)
+    assert result["disposition"] == "BLOCKED"
+    assert set(result["blockers"]) == {
+        "path_based_access_must_be_fixed_first", "access_evidence_unavailable",
+        "compaction_history_unavailable", "recent_vacuum_activity",
+    }
+
+
+@pytest.mark.parametrize("value", [False, None, "NO_RECORDED_ACTIVITY", 0])
+def test_enabled_vacuum_window_requires_an_actual_covered_observation(value):
+    verdict = cv.apply_activity(_gate(), compaction=False, write=False, vacuum=value, window_minutes=120,
+                                vacuum_confirmed=True, maintenance_verified=True)
+    assert verdict["disposition"] == "BLOCKED"
+    assert verdict["blockers"] == ["vacuum_history_unavailable"]
+    assert verdict["vacuum_window"]["history"] == "UNAVAILABLE"
+
+
+@pytest.mark.parametrize("minutes", [False, 0.0, "0", -1])
+def test_ambiguous_window_never_selects_the_disabled_policy(minutes):
+    verdict = cv.apply_activity(_gate(), compaction=False, write=False, vacuum=False, window_minutes=minutes,
+                                vacuum_confirmed=True, maintenance_verified=True)
+    assert verdict["disposition"] == "BLOCKED"
+    assert "vacuum_history_unavailable" in verdict["blockers"]
+
+
+def test_missing_type_still_reports_known_activity_without_attempting_a_fallback():
+    spark = _FakeSpark(PermissionError("denied"))
+    result = _gate(spark=spark, recent_write=True, recent_compaction=True, recent_vacuum=None)
+    assert result["disposition"] == "BLOCKED"
+    assert set(result["blockers"]) == {
+        "table_type_unavailable", "recent_compaction_activity",
+        "recent_write_activity", "vacuum_history_unavailable",
+    }
+    assert spark.queries == [_JSON_SQL]
 
 
 def test_reassert_gating_blocks_on_recent_compaction():
@@ -408,7 +596,7 @@ def test_build_unset_command_reexport():
 
 
 def test_rollback_window_allowed_within_14_days():
-    now = datetime(2026, 1, 20)
+    now = datetime(2026, 1, 20, tzinfo=timezone.utc)
     end = now - timedelta(days=10)
     out = cv.rollback_window_status(end, now=now)
     assert out["allowed"] is True
@@ -416,7 +604,7 @@ def test_rollback_window_allowed_within_14_days():
 
 
 def test_rollback_window_refused_after_14_days():
-    now = datetime(2026, 1, 20)
+    now = datetime(2026, 1, 20, tzinfo=timezone.utc)
     end = now - timedelta(days=15)
     out = cv.rollback_window_status(end, now=now)
     assert out["allowed"] is False
@@ -424,47 +612,53 @@ def test_rollback_window_refused_after_14_days():
 
 
 def test_rollback_window_boundary_exactly_14_days():
-    now = datetime(2026, 1, 20)
+    now = datetime(2026, 1, 20, tzinfo=timezone.utc)
     end = now - timedelta(days=14)
-    assert cv.rollback_window_status(end, now=now)["allowed"] is True
+    assert cv.rollback_window_status(end, now=now)["allowed"] is False
+
+
+@pytest.mark.parametrize("age, limit, expected", [
+    (14, 15, False), (15, 30, False), (7, 7, False), (6, 7, True),
+    (1, None, False), (1, float("inf"), False),
+])
+def test_rollback_window_optional_limit_can_only_shorten(age, limit, expected):
+    now = datetime(2026, 1, 20, tzinfo=timezone.utc)
+    out = cv.rollback_window_status(now - timedelta(days=age), now, window_days=limit)
+    assert out["allowed"] is expected
 
 
 def test_rollback_window_no_end_time_refused():
-    out = cv.rollback_window_status(None, now=datetime(2026, 1, 20))
+    out = cv.rollback_window_status(None, now=datetime(2026, 1, 20, tzinfo=timezone.utc))
     assert out["allowed"] is False
     assert out["days_elapsed"] is None
 
 
-def test_rollback_window_negative_elapsed_clamped():
-    now = datetime(2026, 1, 20)
+def test_rollback_window_negative_elapsed_refused():
+    now = datetime(2026, 1, 20, tzinfo=timezone.utc)
     end = now + timedelta(hours=1)  # clock skew
     out = cv.rollback_window_status(end, now=now)
-    assert out["allowed"] is True
-    assert out["days_elapsed"] == 0.0
+    assert out["allowed"] is False
+    assert out["days_elapsed"] is None
 
 
 def test_rollback_window_mixed_naive_and_aware_datetimes():
-    # Regression: audit-log end_time collected from Spark is tz-naive while now is
-    # tz-aware UTC. Subtracting them must not raise; naive is treated as UTC.
     now = datetime(2026, 1, 20, tzinfo=timezone.utc)
     end_naive = datetime(2026, 1, 10)  # 10 days earlier, naive
     out = cv.rollback_window_status(end_naive, now=now)
-    assert out["allowed"] is True
-    assert out["days_elapsed"] == pytest.approx(10.0, abs=0.1)
+    assert out["allowed"] is False
+    assert out["days_elapsed"] is None
 
 
-def test_rollback_window_aware_end_naive_now():
-    # The reverse mismatch is also handled.
-    now_naive = datetime(2026, 1, 20)
-    end_aware = datetime(2026, 1, 18, tzinfo=timezone.utc)
-    out = cv.rollback_window_status(end_aware, now=now_naive)
-    assert out["allowed"] is True
-    assert out["days_elapsed"] == pytest.approx(2.0, abs=0.1)
+@pytest.mark.parametrize("invalid_now", [None, "invalid", datetime(2026, 1, 20)])
+def test_rollback_window_invalid_clock(invalid_now):
+    out = cv.rollback_window_status(datetime(2026, 1, 18, tzinfo=timezone.utc), now=invalid_now)
+    assert out["allowed"] is False
+    assert out["days_elapsed"] is None
 
 
 def test_is_type_external():
-    assert cv.is_type_external([("Type", "EXTERNAL")]) is True
-    assert cv.is_type_external([("Type", "MANAGED")]) is False
+    assert cv.is_type_external([_HEADER, ("Type", "EXTERNAL")]) is True
+    assert cv.is_type_external([_HEADER, ("Type", "MANAGED")]) is False
     assert cv.is_type_external([("Provider", "delta")]) is False
 
 
@@ -487,14 +681,26 @@ def test_post_rollback_checklist_minimal():
     assert "abandoned managed location" in items[0]
 
 
+def test_post_rollback_restart_proof_never_crosses_actor_or_workspace():
+    row = dict(full_name="c.s.t", type="STRUCTURED_STREAMING", role="WRITE",
+               job_or_pipeline_id="7", entity_type="JOB", actor_workspace_id="11")
+    rows = [row, dict(row, entity_type="NOTEBOOK"), dict(row, actor_workspace_id="22"),
+            dict(row, type="DLT", entity_type="PIPELINE")]
+    for proof, remaining in [({"7"}, 4), ({'["11","JOB","7"]'}, 3)]:
+        text = "\n".join(cv.post_rollback_checklist(
+            full_name="c.s.t", streaming_rows=rows, restored_stream_targets=proof))
+        assert f"Restart {remaining} streaming" in text
+
+
 def test_post_rollback_checklist_omits_restored_streams_and_notes_them():
     items = cv.post_rollback_checklist(
         full_name="c.s.t",
         streaming_rows=[
-            {"type": "DLT", "role": "WRITE", "job_or_pipeline_id": "p1", "owner": "u"},
+            {"full_name": "c.s.t", "type": "DLT", "role": "WRITE", "job_or_pipeline_id": "p1",
+             "owner": "u", "entity_type": "PIPELINE", "actor_workspace_id": "11"},
             {"type": "STRUCTURED_STREAMING", "role": "WRITE", "job_or_pipeline_id": "j2", "owner": "u"},
         ],
-        restored_stream_targets={"p1"},
+        restored_stream_targets={'["11","PIPELINE","p1"]'},
     )
     joined = "\n".join(items)
     # p1 was restarted by the restore pass -> verified summary line, not an advisory reminder.
@@ -509,8 +715,9 @@ def test_post_rollback_checklist_omits_restored_streams_and_notes_them():
 def test_post_rollback_checklist_all_restored_has_no_advisory_restart():
     items = cv.post_rollback_checklist(
         full_name="c.s.t",
-        streaming_rows=[{"type": "DLT", "role": "WRITE", "job_or_pipeline_id": "p1", "owner": "u"}],
-        restored_stream_targets={"p1"},
+        streaming_rows=[{"full_name": "c.s.t", "type": "DLT", "role": "WRITE", "job_or_pipeline_id": "p1",
+                         "owner": "u", "entity_type": "PIPELINE", "actor_workspace_id": "11"}],
+        restored_stream_targets={'["11","PIPELINE","p1"]'},
     )
     joined = "\n".join(items)
     assert "Restarted 1 streaming" in joined
@@ -520,7 +727,8 @@ def test_post_rollback_checklist_all_restored_has_no_advisory_restart():
 # --------------------------------------------------------------------------- #
 # resolve_uniform — live Iceberg-reads re-check before building the convert command
 # --------------------------------------------------------------------------- #
-_ICEBERG = {"delta.universalFormat.enabledFormats": "iceberg"}
+_FORMATS = "delta.universalFormat.enabledFormats"
+_ICEBERG = {_FORMATS: "iceberg"}
 
 
 def test_resolve_uniform_live_iceberg_after_profiling_uses_truncate():
@@ -541,32 +749,82 @@ def test_resolve_uniform_agreement_has_no_note():
     assert cv.resolve_uniform(None, {}) == (False, None)
 
 
-def test_resolve_uniform_unreadable_falls_back_to_the_snapshot():
-    assert cv.resolve_uniform(True, None) == (True, None)
-    assert cv.resolve_uniform(False, None) == (False, None)
+@pytest.mark.parametrize("snapshot", [True, False, None])
+def test_unreadable_uniform_never_uses_a_snapshot_or_builds_a_command(snapshot):
+    uniform, note = cv.resolve_uniform(snapshot, None)
+    assert uniform is None and "unavailable" in note.lower()
+    assert _gate(uniform_iceberg_enabled=uniform) == {
+        "disposition": "BLOCKED", "blockers": ["uniform_evidence_unavailable"],
+    }
+    with pytest.raises(ValueError, match="uniform_evidence_unavailable"):
+        cv.build_convert_command("c.s.t", uniform)
 
 
-class _DetailSpark:
-    def __init__(self, rows=None, fail=False):
-        self.rows, self.fail = rows, fail
-
-    def sql(self, stmt):
-        assert stmt.startswith("DESCRIBE DETAIL ")
-        if self.fail:
-            raise RuntimeError("boom")
-        return self
-
-    def collect(self):
-        return self.rows
-
-
-class _Row(dict):
-    def asDict(self):
-        return dict(self)
+@pytest.mark.parametrize("properties", [
+    [], {None: "value"}, {"": "value"}, {"someKey": None},
+    {_FORMATS: False}, {_FORMATS: ["iceberg"]}, {_FORMATS: None}, {_FORMATS: ""},
+    {_FORMATS: "noticeberg"}, {_FORMATS: "iceberg,"}, {_FORMATS: "iceberg,,hudi"},
+    {_FORMATS: "unknown"}, {_FORMATS: "iceberg,Iceberg"},
+    {_FORMATS: "iceberg", _FORMATS.lower(): "hudi"},
+])
+def test_malformed_live_properties_cannot_choose_either_uniform_command(properties):
+    uniform, note = cv.resolve_uniform(True, properties)
+    assert uniform is None and "unavailable" in note.lower()
+    spark = _FakeSpark([('{"type":"EXTERNAL"}',)], detail_rows=[_Row(properties=properties)])
+    assert cv.read_live_properties(spark, "c.s.t") is None
+    assert _gate(spark=spark)["blockers"] == ["uniform_evidence_unavailable"]
 
 
-def test_read_live_properties_edge():
-    assert cv.read_live_properties(_DetailSpark(fail=True), "t") is None
-    assert cv.read_live_properties(_DetailSpark(rows=[]), "t") is None
-    assert cv.read_live_properties(_DetailSpark(rows=[_Row(properties=None)]), "t") == {}
-    assert cv.read_live_properties(_DetailSpark(rows=[_Row(properties=_ICEBERG)]), "t") == _ICEBERG
+@pytest.mark.parametrize("properties,uniform", [
+    ({}, False), ({"other": "iceberg"}, False),
+    ({_FORMATS: "compatibility"}, False), ({_FORMATS: "hudi"}, False),
+    (_ICEBERG, True), ({_FORMATS: " Iceberg, hudi "}, True), ({_FORMATS.lower(): "ICEBERG"}, True),
+])
+def test_explicit_properties_map_decides_uniform(properties, uniform):
+    spark = _FakeSpark([('{"type":"EXTERNAL"}',)], detail_rows=[_Row(properties=properties)])
+    props = cv.read_live_properties(spark, "c.s.t")
+    assert props == properties
+    assert cv.resolve_uniform(uniform, props) == (uniform, None)
+    assert _gate(spark=spark, uniform_iceberg_enabled=uniform)["disposition"] == "READY"
+
+
+@pytest.mark.parametrize("rows", [
+    [], [_Row()], [_Row(properties=None)], [_Row(properties=[])],
+    [_Row(properties=[(_FORMATS, "iceberg")])],
+    [_Row(properties={}), _Row(properties=_ICEBERG)],
+])
+def test_detail_requires_one_row_with_a_properties_map(rows):
+    spark = _FakeSpark([('{"type":"EXTERNAL"}',)], detail_rows=rows)
+    assert cv.read_live_properties(spark, "c.s.t") is None
+    assert "uniform_evidence_unavailable" in _gate(spark=spark)["blockers"]
+
+
+@pytest.mark.parametrize("error,blocker", [
+    (PermissionError("PERMISSION_DENIED"), "convert_identity_cannot_read"),
+    (RuntimeError("broken log"), "corrupted_or_inaccessible"),
+])
+def test_failed_detail_keeps_precise_blocker_as_well_as_unavailable_uniform(error, blocker):
+    spark = _FakeSpark([('{"type":"EXTERNAL"}',)], detail_rows=error)
+    props = cv.read_live_properties(spark, "c.s.t")
+    assert props is None
+    result = _gate(spark=spark, uniform_iceberg_enabled=cv.resolve_uniform(False, props)[0])
+    assert result["disposition"] == "BLOCKED"
+    assert set(result["blockers"]) == {blocker, "uniform_evidence_unavailable"}
+
+
+@pytest.mark.parametrize("planned,properties", [(True, {}), (False, _ICEBERG)])
+def test_gate_rejects_uniform_change_between_resolution_and_detail_check(planned, properties):
+    spark = _FakeSpark([('{"type":"EXTERNAL"}',)], detail_rows=[_Row(properties=properties)])
+    assert _gate(spark=spark, uniform_iceberg_enabled=planned) == {
+        "disposition": "BLOCKED", "blockers": ["uniform_evidence_unavailable"],
+    }
+
+
+def test_uniform_requires_proven_runtime_support_and_keeps_runtime_blocker():
+    spark = _FakeSpark([('{"type":"EXTERNAL"}',)], detail_rows=[_Row(properties=_ICEBERG)])
+    assert _gate(spark=spark, uniform_iceberg_enabled=True, supports_truncate_uniform=False) == {
+        "disposition": "BLOCKED", "blockers": ["runtime_below_17_2_uniform"],
+    }
+    for unknown in (None, "true", 1):
+        result = _gate(spark=spark, uniform_iceberg_enabled=True, supports_truncate_uniform=unknown)
+        assert result == {"disposition": "BLOCKED", "blockers": ["uniform_evidence_unavailable"]}

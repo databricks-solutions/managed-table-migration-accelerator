@@ -10,6 +10,11 @@ import { toInputSchema } from './schema.js';
 import { isMutating } from './tiers.js';
 import { backendStepJobAlias } from './stepJobAlias.testutil.js';
 
+const confirmations = { confirm_compaction_paused: true, confirm_vacuum_window: true };
+const digest = 'ab01'.repeat(16);
+const wave = { wave_ids: 'wave_01', expected_plan_run_id: 'p1', expected_scope_digest: digest };
+const batch = { plan_run_id: 'p1', batch_id: 'b1', expected_batch_digest: digest };
+
 describe('job-tools', () => {
   it('exposes only non-mutating stages in v1', () => {
     const a = exposedAliases({});
@@ -64,12 +69,49 @@ describe('job-tools', () => {
       expect(d, alias).toMatch(/requires confirm=true/);
     }
   });
-  it('the convert description names confirm_compaction_paused=true as an attestation, not a downgrade', () => {
-    const d = TOOL_DESCRIPTION.convert;
+  it.each([
+    ['convert', wave, 'mtm_conversion_preflight', 'expected_scope_digest'],
+    ['bulk_convert', batch, 'mtm_get_bulk_status', 'expected_batch_digest'],
+  ] as const)('%s accepts only the reviewed identity and two explicit job attestations', (alias, scope, review, digestKey) => {
+    const d = TOOL_DESCRIPTION[alias];
+    expect(d).toContain(review);
+    for (const key of Object.keys(scope)) expect(d).toContain(key);
     expect(d).toMatch(/confirm_compaction_paused=true/);
     expect(d).toMatch(/not a downgrade/);
     expect(d).toMatch(/requires confirm=true/i);
-    expect(MCP_CONVERT_SCHEMA.safeParse({ target_schema: 'cat.sales', confirm_compaction_paused: true }).success).toBe(true);
+    expect(d).toMatch(/confirm_vacuum_window/);
+    expect(d).toMatch(/fresh.*explicit.*human/i);
+    expect(d).toMatch(/no VACUUM.*120 min/i);
+    expect(d).toMatch(/active.*scheduled.*through conversion/i);
+    expect(d).toMatch(/logging.*incomplete/i);
+    const schema = mcpParamsSchema(alias)!;
+    const request = { ...scope, ...confirmations };
+    expect(schema.parse(request)).toEqual(request);
+    const json = toInputSchema(schema);
+    expect(Object.keys(json.properties ?? {}).sort()).toEqual(Object.keys(request).sort());
+    expect(json.required).toEqual(expect.arrayContaining(Object.keys(request)));
+    for (const key of Object.keys(confirmations)) {
+      for (const value of [undefined, false, 'true', 1]) {
+        expect(schema.safeParse({ ...request, [key]: value }).success, key).toBe(false);
+      }
+    }
+    for (const key of Object.keys(scope)) {
+      for (const value of [undefined, '', '  ']) {
+        expect(schema.safeParse({ ...request, [key]: value }).success, key).toBe(false);
+      }
+    }
+    for (const value of [digest.slice(1), digest + '0', digest.toUpperCase(), 'x'.repeat(64), digest + '\n']) {
+      expect(schema.safeParse({ ...request, [digestKey]: value }).success, value).toBe(false);
+    }
+    const bypasses = {
+      require_compaction_frozen: false, require_streams_stopped: false, require_pre_convert_actions_cleared: false,
+      require_writers_stopped: false, require_ownership_leased: false, require_owning_workspace: false,
+      owning_workspace: '123', allow_unreviewed: true, include_streaming: true,
+      recent_optimize_minutes: 0, convert_max_tables_per_wave: 1,
+    };
+    for (const [key, value] of Object.entries(bypasses)) {
+      expect(schema.safeParse({ ...request, [key]: value }).success, key).toBe(false);
+    }
   });
   it('the enable_optimization description names the D3 args and the explicit-only decline', () => {
     const d = TOOL_DESCRIPTION.enable_optimization;
@@ -83,24 +125,19 @@ describe('job-tools', () => {
     expect(d).toMatch(/requires confirm=true/);
   });
 
-  describe('MCP_CONVERT_SCHEMA (tightened — no downgrade knobs)', () => {
-    it('accepts a valid selector scope', () => {
-      expect(MCP_CONVERT_SCHEMA.safeParse({ target_schema: 'cat.sales' }).success).toBe(true);
-    });
-    it('REJECTS require_compaction_frozen', () => {
-      expect(MCP_CONVERT_SCHEMA.safeParse({ target_schema: 'cat.sales', require_compaction_frozen: false }).success).toBe(false);
-    });
-    it('REJECTS require_streams_stopped', () => {
-      expect(MCP_CONVERT_SCHEMA.safeParse({ wave_ids: 'w1', require_streams_stopped: false }).success).toBe(false);
-    });
-    it('REJECTS require_pre_convert_actions_cleared', () => {
-      expect(MCP_CONVERT_SCHEMA.safeParse({ wave_ids: 'w1', require_pre_convert_actions_cleared: false }).success).toBe(false);
-    });
-    it('REJECTS require_writers_stopped', () => {
-      expect(MCP_CONVERT_SCHEMA.safeParse({ wave_ids: 'w1', require_writers_stopped: false }).success).toBe(false);
-    });
-    it('still enforces the selector rules (empty scope rejected)', () => {
-      expect(MCP_CONVERT_SCHEMA.safeParse({}).success).toBe(false);
+  describe('MCP_CONVERT_SCHEMA (one reviewed wave only)', () => {
+    it.each([{}, { wave_ids: 'wave_01' }, { target_schema: 'cat.sales' }, { bucket: 'streaming' }])(
+      'rejects an unreviewed selector: %j', (scope) => {
+        expect(MCP_CONVERT_SCHEMA.safeParse({ ...confirmations, ...scope }).success).toBe(false);
+      },
+    );
+    it.each([
+      { wave_ids: 'wave_01,wave_02' }, { wave_ids: 'wave_01,' }, { wave_ids: 'wave_01,wave_01' },
+      { wave_ids: ' wave_01' }, { wave_ids: 'wave_01 ' }, { target_schema: '' }, { bucket: '' },
+      { target_schema: 'cat.sales' }, { bucket: 'streaming' }, { plan_run_id: 'p1' }, { wave_id: 'wave_01' },
+      { batch_id: 'b1' }, { expected_batch_digest: digest },
+    ])('rejects malformed, competing and internal selectors: %j', (extra) => {
+      expect(MCP_CONVERT_SCHEMA.safeParse({ ...confirmations, ...wave, ...extra }).success).toBe(false);
     });
   });
 });

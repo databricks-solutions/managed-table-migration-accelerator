@@ -79,13 +79,13 @@ function LocationRow({ v, pal }: { v: LocationPlanView; pal: Palette }) {
       {/* From (source root) → To (managed root or status phrase) */}
       <div className="mt-1 flex flex-col gap-1 sm:flex-row sm:items-start sm:gap-2">
         <div className="min-w-0 flex-1">
-          <div className={`text-[9px] font-semibold uppercase tracking-[0.08em] ${pal.muted}`}>From</div>
+          <div className={`text-[9px] font-semibold uppercase tracking-[0.08em] ${pal.muted}`}>Source root</div>
           <div className={`break-all font-mono text-[11px] ${pal.strong}`}>{v.sourceLabel}</div>
         </div>
         <MoveRight className={`mt-3 hidden size-3.5 shrink-0 sm:block ${pal.muted}`} aria-hidden />
         <ArrowRight className={`mt-0.5 size-3.5 shrink-0 sm:hidden ${pal.muted}`} aria-hidden />
         <div className="min-w-0 flex-1">
-          <div className={`text-[9px] font-semibold uppercase tracking-[0.08em] ${pal.muted}`}>To (managed)</div>
+          <div className={`text-[9px] font-semibold uppercase tracking-[0.08em] ${pal.muted}`}>Managed root</div>
           {v.managedRoot ? (
             <div className={`break-all font-mono text-[11px] ${pal.strong}`}>
               {v.managedRoot}
@@ -103,7 +103,7 @@ function LocationRow({ v, pal }: { v: LocationPlanView; pal: Palette }) {
             >
               {warn ? <TriangleAlert className="size-3" aria-hidden /> : null}
               {v.managedStatus === 'NOT_EVALUATED'
-                ? 'resolved by the dry-run'
+                ? 'not verified'
                 : v.managedStatus === 'NOT_CONFIGURED'
                   ? 'not configured'
                   : 'could not be resolved'}

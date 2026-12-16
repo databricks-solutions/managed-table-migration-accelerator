@@ -179,6 +179,17 @@ def test_blocker_registry_covers_every_owning_constant():
     assert owned <= tm.BLOCKER_TOKENS
 
 
+def test_convert_evidence_and_dispatch_tokens_are_registered():
+    assert "VACUUM_WINDOW" in tm.GATE_KINDS
+    assert {
+        "table_type_unavailable", "uniform_evidence_unavailable", "access_evidence_unavailable",
+        "compaction_history_unavailable", "write_history_unavailable", "vacuum_history_unavailable",
+        "vacuum_window_unconfirmed", "maintenance_suspension_unverified",
+        "convert_authority_denied", "convert_authority_unknown", "already_managed_at_dispatch",
+        "conversion_evidence_unavailable", "uniform_changed_at_dispatch",
+    } <= tm.BLOCKER_TOKENS
+
+
 def test_convert_error_classes_match_classifier():
     """Every class classify_convert_error can return is a registered blocker token."""
     import inspect

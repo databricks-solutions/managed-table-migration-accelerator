@@ -33,7 +33,7 @@ export function EstateSubline({ className }: { className?: string }) {
         <>
           {' — '}
           <Link to="/blocked" className="font-medium text-primary hover:underline">
-            see Blocked &amp; review
+            see Needs attention
           </Link>
         </>
       )}

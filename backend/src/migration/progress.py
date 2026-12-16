@@ -127,12 +127,12 @@ WITH joined AS (
          -- Expressed as boolean arithmetic so the wave_state derivation stays the
          -- first branch expression in this builder.
          CAST((
-           (m.has_streaming_writer AND p.bucket <> 'streaming')
+           m.full_name IS NULL OR (m.has_streaming_writer AND p.bucket <> 'streaming')
            OR (m.needs_compatibility_mode AND p.bucket IN ('share','final_large','pilot','normal'))
            OR (m.is_delta_shared AND p.bucket IN ('final_large','pilot','normal'))
          ) AS INT) AS flag_outranks_bucket
   FROM {wave_plan} p
-  JOIN {manifest} m USING (full_name)
+  LEFT JOIN {manifest} m ON m.full_name = p.full_name
 ),
 agg AS (
   SELECT
@@ -155,7 +155,7 @@ agg AS (
     COUNT_IF(({_ACTIVE}) AND optimize_run_at IS NULL) AS optimize_uncovered,
     COUNT_IF(({_ACTIVE}) AND optimize_po_declined = true) AS po_declined_tables,
     COUNT_IF(convert_window_ready = true) AS ready_now_count,
-    SUM(flag_outranks_bucket) AS flags_outranking,
+    COALESCE(SUM(flag_outranks_bucket), 0) AS flags_outranking,
     -- Wave writer-schedule rollup: mirrors job_schedule.wave_schedule_safety +
     -- _VERDICT_RANK (single source of truth in Python; this CASE is the pinned mirror).
     -- Worst (min-rank) member verdict governs the wave; NULL verdicts map to UNKNOWN (2).
@@ -266,3 +266,140 @@ SELECT
     ELSE 'PLANNED'
   END AS wave_state
 FROM with_actions"""
+
+
+def recommendation_inventory_sql(catalog, schema):
+    """Keep both orphans. Only the manifest's accepted validation attempt can attest its cycle."""
+    from . import actions
+
+    db = f"{catalog}.{schema}"
+    deferrable = ", ".join(f"'{k}'" for k in sorted(actions.DEFERRABLE_KINDS))
+    return f"""
+WITH validation AS (
+  SELECT full_name, operation_id,
+         COUNT_IF(kind = 'conversion_cycle') AS validation_cycles,
+         MAX(IF(kind = 'conversion_cycle' AND phase = 'STARTED', uc_table_id, NULL)) AS validation_uc_id,
+         MAX(IF(kind = 'conversion_cycle' AND phase = 'STARTED', convert_op, NULL)) AS validation_conversion_op,
+         MAX(IF(kind = 'conversion_cycle', conversion_cycle_id, NULL)) AS validation_cycle_id,
+         COUNT_IF(kind = 'verdict') AS validation_verdicts,
+         COUNT_IF(kind = 'verdict' AND phase = 'SUCCESS' AND to_state = 'VALIDATED') AS validation_successes
+  FROM (
+    SELECT full_name, operation_id, phase, to_state, uc_table_id, conversion_cycle_id,
+           get_json_object(detail, '$.kind') AS kind,
+           get_json_object(detail, '$.conversion_operation_id') AS convert_op
+    FROM {db}.audit_log
+    WHERE action = 'VALIDATE' AND get_json_object(detail, '$.stage') = 'validate'
+  )
+  GROUP BY full_name, operation_id
+), deferred AS (
+  SELECT full_name, COUNT(*) AS deferred_count,
+         COUNT_IF(scope = 'TABLE' AND phase = 'POST_CONVERT' AND action_kind IN ({deferrable})
+                  AND trim(resolution) <> '') AS valid_deferrals
+  FROM {db}.migration_actions WHERE status = 'DEFERRED'
+  GROUP BY full_name
+)
+SELECT m.full_name, m.catalog, m.schema, m.table_name, m.state, m.eligibility, m.state_revision,
+       m.operation_id, m.conversion_cycle_id, m.validation_operation_id, m.validation_failed,
+       coalesce(d.deferred_count, 0) AS deferred_count, coalesce(d.valid_deferrals, 0) AS valid_deferrals,
+       m.table_type, m.has_streaming_writer, m.is_delta_shared, m.needs_compatibility_mode,
+       m.producer_stream, m.optimize_run_at, m.has_below_floor_consumer,
+       m.convert_window_ready, m.convert_window_slack_min,
+       v.validation_cycles, v.validation_uc_id, v.validation_conversion_op,
+       v.validation_verdicts, v.validation_successes,
+       p.full_name AS planned_name, p.catalog AS planned_catalog, p.schema AS planned_schema,
+       p.wave_order, p.wave_id, p.wave_seq_in_group, p.wave_count_in_group, p.plan_run_id,
+       p.group_key, p.bucket, p.planned_table_count, p.has_streaming,
+       p.est_data_copy_minutes, p.est_downtime_minutes, p.downstream_consumer_count
+FROM {db}.table_manifest m
+FULL OUTER JOIN {db}.wave_plan p ON p.full_name = m.full_name
+LEFT JOIN deferred d ON d.full_name = m.full_name
+LEFT JOIN validation v ON v.full_name = m.full_name AND v.operation_id = m.validation_operation_id
+                      AND v.validation_cycle_id = m.conversion_cycle_id"""
+
+
+def conductor_inventory_sql(catalog, schema):
+    """Keep per-table finish receipts out of the shared bulk projection and the wave denominator."""
+    from . import actions, audit
+
+    db = f"{catalog}.{schema}"
+    return f"""
+WITH inventory AS ({recommendation_inventory_sql(catalog, schema)}),
+finish_queue AS (
+  SELECT full_name, sort_array(collect_list(struct(
+           action_key, action_kind, scope, phase, target_kind, target_id, status, resolution,
+           completed_by, unix_micros(completed_at) AS completed_us))) AS finish_actions
+  FROM {db}.migration_actions
+  WHERE action_kind IN ('{actions.KIND_RESHARE_D2D}', '{actions.KIND_ENABLE_COMPAT}')
+  GROUP BY full_name
+), finish_audit AS (
+  SELECT full_name, sort_array(collect_list(struct(
+           audit_id, audit_id_count, action, phase, operator, detail,
+           conversion_cycle_id, uc_table_id, plan_run_id, wave_id,
+           (error_class IS NOT NULL OR error_message IS NOT NULL) AS has_error,
+           (created_at > current_timestamp()) AS in_future,
+           unix_micros(created_at) AS created_us, unix_micros(end_time) AS end_us))) AS finish_events
+  FROM (SELECT *, count(*) OVER (PARTITION BY audit_id) AS audit_id_count FROM {db}.audit_log)
+  WHERE action IN ('{audit.ACTION_RESHARE}', '{audit.ACTION_ENABLE_COMPAT}',
+                   '{audit.ACTION_DEFER_ACTION}', '{audit.ACTION_REOPEN_ACTION}')
+    AND NOT (phase <=> '{audit.PHASE_SKIPPED}')
+  GROUP BY full_name
+)
+SELECT i.*, q.finish_actions, a.finish_events
+FROM inventory i
+LEFT JOIN finish_queue q ON q.full_name = i.full_name
+LEFT JOIN finish_audit a ON a.full_name = i.full_name"""
+
+
+def read_recommendation_snapshot(spark, catalog, schema):
+    """One input path for campaign, estate and scopes. Never turn a failed read into zero work."""
+    from . import cycles, executor, producer_evidence, recommendations, resource_claims, run_ledger, streaming
+
+    def rows(frame):
+        return [r.asDict(recursive=True) for r in frame.collect()]
+
+    def inventory():
+        return sorted(rows(spark.sql(conductor_inventory_sql(catalog, schema))),
+                      key=lambda r: r["full_name"] or "")
+
+    def evidence(members):
+        progress = sorted(rows(spark.table(migration_progress_view_fqn(catalog, schema))),
+                          key=lambda r: (r["catalog"], r["schema"]))
+        waves = sorted(rows(spark.table(wave_status_view_fqn(catalog, schema))), key=lambda r: r["wave_id"])
+        ledger = sorted(executor.select_ledger_rows(spark, executor.freeze_ledger_fqn(catalog, schema), "TRUE"),
+                        key=lambda r: r["ledger_key"])
+        claims = sorted(rows(spark.table(f"{catalog}.{schema}.{resource_claims.RESOURCE_CLAIMS_TABLE}")),
+                        key=lambda r: r["resource_key"])
+        profiles = []
+        if not members:
+            profiles = rows(spark.sql(
+                "SELECT run_id, started_at, finished_at, tables_discovered, system_information_schema_ok "
+                f"FROM {run_ledger.run_ledger_fqn(catalog, schema)} ORDER BY finished_at DESC NULLS FIRST LIMIT 2"))
+            if len(profiles) == 2 and profiles[0]["finished_at"] != profiles[1]["finished_at"]:
+                profiles = profiles[:1]
+        streams, proofs = {}, {}
+        terminal = [m for m in members if m["state"] in ("VALIDATED", "CLEANED", "CONVERTED_EXTERNAL")]
+        for start in range(0, len(terminal), 1000):
+            batch = terminal[start:start + 1000]
+            streams.update(producer_evidence.read_detail(
+                spark, streaming.streaming_plan_fqn(catalog, schema), streaming.STREAM_IDENTITY,
+                [m["full_name"] for m in batch]))
+            proofs.update(cycles.read_cycles(spark, catalog, schema, [
+                m["full_name"] for m in batch if m["state"] != "CONVERTED_EXTERNAL"]))
+        for details in streams.values():
+            details.sort(key=lambda r: tuple(str(r[k]) for k in streaming.STREAM_IDENTITY))
+        return dict(progress=progress, waves=waves, ledger=ledger, claims=claims,
+                    profiles=profiles, streams=streams, proofs=proofs)
+
+    try:
+        members = inventory()
+        observed = evidence(members)
+        # Independent Delta tables: unchanged membership doesn't prove the workload,
+        # claim or queue is unchanged. Compare full identities, not just counts.
+        if inventory() != members:
+            return recommendations.unknown("STALE_MEMBERSHIP")
+        if evidence(members) != observed:
+            return recommendations.unknown("STALE_EVIDENCE")
+        return recommendations.snapshot(inventory=members, **observed)
+    except Exception as exc:
+        print(f"WARN: recommendation evidence unavailable ({type(exc).__name__}: {str(exc)[:180]})")
+        return recommendations.unknown()

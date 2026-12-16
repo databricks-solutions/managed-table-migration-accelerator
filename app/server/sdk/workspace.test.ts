@@ -4,13 +4,21 @@
  * answers onto the app's shapes. This is the ONE test that knows the SDK's shapes: an SDK
  * upgrade rewrites it, and server/sdk/consumers.test.ts must keep passing unchanged.
  */
-import { describe, expect, it } from 'vitest';
+import { createRequire } from 'node:module';
+import { pathToFileURL } from 'node:url';
+import { JobsClient } from '@databricks/sdk-jobs/v2';
+import { describe, expect, it, onTestFinished, vi } from 'vitest';
+import { supportsReviewedJob } from '../jobs/review-capability.js';
+import { reviewedJob } from '../jobs/reviewed-job.testutil.js';
+import { runControlQuery } from '../mcp/read-query.js';
 import {
   bindWorkspace,
   executeWithTimeout,
   requireSucceeded,
   rowObjects,
+  setWorkspaceForTest,
   toNumber,
+  toStatementOutcome,
   type RawClient,
 } from './workspace.js';
 
@@ -119,6 +127,130 @@ describe('jobs', () => {
     expect(calls[0].args).toEqual([{ runId: 3n }]);
   });
 
+  it.each(['convert', 'bulk_convert'] as const)('decodes the %s bundle through the installed Jobs Get SDK offline', async (alias) => {
+    vi.stubEnv('DATABRICKS_JOB_CONDUCTOR', '1');
+    vi.stubEnv('MIGRATION_CATALOG', 'control');
+    vi.stubEnv('MIGRATION_SCHEMA', 'migration');
+    onTestFinished(() => { vi.unstubAllEnvs(); });
+    const job = reviewedJob(alias, 42);
+    const requests: string[] = [];
+    const jobs = new JobsClient({
+      host: 'https://example.invalid',
+      profileOptions: { noProfile: true, disableEnv: true },
+      credentials: { name: () => 'offline', authHeaders: () => Promise.resolve([]) },
+      httpClient: {
+        send: ({ method, url }) => {
+          requests.push(`${method} ${url}`);
+          return Promise.resolve({ statusCode: 200, headers: new Headers(), body: Response.json(job).body });
+        },
+      },
+    });
+    const { raw } = rawClient({ 'jobs.getJob': jobs.getJob.bind(jobs) });
+    const sdk = bindWorkspace(raw);
+    const decoded = await sdk.getJob(42);
+    const tasks = decoded.settings?.tasks;
+    const worker = tasks?.[1].for_each_task?.task;
+    expect(tasks?.[0].notebook_task?.base_parameters).toEqual(job.settings.tasks[0].notebook_task.base_parameters);
+    expect(worker?.notebook_task?.base_parameters).toEqual(job.settings.tasks[1].for_each_task.task.notebook_task.base_parameters);
+    expect(worker).toMatchObject({ max_retries: 0, disable_auto_optimization: true });
+    const tail = job.settings.tasks[2];
+    expect(tasks?.[2]).toMatchObject(tail);
+    expect(await supportsReviewedJob(alias, { jobId: 42, sdk })).toBe(true);
+    const overrides = [
+      { job_parameters: { pin_action: 'CLEAR' } }, { pipeline_params: { full_refresh: true } },
+      { jar_params: ['x'] }, { notebook_params: { key: 'x' } }, { python_params: ['x'] },
+      { spark_submit_params: ['x'] }, { python_named_params: { key: 'x' } }, { sql_params: { key: 'x' } },
+      { dbt_commands: ['x'] },
+    ];
+    for (const override of overrides) {
+      tail.run_job_task = { job_id: 1, ...override };
+      const projected = (await sdk.getJob(42)).settings?.tasks?.[2].run_job_task;
+      expect(projected).toEqual({ job_id: 1, has_overrides: true });
+      expect(await supportsReviewedJob(alias, { jobId: 42, sdk }), JSON.stringify(override)).toBe(false);
+    }
+    tail.run_job_task = { job_id: 2 };
+    expect(await supportsReviewedJob(alias, { jobId: 42, sdk })).toBe(false);
+    tail.run_job_task = { job_id: 1 };
+    expect(await supportsReviewedJob(alias, { jobId: 42, sdk })).toBe(true);
+    job.settings.tasks[1].for_each_task.task.retry_on_timeout = true;
+    expect(await supportsReviewedJob(alias, { jobId: 42, sdk })).toBe(false);
+    job.settings.tasks[1].for_each_task.task.retry_on_timeout = false;
+    Object.assign(tail, { run_job_task: undefined, sql_task: { warehouse_id: 'other' } });
+    expect(await supportsReviewedJob(alias, { jobId: 42, sdk })).toBe(false);
+    expect(requests).toEqual(Array(6 + 2 * overrides.length).fill('GET https://example.invalid/api/2.2/jobs/get?job_id=42'));
+  });
+
+  it('getJob preserves review evidence, including pagination and the nested SDK task oneofs', async () => {
+    const response = {
+      jobId: 8n,
+      nextPageToken: 'more',
+      hasMore: true,
+      settings: {
+        tags: { mtm_review: 'scope-v1' },
+        parameters: [{ name: 'expected_scope_digest', default: '' }, { name: 'allow_unreviewed', default: 'false' }],
+        tasks: [{
+          taskKey: 'convert_waves',
+          dependsOn: [{ taskKey: 'select_waves' }],
+          runIf: 'ALL_SUCCESS',
+          maxRetries: 1,
+          retryOnTimeout: true,
+          task: {
+            $case: 'forEachTask',
+            forEachTask: {
+              inputs: '{{tasks.select_waves.values.wave_targets}}',
+              task: {
+                taskKey: 'convert_one_wave',
+                maxRetries: 0,
+                retryOnTimeout: false,
+                disableAutoOptimization: true,
+                task: {
+                  $case: 'notebookTask',
+                  notebookTask: {
+                    notebookPath: '/notebooks/04_convert',
+                    baseParameters: { selected_scope_digest: '{{input.scope_digest}}', wave_id: '' },
+                  },
+                },
+              },
+            },
+          },
+        }],
+      },
+    } satisfies Awaited<ReturnType<RawClient['jobs']['getJob']>>;
+    const { raw, calls } = rawClient({ 'jobs.getJob': Promise.resolve(response) });
+    const job = await bindWorkspace(raw).getJob(8);
+    expect(calls).toEqual([{ path: 'jobs.getJob', args: [{ jobId: 8n }] }]);
+    expect(job).toEqual({
+      job_id: 8,
+      next_page_token: 'more',
+      has_more: true,
+      settings: {
+        tags: { mtm_review: 'scope-v1' },
+        parameters: response.settings.parameters,
+        tasks: [{
+          task_key: 'convert_waves',
+          depends_on: [{ task_key: 'select_waves' }],
+          run_if: 'ALL_SUCCESS',
+          max_retries: 1,
+          retry_on_timeout: true,
+          for_each_task: {
+            inputs: '{{tasks.select_waves.values.wave_targets}}',
+            task: {
+              task_key: 'convert_one_wave',
+              max_retries: 0,
+              retry_on_timeout: false,
+              disable_auto_optimization: true,
+              notebook_task: {
+                notebook_path: '/notebooks/04_convert',
+                base_parameters: { selected_scope_digest: '{{input.scope_digest}}', wave_id: '' },
+              },
+            },
+          },
+        }],
+      },
+    });
+    expect(() => JSON.stringify(job)).not.toThrow();
+  });
+
   it.each([
     [{ $case: 'servicePrincipalName', servicePrincipalName: 'sp' }, { service_principal_name: 'sp' }],
     [{ $case: 'userName', userName: 'u@x' }, { user_name: 'u@x' }],
@@ -175,6 +307,98 @@ describe('jobs', () => {
     const denied = Object.assign(new Error('PERMISSION_DENIED'), { statusCode: 403, errorCode: 'PERMISSION_DENIED' });
     const { raw } = rawClient({ request: () => Promise.reject(denied) });
     await expect(bindWorkspace(raw).jobAcl('12')).rejects.toBe(denied);
+  });
+});
+
+describe('inline SQL result completeness', async () => {
+  // Use the same decoder as AppKit's bundled executeStatement, without constructing a client.
+  const appkit = createRequire(createRequire(import.meta.url).resolve('@databricks/appkit'));
+  const entry = appkit.resolve('@databricks/sdk-statementexecution/v1');
+  const { unmarshalStatementResponseSchema: decoder } = await import(new URL('./model.js', pathToFileURL(entry)).href) as {
+    unmarshalStatementResponseSchema: { parse(value: unknown): Awaited<ReturnType<RawClient['statementExecution']['executeStatement']>> };
+  };
+  const chunk = { chunk_index: 0, row_offset: 0, row_count: 1 };
+  const manifest = {
+    format: 'JSON_ARRAY', truncated: false, total_row_count: '1', total_chunk_count: 1, chunks: [chunk],
+    schema: { column_count: 1, columns: [{ name: 'wave_id', position: 0 }] },
+  };
+  const result = { ...chunk, data_array: [['wave_01']] };
+  const response = { status: { state: 'SUCCEEDED' }, manifest, result };
+
+  it('propagates a partial first chunk to the review guard without fetching anything else', async () => {
+    const partial = decoder.parse({ ...response, result: { ...result, next_chunk_internal_link: '/next' } });
+    expect(partial.manifest?.totalRowCount).toBe(1n);
+    expect(partial.result?.nextChunkInternalLink).toBe('/next');
+    const { raw, calls } = rawClient({ 'statementExecution.executeStatement': Promise.resolve(partial) });
+    vi.stubEnv('MIGRATION_CATALOG', 'test');
+    vi.stubEnv('MIGRATION_SCHEMA', 'migration');
+    setWorkspaceForTest({ app: () => bindWorkspace(raw), warehouseId: () => Promise.resolve('offline') });
+    onTestFinished(() => {
+      setWorkspaceForTest(null);
+      vi.unstubAllEnvs();
+    });
+    await expect(runControlQuery('preflight_scope', { target_wave_id: 'wave_01' })).rejects.toThrow(/incomplete|truncated/i);
+    expect(calls.map((c) => c.path)).toEqual(['statementExecution.executeStatement']);
+    // Ordinary (unreviewed) reads still see the same inline rows.
+    await expect(runControlQuery('action_queue_open')).resolves.toEqual([{ wave_id: 'wave_01' }]);
+  });
+
+  it('accepts complete single-chunk and explicitly empty JSON results', () => {
+    expect(toStatementOutcome(decoder.parse(response))).toMatchObject({
+      truncated: false, columns: ['wave_id'], rows: [['wave_01']],
+    });
+    const empty = { ...manifest, total_row_count: 0, total_chunk_count: 0, chunks: [] };
+    for (const data of [undefined, {}, { data_array: [] }]) {
+      expect(toStatementOutcome(decoder.parse({ ...response, manifest: empty, result: data })))
+        .toMatchObject({ truncated: false, rows: [] });
+    }
+    const zero = { ...chunk, row_count: 0 };
+    expect(toStatementOutcome(decoder.parse({
+      ...response, manifest: { ...manifest, total_row_count: 0, chunks: [zero] }, result: zero,
+    }))).toMatchObject({ truncated: false, rows: [] });
+  });
+
+  it('flags truncation, skipped chunks, ignored payloads and inconsistent counts without discarding returned rows', () => {
+    for (const change of [
+      { truncated: true }, { truncated: undefined }, { total_row_count: 2 }, { total_row_count: 0 }, { total_row_count: -1 },
+      { total_row_count: '9007199254740993' }, { total_row_count: undefined },
+      { total_chunk_count: 2 }, { total_chunk_count: 0 }, { total_chunk_count: -1 }, { total_chunk_count: 0.5 },
+      { total_chunk_count: undefined }, { chunks: [] }, { chunks: [chunk, chunk] }, { format: 'ARROW_STREAM' },
+      { schema: { ...manifest.schema, column_count: 2 } },
+      { schema: { columns: [{ name: 'wave_id', position: -1 }] } },
+    ]) {
+      const out = toStatementOutcome(decoder.parse({ ...response, manifest: { ...manifest, ...change } }));
+      expect(out, JSON.stringify(change)).toMatchObject({ truncated: true, rows: result.data_array });
+    }
+    for (const change of [
+      { chunk_index: 1 }, { row_offset: 1 }, { row_count: 0 }, { row_count: 2 },
+      { next_chunk_index: 1 }, { next_chunk_index: 0 }, { next_chunk_internal_link: '/more' },
+    ]) {
+      for (const updated of [
+        { result: { ...result, ...change } },
+        { manifest: { ...manifest, chunks: [{ ...chunk, ...change }] } },
+      ]) {
+        expect(toStatementOutcome(decoder.parse({ ...response, ...updated })), JSON.stringify(updated))
+          .toMatchObject({ truncated: true, rows: result.data_array });
+      }
+    }
+    for (const data of [undefined, {}, { ...chunk }, { ...result, data_array: [[]] },
+      { ...result, external_links: [{ chunk_index: 0 }] }, { ...result, attachment: 'ignored' }]) {
+      expect(toStatementOutcome(decoder.parse({ ...response, result: data }))).toMatchObject({ truncated: true });
+    }
+  });
+
+  it('does not turn malformed metadata into a complete review', () => {
+    expect(() => decoder.parse({ ...response, manifest: { ...manifest, truncated: 'false' } })).toThrow();
+    const decoded = decoder.parse(response);
+    for (const change of [
+      { manifest: undefined }, { manifest: {} }, { manifest: { ...decoded.manifest, truncated: null } },
+      { manifest: { ...decoded.manifest, totalRowCount: '1' } }, { manifest: { ...decoded.manifest, chunks: [null] } },
+      { result: { ...decoded.result, rowOffset: null } }, { result: { dataArray: [null] } },
+    ]) {
+      const malformed = { ...decoded, ...change } as typeof decoded;
+      expect(toStatementOutcome(malformed)).toMatchObject({ truncated: true });
+    }
   });
 });
 

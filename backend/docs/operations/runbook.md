@@ -2,6 +2,10 @@
 
 The intended sequence, and every safety gate along it. Stage order is the file number.
 
+Before an upgrade, follow the [backend qualification and rollout procedure](./backend-qualification.md).
+Do not mix old writers with the guarded control schema. Current deployments
+need separate checks for reviewed scope, recovery and exact run evidence.
+
 > **A human runs the conversion.** Stages 04, 06, and 07, plus `job_11_bulk_convert` (the bulk
 > fan-out of 04), are the only ones that mutate user tables, and each requires deliberate
 > action. Never run `ALTER TABLE ... SET MANAGED`, `UNSET MANAGED`, or `VACUUM` from an editor
@@ -306,42 +310,40 @@ Full parameters for all three are in [../contracts/jobs.md](../contracts/jobs.md
 
 ### 07: Cleanup (mutating, day 14+)
 
-Scheduled daily at 09:00 `America/Chicago` but **paused by default**; an operator unpauses it
-deliberately.
+Verify [the recovery deployment](../contracts/jobs.md#recovery-deployment-contract)
+before previewing `07` or `06`. Run-now cleanup requires one exact `full_name`.
+Estate scope requires a blank name, `allow_estate_cleanup=true` and a verified
+periodic run, not a repair. The daily 09:00 `America/Chicago` schedule is paused
+by default. Both approvals default to false:
 
-Predictive Optimization auto-deletes the old external-location data roughly 14 days after
-conversion. If PO is disabled, this stage schedules the `VACUUM`. `cleanup.resolve_po_enabled`
-reads the `freeze_ledger`, so a mid-freeze schema whose PO was originally on is **not**
-VACUUMed prematurely.
+- `confirm_vacuum=true`: only an unclaimed `VALIDATED` table with the same
+  MANAGED UC identity, live PO off, no unresolved freeze and UTC time strictly
+  after the proven conversion end + 336 hours. There is no force option.
+- `confirm_execute=true`: revoke only `03d` additions and verify absence with
+  `SHOW GRANTS`. All dependencies must be unclaimed, `CLEANED` or `ROLLED_BACK`
+  and fit in the selected scope and shared `max_tables` budget.
 
-This stage also **revokes the convert privileges `03d` added**, gated by `confirm_execute`
-(default `false` = dry-run; **`VACUUM` behaviour is unchanged by this flag**). For each table that
-is `CLEANED` or `ROLLED_BACK`, it revokes the ledger rows with `added = true` (never one held
-before), in undo order, verifies with `SHOW GRANTS`, flips `GRANTED → REVOKED`, and closes the
-table's `RESTORE_OWNERSHIP` action. A schema or catalog grant shared with a table that still needs
-it is held back until that table is done too. The revoke is here, **not** at unfreeze, because an
-in-window `UNSET MANAGED` rollback needs the same privileges; `06_rollback` never revokes. A legacy
-`LEASED` ledger row (from before convert authority) is still restored to its captured
-prior owner. A still-PO-owned table whose `VACUUM` is deferred defers its revoke too. Run with
-`force_vacuum_po_tables=true`, or use the runbook's exact ledger statements.
+Legacy leases lack immutable UC table IDs. Review them manually; `07` never
+transfers ownership. The installer revokes its own grants and updates the ledger,
+not actions. `07` publishes readiness and reconciles pending reminders for
+verified revoked grants within scope, even with both approvals off.
 
 > **Rollback is only possible within 14 days.** After cleanup, the table is `CLEANED` and
 > terminal.
 
-### 06: Rollback (mutating, manual only, ≤14 days)
+### 06: Rollback (manual preview, then approval)
 
 ```bash
 databricks bundle run job_06_rollback -t <target> \
-  --params plan_run_id=<id>,wave_id=<id>,reason="<why>"
+  --params plan_run_id=<id>,wave_id=<id>
 ```
 
-No schedule, no trigger; only ever started by a human, with a required `reason`. Issues
-`ALTER TABLE <cat>.<sch>.<tbl> UNSET MANAGED;`. Targets are derived from successful `CONVERT`
-`audit_log` rows pinned by `plan_run_id + wave_id` (both are required for a wave; otherwise pass
-a single `full_name`), not from the mutable `wave_plan`. The stage reads each conversion's end
-time from `audit_log` and refuses a table outside the 14-day window. After a rollback the
-abandoned managed-location data is deleted by the platform roughly 7 days later, and streaming
-jobs that touch the table must be restarted again. See
+Preview one historical wave as above or one exact `full_name`, never both.
+Review all members from the conversion audit, not the current plan. Only after
+approval repeat the selector with the proposed `expected_recovery_digest` and
+a nonblank `reason`. `UNSET MANAGED` requires UTC time strictly before the
+current cycle's intent start + 336 hours. Inspect missing or conflicting receipts
+instead of retrying. Restart affected streams after rollback. See
 [Rollback and cleanup](../../../docs/09-rollback-and-cleanup.md).
 
 ### 08 Conductor and 10 Campaign

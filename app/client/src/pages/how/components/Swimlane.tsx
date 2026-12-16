@@ -4,20 +4,18 @@ import { dotLeftPercent } from '../happyPath.pure';
 export interface SwimlaneStage {
   id: string;
   label: string;
-  /** The lifecycle state this stage lands the table in (shown verbatim, cross-plane). */
+  /** An example table, permission or workload state at this step. */
   state: string;
   /** Backend job alias shown in mono (the exact object the user triggers). */
   job?: string;
   appDoes: string[];
   youDo: string[];
-  /** True for the one mutating stage (Convert). */
-  mutates?: boolean;
 }
 
 /**
  * Swimlane — the pinned graphic for the happy-path Scrollytelling: two lanes, "What the app
  * does" vs "What you do", for the active lifecycle stage. A lifecycle spine across the top
- * travels a dot to the active stage (past stages read done, the mutating Convert node accents
+ * travels a dot to the active stage (past stages read done, the Convert node accents
  * in brand) so the reader sees where they are as they scroll. The spine is decorative
  * (`aria-hidden`) — the active label/state/job header below is the accessible source of truth.
  */
@@ -40,13 +38,13 @@ export function Swimlane({ stages, activeIndex }: { stages: SwimlaneStage[]; act
             const on = i === activeIndex;
             const done = i < activeIndex;
             return (
-              <li key={s.id} className="flex flex-1 flex-col items-center gap-1 text-center">
+              <li key={s.id} className="flex min-w-0 flex-1 flex-col items-center gap-1 text-center">
                 <span
                   data-active={on}
                   className={cn(
-                    'how-spine-node flex size-7 items-center justify-center rounded-full border text-[10px] font-semibold',
+                    'how-spine-node flex size-5 items-center justify-center rounded-full border text-[10px] font-semibold sm:size-7',
                     on
-                      ? s.mutates
+                      ? s.id === 'convert'
                         ? 'border-[var(--brand)] bg-[var(--brand)] text-[var(--fg-on-dark)]'
                         : 'border-[var(--brand)] bg-[var(--brand)]/10 text-[var(--brand)]'
                       : done
@@ -56,7 +54,7 @@ export function Swimlane({ stages, activeIndex }: { stages: SwimlaneStage[]; act
                 >
                   {i + 1}
                 </span>
-                <span className={cn('text-[9px] leading-tight', on ? 'text-foreground' : 'text-muted-foreground')}>
+                <span className={cn('hidden text-[9px] leading-tight sm:inline', on ? 'text-foreground' : 'text-muted-foreground')}>
                   {s.label}
                 </span>
               </li>
@@ -70,7 +68,7 @@ export function Swimlane({ stages, activeIndex }: { stages: SwimlaneStage[]; act
         <code
           className={cn(
             'rounded px-1.5 py-0.5 font-mono text-[11px]',
-            active.mutates
+            active.id === 'convert'
               ? 'bg-[var(--brand)]/10 text-[var(--brand)]'
               : 'bg-muted text-muted-foreground',
           )}
@@ -78,7 +76,7 @@ export function Swimlane({ stages, activeIndex }: { stages: SwimlaneStage[]; act
           {active.state}
         </code>
         {active.job ? (
-          <code className="font-mono text-[10px] text-muted-foreground">{active.job}</code>
+          <code className="break-all font-mono text-[10px] text-muted-foreground">{active.job}</code>
         ) : null}
       </div>
 

@@ -30,4 +30,12 @@ describe('confirmLock', () => {
     expect(confirmLock({ ...open, submitting: true }).disabled).toBe(true);
     expect(confirmLock({ ...open, deterministicFailure: true, failureMessage: 'bad' })).toEqual({ disabled: true, reason: 'bad' });
   });
+
+  it('does not reuse valid text and an acknowledgement after the review changes', () => {
+    const valid = { ...open, confirmText: 'w1', acknowledgement: { label: 'Reader notice' }, acknowledged: true };
+    expect(confirmLock(valid).disabled).toBe(false);
+    const changed = confirmLock({ ...valid, reviewChanged: true });
+    expect(changed.disabled).toBe(true);
+    expect(changed.reason).toMatch(/review.*updated/i);
+  });
 });

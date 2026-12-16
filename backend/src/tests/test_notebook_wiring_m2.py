@@ -33,31 +33,17 @@ def test_08c_reads_the_current_stamp_with_the_converted_tables():
     assert 'f"uniform_iceberg_enabled, optimize_run_at "' in src
 
 
-def test_06_rollback_clears_optimize_run_at_on_rolled_back_tables():
-    src = _read("06_rollback.py")
-    assert ('ok_states.append({"full_name": full_name, "state": audit.STATE_ROLLED_BACK, '
-            '"optimize_run_at": None, "optimize_po_declined": None, "updated_at": _now()})') in src
-    assert ('mf.merge_manifest_columns(spark, MANIFEST_CATALOG, MANIFEST_SCHEMA, ok_states, '
-            '["state", "optimize_run_at", "optimize_po_declined", "updated_at"])') in src
-
-
 _RECONCILE = "mf.reconcile_manifest_columns(spark, MANIFEST_CATALOG, MANIFEST_SCHEMA)"
 
 
-def test_06_rollback_reconciles_manifest_before_the_rolling_back_mark():
-    # an upgraded estate may lack optimize_run_at; the terminal MERGE must not fail after UNSET MANAGED
+def test_06_rollback_reconciles_manifest_before_selecting_original_snapshots():
+    # The dispatch cells' actual audit order, crash behavior and stamp reset are
+    # exercised in test_operation_dispatch.py. Check the earlier schema upgrade here.
     src = _read("06_rollback.py")
-    i_mark = src.index('"state": audit.STATE_ROLLING_BACK')
-    assert _RECONCILE in src[:i_mark]
-    assert src.index("_rollback_one(") > i_mark
-
-
-def test_06_rollback_writes_terminal_audit_before_terminal_manifest_state():
-    src = _read("06_rollback.py")
-    i_audit = src.index("audit.append_audit_rows(spark, MANIFEST_CATALOG, MANIFEST_SCHEMA, final_audit)")
-    i_ok = src.index("mf.merge_manifest_columns(spark, MANIFEST_CATALOG, MANIFEST_SCHEMA, ok_states,")
-    i_fail = src.index("mf.merge_manifest_columns(spark, MANIFEST_CATALOG, MANIFEST_SCHEMA, fail_states,")
-    assert i_audit < i_ok < i_fail
+    i_select = src.index("spark.table(manifest_fqn)")
+    assert src.index(_RECONCILE) < i_select
+    assert src.index("audit.ensure_audit_table(") < i_select
+    assert i_select < src.index("lc.claim(") < src.index("_rollback_one(")
 
 
 def test_08c_reconciles_manifest_before_any_manifest_read_or_stamp():

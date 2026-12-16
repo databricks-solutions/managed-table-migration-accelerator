@@ -6,7 +6,6 @@ import type { PlanLine } from '../../client/src/lib/provision.pure.js';
 import {
   auditDetail,
   auditInsertSql,
-  handbackDoneSql,
   installAuditRow,
   installAuditSql,
   installerLedgerSql,
@@ -20,7 +19,6 @@ import {
   tsText,
   windowEndsSql,
 } from './provisionSql.pure.js';
-import { handbackActionKey } from '../../client/src/lib/provision.pure.js';
 
 // The app writes the same install records as the notebook and the CLI: pinned to provision.py.
 const SQL = (JSON.parse(
@@ -38,7 +36,6 @@ const SQL = (JSON.parse(
   ledger_rows: Record<string, unknown>[];
   ledger_merge: string;
   ledger_status: string;
-  handback_done: string;
   installer_ledger: string;
   manifest_states: string;
   install_audit: string;
@@ -73,7 +70,7 @@ describe('install-record SQL equals provision.py (golden fixture)', () => {
     expect(storedScopesSql('main', 'migration')).toBe(SQL.stored_scopes);
   });
 
-  it('ledger rows, MERGE, status flip and hand-back close', () => {
+  it('ledger rows, MERGE and status flip (action reconciliation belongs to 07)', () => {
     const [sch, cat] = SQL.ledger_rows;
     const base = { installer: 'ann@x.com', door: 'app', pid: 'd04c4bab08e2', now: TS, added: true, prior_held: false };
     const mk = (r: Record<string, unknown>) => ledgerRow({
@@ -87,8 +84,7 @@ describe('install-record SQL equals provision.py (golden fixture)', () => {
     expect(ledgerStatusSql('main', 'migration', keys, {
       status: 'REVOKED', now: TS, by: 'ann@x.com', from_status: ['GRANTED', 'HANDBACK_READY'],
     })).toBe(SQL.ledger_status);
-    expect(handbackDoneSql('main', 'migration', SQL.ledger_rows.map(handbackActionKey), { now: TS, by: 'ann@x.com' }))
-      .toBe(SQL.handback_done);
+    expect(SQL).not.toHaveProperty('handback_done');
   });
 
   it('record reads', () => {

@@ -6,6 +6,15 @@ function wave(bucket: string, total_tables = 1): BucketPlanRowLike {
 }
 
 describe('bucketOptions', () => {
+  it('gives planning advice without promising safety or postponing reader preparation', () => {
+    const hint = (value: string) => bucketOptions([]).find((o) => o.value === value)?.hint;
+    expect(hint('pilot')).toMatch(/check.*workload/i);
+    expect(hint('pilot')).not.toMatch(/safe|business hours/i);
+    expect(hint('compat')).toMatch(/open APIs before.*Compatibility Mode.*after/i);
+    expect(hint('streaming')).toMatch(/restart.*reader.*writer.*checkpoint.*verify/i);
+    expect(hint('share')).toMatch(/re-share.*after/i);
+  });
+
   it('returns the fixed vocabulary in order, regardless of plan', () => {
     expect(bucketOptions([]).map((o) => o.value)).toEqual(BUCKETS.map((b) => b.value));
   });

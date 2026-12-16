@@ -101,6 +101,17 @@ def test_structured_streaming_from_history_no_job():
     assert plan[0]["job_or_pipeline_id"] is None
 
 
+def test_streaming_history_does_not_instruct_operators_to_launch_a_job_for_a_notebook():
+    stream, = st.streaming_plan_for_table(
+        full_name="c.s.t", streaming_history=True,
+        lineage_events=[dict(role="WRITE", entity_type="NOTEBOOK", entity_id="42", workspace_id=11)])
+    assert (stream["entity_type"], stream["job_or_pipeline_id"], stream["actor_workspace_id"]) == (
+        "NOTEBOOK", "42", "11")
+    guidance = stream["restart_action"].lower()
+    assert "job" not in guidance
+    assert "restart" in guidance and "checkpoint" in guidance and "rollback" in guidance
+
+
 def test_microbatch_only_low_confidence_unknown():
     plan = st.streaming_plan_for_table(
         full_name="c.s.t",
@@ -137,6 +148,35 @@ def test_dedupe_repeated_events():
         ],
     )
     assert len(plan) == 1
+
+
+def test_stream_identity_includes_lineage_workspace_and_entity_namespace():
+    events = [
+        dict(role="WRITE", entity_type=kind, entity_id="42", workspace_id=ws)
+        for kind, ws in [("JOB", 11), ("JOB", "11"), ("JOB", 22), ("JOB", None),
+                         ("NOTEBOOK", 11), ("PIPELINE", 11), ("PIPELINE", 22)]
+    ]
+    plan = st.streaming_plan_for_table(full_name="c.s.t", lineage_events=events, streaming_history=True)
+    assert len(plan) == 6
+    assert {(r["entity_type"], r["actor_workspace_id"]) for r in plan} == {
+        ("JOB", "11"), ("JOB", "22"), ("JOB", None), ("NOTEBOOK", "11"),
+        ("PIPELINE", "11"), ("PIPELINE", "22"),
+    }
+    assert not st.needs_lineage_reeval(events, plan)
+    for row in plan:
+        assert st.needs_lineage_reeval(events, [p for p in plan if p != row])
+
+
+@pytest.mark.parametrize("signal", ["microbatch", "streaming_history"])
+def test_history_only_never_invents_stream_provenance(signal):
+    row, = st.streaming_plan_for_table(full_name="c.s.t", **{signal: True})
+    assert row["entity_type"] is None and row["actor_workspace_id"] is None
+
+
+def test_legacy_stream_table_adds_nullable_lineage_columns():
+    new = {"entity_type", "actor_workspace_id"}
+    existing = set(st.STREAMING_PLAN_COLUMN_NAMES) - new
+    assert set(st.streaming_plan_missing_columns(existing)) == {(c, "STRING") for c in new}
 
 
 def test_read_role_pipeline_not_a_writer():
@@ -280,7 +320,7 @@ def test_needs_reeval_late_dlt_lineage_not_yet_captured():
 
 def test_needs_reeval_false_when_dlt_row_already_present():
     events = [{"role": st.ROLE_READ, "entity_type": "PIPELINE", "entity_id": "p1"}]
-    prior = [{"type": st.TYPE_DLT, "role": st.ROLE_READ, "job_or_pipeline_id": "p1"}]
+    prior = [{"type": st.TYPE_DLT, "role": st.ROLE_READ, "job_or_pipeline_id": "p1", "entity_type": "PIPELINE"}]
     assert st.needs_lineage_reeval(events, prior) is False
 
 
@@ -296,7 +336,7 @@ def test_needs_reeval_late_writer_attribution():
 def test_needs_reeval_false_when_writer_already_attributed():
     events = [{"role": st.ROLE_WRITE, "entity_type": "JOB", "entity_id": "j9"}]
     prior = [
-        {"type": st.TYPE_STRUCTURED_STREAMING, "role": st.ROLE_WRITE, "job_or_pipeline_id": "j9"},
+        {"type": st.TYPE_STRUCTURED_STREAMING, "role": st.ROLE_WRITE, "job_or_pipeline_id": "j9", "entity_type": "JOB"},
     ]
     assert st.needs_lineage_reeval(events, prior) is False
 

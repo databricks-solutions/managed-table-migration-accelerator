@@ -24,8 +24,6 @@ export interface BatchGates {
   convert: Gate;
   validate: Gate;
   unfreeze: Gate;
-  /** Convert would resume a started batch (copy changes; the params do not — N1). */
-  resume: boolean;
   /** The batch's finish step on the shared FinishStepCta; a batch's unfreeze stays job_11d. */
   finishKind: FinishKind | null;
 }
@@ -42,64 +40,76 @@ export function batchGates(r: BatchRollup, planResolved: boolean): BatchGates {
   // Every action carries the resolved plan_run_id, so none may fire before it resolves.
   const gate = (ok: boolean, reason: string): Gate =>
     !planResolved ? { enabled: false, reason: PLAN_REASON } : ok ? { enabled: true } : { enabled: false, reason };
+  if (r.next_step === null) {
+    const inspect = gate(false, r.remaining_reasons || 'Review the batch before advancing.');
+    return { dryRun: inspect, freeze: inspect, lease: inspect, convert: inspect,
+      validate: inspect, unfreeze: inspect, finishKind: null };
+  }
   const rolledBack = rolledBackStepNote(r);
   let convertReason: string;
   if (r.rollup === 'BLOCKED') {
-    convertReason = 'A wave in this batch is BLOCKED — clear its blockers and re-run its dry run first.';
+    convertReason = 'A wave in this batch is BLOCKED. Inspect its checks and resolve the blockers first.';
   } else if (rolledBack) {
     convertReason = rolledBack;
   } else if (r.converted_unvalidated > 0) {
-    convertReason = 'Nothing left to convert — every table is converted. Validate next.';
+    convertReason = 'Converted tables await validation. Review their results before continuing.';
   } else if (r.all_validated) {
-    convertReason = 'Nothing left to convert — every wave in this batch is converted and validated.';
+    convertReason = 'Validation is recorded. Check workloads and follow-up decisions.';
   } else {
-    convertReason = `Convert runs only when every wave is READY (${r.ready_count} of ${r.total_count} ready).`;
+    convertReason = `Conversion is not the current batch step (${r.ready_count} of ${r.total_count} ready).`;
   }
   let validateReason: string;
-  if (rolledBack) validateReason = `Nothing to validate — no table in this batch is CONVERTED. ${rolledBack}`;
-  else if (r.all_validated) validateReason = 'Nothing to validate — every table in this batch is validated.';
-  else if (r.started) validateReason = 'Nothing to validate — no table in this batch is CONVERTED.';
-  else validateReason = 'Nothing to validate — convert a wave in this batch first.';
+  if (rolledBack) validateReason = `Validation is not the current batch step. ${rolledBack}`;
+  else if (r.all_validated) validateReason = 'Validation is recorded. Check workloads and follow-up decisions.';
+  else if (r.started) validateReason = 'Validation is not the current batch step.';
+  else validateReason = 'Validation follows conversion.';
   return {
     dryRun: gate(
       (r.dry_run_scopes ?? []).length > 0,
       rolledBack
-        ? 'No schema is recorded for the rolled-back wave — dry-run it from the Waves page.'
-        : 'No dry run owed — no wave in this batch was rolled back.',
+        ? 'No schema is recorded for the rolled-back wave. Inspect the original group on the Waves page.'
+        : 'Checking readiness is not the current batch step.',
     ),
     freeze: gate(
       (r.open_pre_convert_freeze ?? r.open_pre_convert) > 0,
-      'No freeze owed — no wave has an open compaction, stream or writer action to freeze.',
+      'A workload pause is not the current batch step.',
     ),
     lease: gate(
       r.open_lease_to_convert > 0 || (r.open_pre_convert_lease ?? 0) > 0,
-      'Nothing to authorize — every table left to convert in this batch is authorized.',
+      'Authorization is not the current batch step.',
     ),
-    convert: gate(r.convert_ready || r.resume_convert, convertReason),
+    // Only opens review. A started batch can have migrated siblings, but no
+    // flag or count can substitute for the published decision and a fresh read.
+    convert: gate(
+      r.disposition === 'ACTIVE' && r.evidence_complete === true && r.plan_finished === false
+        && !!r.as_of && r.next_step === BulkStep.CONVERT && !r.all_validated
+        && r.rollup === (r.started ? 'IN_PROGRESS' : 'READY'),
+      convertReason,
+    ),
     validate: gate(r.converted_unvalidated > 0, validateReason),
     unfreeze: gate(
       r.all_validated && (r.finish_step === BulkStep.UNFREEZE || r.open_freeze > 0),
       !r.all_validated
-        ? 'Run validate to green first — the whole batch must be validated before unfreezing.'
-        : 'Nothing to restore — no member owes a restore and no freeze bracket is open.',
+        ? 'Restart requires validation of the whole batch first.'
+        : 'Restart is not the current batch step. Verify affected workloads separately.',
     ),
-    resume: !r.convert_ready && r.resume_convert,
     finishKind: planResolved && r.all_validated && r.finish_step ? (FINISH_KIND[r.finish_step] ?? null) : null,
   };
 }
 
 type Cell = string | number | boolean | null | undefined;
-const num = (v: Cell): number => Number(v ?? 0) || 0;
-
-/** Tables a resumed bulk convert would still convert (DRY_RUN_OK + CONVERTING), and their waves. */
+/** Display count for the review button only. An interruption is never actionable. */
 export function remainingToConvert(
   members: readonly { wave_id: string; group_key?: string | null; dry_run_ok?: Cell; converting?: Cell }[],
-): { tables: number; waves: string[] } {
+): { tables: number; waves: string[] } | null {
   let tables = 0;
   const waves: string[] = [];
   for (const m of members) {
-    const left = num(m.dry_run_ok) + num(m.converting);
-    if (left <= 0) continue;
+    if (m.converting !== 0 && m.converting !== '0') return null;
+    const left = typeof m.dry_run_ok === 'string' && /^(0|[1-9]\d*)$/.test(m.dry_run_ok)
+      ? Number(m.dry_run_ok) : m.dry_run_ok;
+    if (typeof left !== 'number' || !Number.isSafeInteger(left) || left < 0) return null;
+    if (left === 0) continue;
     tables += left;
     waves.push(m.group_key || m.wave_id);
   }

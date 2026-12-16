@@ -18,6 +18,7 @@ from typing import Any, Optional
 from migration import actions as ax
 from migration import eligibility as elig
 from migration import journey_oracle as jo
+from migration import lineage
 from migration import parallelism as pl
 
 PASS, WARN, FAIL = jo.PASS, jo.WARN, jo.FAIL
@@ -41,11 +42,12 @@ CARD_LABEL = {
     pl.STEP_BULK_OPTIMIZE: "Bulk optimize",
     pl.STEP_BULK_DONE: "Done — batch converted, validated and finished",
 }
-N1_CONVERT_PARAMS = frozenset({"plan_run_id", "batch_id", "confirm_compaction_paused"})
+N1_CONVERT_PARAMS = frozenset({"plan_run_id", "batch_id", "expected_batch_digest",
+                               "confirm_compaction_paused", "confirm_vacuum_window"})
 CAMPAIGN_PARAMS = frozenset({"target_schema", "confirm_compaction_paused"})
 # Param keys each journey alias may carry at batch scope: what the app sends today, so an extra
 # scope selector (wave_ids / full_name / target_schema / wave_id) FAILs. test_bulk_journey_oracle.py
-# parses the app sources and fails on drift.
+# checks the captured reviewed requests and the remaining app sources for drift.
 _SCOPE_KEYS = frozenset({"plan_run_id", "batch_id"})
 _FINISH_KEYS = _SCOPE_KEYS | {"confirm_execute"}
 _DEFER_KEYS = frozenset({"finish_action", "defer_reason", "action_keys"})
@@ -61,8 +63,8 @@ PARAM_ALLOWLIST: dict[str, frozenset] = {
     "enable_compat": _FINISH_KEYS | _DEFER_KEYS | {"compat_location_map"},
     # finishScope.pure.ts optimizeParams (enable / review / decline share one key set)
     "enable_optimization": _FINISH_KEYS | {"enable_po_on_convert", "auto_liquid_policy"},
-    # postConvertActions.tsx rollback dialog
-    "rollback": frozenset({"reason", "full_name", "wave_id", "plan_run_id"}),
+    # --rollback-wave never has a table selector or a table-only recovery operation.
+    "rollback": frozenset({"reason", "wave_id", "plan_run_id", "expected_recovery_digest"}),
 }
 # finishScope.pure.ts optimizeParams: the value the "Enable optimization" button sends.
 OPTIMIZE_AUTO_LIQUID = "enable_eligible"
@@ -454,9 +456,125 @@ def prechecks_outcome(rows: Iterable[tuple[str, str]], expected: list[str], *,
 
 
 # ---- the trigger guard ----------------------------------------------------------------------------
+def _review_id(value: Any, *, recovery: bool = False) -> bool:
+    return (isinstance(value, str) and bool(value)
+            and not re.search(r"[\s,;\ufeff\x00-\x1f\x7f-\x9f\ud800-\udfff]", value)
+            and not (recovery and re.search(r"[*?{}]", value)))
+
+
+def _digest(value: Any) -> bool:
+    return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) is not None
+
+
+def _review_name(value: Any) -> bool:
+    return (isinstance(value, str) and value.count(".") == 2
+            and all(part and part.strip() == part for part in value.split("."))
+            and not re.search(r"[\x00-\x1f\x7f-\x9f\ud800-\udfff]", value))
+
+
+def _batch_member(member: Any) -> bool:
+    if not isinstance(member, Mapping) or set(member) != {"full_name", "state", "eligibility", "state_revision"}:
+        return False
+    revision, state = member["state_revision"], member["state"]
+    if revision is not None and not (isinstance(revision, str) and re.fullmatch(r"0|[1-9][0-9]{0,18}", revision)
+                                     and int(revision) < 2**63):
+        return False
+    return (_review_name(member["full_name"]) and isinstance(state, str)
+            and member["eligibility"] in (elig.ELIGIBLE, elig.BLOCKED, elig.NEEDS_REVIEW)
+            and (state in ax.MIGRATED_STATES or state == elig.STATE_DROPPED
+                 or (state == elig.STATE_DRY_RUN_OK and member["eligibility"] == elig.ELIGIBLE)))
+
+
+def _batch_review_matches(review: Optional[Row], plan: str, batch: str, digest: Any) -> bool:
+    """Only the focused GET can supply this pin. An interrupted batch can also have a digest."""
+    if (not isinstance(review, Mapping) or not _review_id(plan) or not _review_id(batch)
+            or review.get("scope") != "bulk" or review.get("verdict") != "FOCUSED"
+            or review.get("notes") != [] or review.get("serial_waves") != []
+            or review.get("plan_run_id") != plan or review.get("batch_id") != batch
+            or not _digest(digest) or review.get("batch_digest") != digest):
+        return False
+    step = review.get("next_step")
+    if (not isinstance(step, Mapping) or step.get("step") != "bulk_convert" or step.get("alias") != "bulk_convert"
+            or step.get("tool") != "mtm_bulk_convert" or step.get("mutating") is not True):
+        return False
+    args = step.get("args")
+    # The proposal deliberately omits human VACUUM consent. It is not the POST body.
+    if (not isinstance(args, Mapping) or set(args) != N1_CONVERT_PARAMS - {"confirm_vacuum_window"}
+            or args["confirm_compaction_paused"] is not True or args["plan_run_id"] != plan or args["batch_id"] != batch
+            or args.get("expected_batch_digest") != digest):
+        return False
+    summaries, waves = review.get("batches"), review.get("waves")
+    if (not isinstance(summaries, list) or len(summaries) != 1 or not isinstance(summaries[0], Mapping)
+            or not isinstance(waves, list) or not 2 <= len(waves) < 500):
+        return False
+    summary = summaries[0]
+    ids = summary.get("member_wave_ids")
+    if (summary.get("batch_id") != batch or summary.get("disposition") != "ACTIVE"
+            or summary.get("evidence_complete") is not True or summary.get("plan_finished") is not False
+            or summary.get("next_step") != "bulk_convert" or summary.get("next_step_reason") is not None
+            or summary.get("rollup") not in ("READY", "IN_PROGRESS")
+            or not isinstance(summary.get("as_of"), str) or not summary["as_of"].strip()
+            or not isinstance(ids, list) or not all(_review_id(w) for w in ids)
+            or len(ids) != len(waves) or len(set(ids)) != len(ids)
+            or type(summary.get("total_count")) is not int or summary["total_count"] != len(waves)):
+        return False
+
+    # Include every sibling, even if already migrated. Never derive a digest from this display.
+    remaining, names, buckets = set(ids), set(), set()
+    actionable = False
+    for wave in waves:
+        if (not isinstance(wave, Mapping) or wave.get("plan_run_id") != plan or not _review_id(wave.get("wave_id"))
+                or wave["wave_id"] not in remaining or wave.get("bucket") not in lineage.ALL_BUCKETS
+                or not _digest(wave.get("scope_digest"))):
+            return False
+        remaining.remove(wave["wave_id"])
+        buckets.add(wave["bucket"])
+        members = wave.get("members")
+        if not isinstance(members, list) or not members or not all(map(_batch_member, members)):
+            return False
+        for member in members:
+            if member["full_name"] in names:
+                return False
+            names.add(member["full_name"])
+        ready = [m for m in members if m["state"] == elig.STATE_DRY_RUN_OK]
+        if wave.get("actionable_members") != ready:
+            return False
+        actionable |= bool(ready)
+    return (actionable and len(buckets) == 1 and lineage.BUCKET_STREAMING not in buckets
+            and type(summary.get("table_count")) is int and summary["table_count"] == len(names) <= 10_000)
+
+
+def _rollback_review_matches(review: Optional[Row], plan: str, wave: str, digest: Any) -> bool:
+    """A complete historical impact can still be inspect-only or entirely expired."""
+    if (not isinstance(review, Mapping) or review.get("complete") is not True or review.get("reason") is not None
+            or not _review_id(plan, recovery=True) or not _review_id(wave, recovery=True)
+            or review.get("selector") != {"plan_run_id": plan, "wave_id": wave}
+            or not _digest(digest) or review.get("expected_recovery_digest") != digest):
+        return False
+    members = review.get("members")
+    if not isinstance(members, list) or not 1 <= len(members) <= 10_000:
+        return False
+    names = set()
+    eligible = False
+    for member in members:
+        if not isinstance(member, Mapping):
+            return False
+        name, disposition = member.get("full_name"), member.get("disposition")
+        if (not _review_name(name) or name.lower() in names
+                or disposition not in ("ELIGIBLE", "EXPIRED", "SUPERSEDED", "ALREADY_ROLLED_BACK")):
+            return False
+        names.add(name.lower())
+        if disposition == "ELIGIBLE":
+            if member.get("state") not in ("CONVERTED", "VALIDATED") or member.get("operation_id", "") is not None:
+                return False
+            eligible = True
+    return eligible
+
+
 def trigger_guard(alias: str, params: Optional[Mapping[str, Any]], *, plan_run_id: str, batch_id: str,
                   member_schemas: Iterable[str], deferrable_keys: Iterable[str] = (),
-                  rollback_wave: Optional[str] = None) -> Outcome:
+                  rollback_wave: Optional[str] = None, rollback_reason: Optional[str] = None,
+                  review: Optional[Row] = None) -> Outcome:
     """Before a journey trigger leaves the browser: FAIL (the driver aborts the request) on anything
     outside the journey's scope, any gate-relaxing argument, a bulk convert that is not exactly N1,
     or a defer/reopen that is not narrowed to fixture actions."""
@@ -468,13 +586,15 @@ def trigger_guard(alias: str, params: Optional[Mapping[str, Any]], *, plan_run_i
     if alias == "rollback":
         if rollback_wave is None:
             return FAIL, "a rollback outside --rollback-wave"
-        extra = sorted(set(p) - PARAM_ALLOWLIST["rollback"])
-        if extra:
-            return FAIL, f"rollback sends params outside the app's set: {extra}"
-        if (p.get("wave_id") == rollback_wave and p.get("plan_run_id") == plan_run_id
-                and not p.get("full_name") and str(p.get("reason") or "").strip()):
-            return PASS, f"rollback pinned to {rollback_wave} of plan {plan_run_id}"
-        return FAIL, f"rollback params {sorted(p)} are not wave {rollback_wave} of plan {plan_run_id} with a reason"
+        if set(p) != PARAM_ALLOWLIST["rollback"]:
+            return FAIL, f"rollback sends {sorted(p)}, not exactly {sorted(PARAM_ALLOWLIST['rollback'])}"
+        if (p["wave_id"] != rollback_wave or p["plan_run_id"] != plan_run_id
+                or not isinstance(rollback_reason, str) or not re.search(r"[^\s\ufeff]", rollback_reason)
+                or p["reason"] != rollback_reason):
+            return FAIL, "rollback is not pinned to the approved historical wave and exact reason"
+        if not _rollback_review_matches(review, plan_run_id, rollback_wave, p["expected_recovery_digest"]):
+            return FAIL, "rollback does not match a complete, actionable historical impact GET"
+        return PASS, f"rollback pinned to reviewed {rollback_wave} of plan {plan_run_id}"
     if alias == "campaign":
         if not set(p).issubset(CAMPAIGN_PARAMS):
             return FAIL, (f"campaign sends {sorted(p)}, not a subset of {sorted(CAMPAIGN_PARAMS)}")
@@ -489,9 +609,11 @@ def trigger_guard(alias: str, params: Optional[Mapping[str, Any]], *, plan_run_i
     if alias == "bulk_convert":
         if set(p) != N1_CONVERT_PARAMS:
             return FAIL, f"N1: bulk convert sends {sorted(p)}, not exactly {sorted(N1_CONVERT_PARAMS)}"
-        if not _truthy(p.get("confirm_compaction_paused")):
-            return FAIL, "N1: confirm_compaction_paused is not true"
-        return PASS, "N1: bulk convert sends exactly plan_run_id, batch_id, confirm_compaction_paused=true"
+        if p["confirm_compaction_paused"] is not True or p["confirm_vacuum_window"] is not True:
+            return FAIL, "N1: both maintenance confirmations must be literal true"
+        if not _batch_review_matches(review, plan_run_id, batch_id, p["expected_batch_digest"]):
+            return FAIL, "N1: bulk convert does not match a complete, actionable batch preflight GET"
+        return PASS, f"N1: reviewed batch ({plan_run_id}, {batch_id}) and both maintenance confirmations"
     extra = sorted(set(p) - PARAM_ALLOWLIST[alias])
     if extra:
         return FAIL, f"{alias} sends params outside the app's set for it: {extra}"

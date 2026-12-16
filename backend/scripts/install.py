@@ -434,6 +434,9 @@ def _revoke(out: Out, pio, run_sql, prep, opts, action, catalog, schema, confirm
     for line in pv.revoke_text(plan, plan["plan_id"], title=title, dry_run=not confirm):
         out.say(line)
     extra = {"plan_id": plan["plan_id"], "revoke_plan": plan}
+    if prep["records"]["errors"]:
+        out.note("Cannot verify install records or manifest; nothing was revoked.")
+        return out.finish(pv.EXIT_NO_GO, action=action, extra=extra)
     if opts["plan_id"] and opts["plan_id"] != plan["plan_id"]:
         out.note(f"plan_id {opts['plan_id']} no longer matches ({plan['plan_id']}); nothing ran.")
         return out.finish(pv.EXIT_PLAN_MISMATCH, action=action, extra=extra)
@@ -445,18 +448,20 @@ def _revoke(out: Out, pio, run_sql, prep, opts, action, catalog, schema, confirm
     if not confirm:
         return out.finish(pv.EXIT_OK, action=action, extra=extra)
     res = pio.revoke_items(run_sql, plan["revokes"], catalog=catalog, schema=schema, door=pv.DOOR_CLI,
-                           pid=plan["plan_id"], operator=prep["context"].get("user"))
+                           pid=plan["plan_id"], operator=prep["context"].get("user"),
+                           action=action, scopes=opts["scope_list"])
     for r in res:
         out.say(f"  [{r['outcome']}] {r['statement']}" + (f"  — {str(r['error'])[:160]}" if r.get("error") else ""))
-    if action == pv.ACTION_UNINSTALL:
+    failed = [r for r in res if r["outcome"] != "revoked"]
+    if action == pv.ACTION_UNINSTALL and not failed:
         e = pio.remove_scopes(run_sql, catalog=catalog, schema=schema, scopes=prep["stored_scopes"],
                               operator=prep["context"].get("user"))
         if e:
             out.note(f"could not mark the scopes removed ({e[:120]}).")
+            return out.finish(pv.EXIT_GAPS, action=action, results=res, extra=extra)
         out.say("Data is untouched: converted tables stay MANAGED and the control schema stays.")
         out.say("Next: `databricks bundle destroy` removes the jobs, dashboard and app.")
-    failed = [r for r in res if r["outcome"] != "revoked"]
-    return out.finish(pv.EXIT_GAPS if failed else pv.EXIT_OK, action=action, results=res, extra=extra)
+    return out.finish(pv.EXIT_GAPS if failed or plan["refused"] else pv.EXIT_OK, action=action, results=res, extra=extra)
 
 
 if __name__ == "__main__":

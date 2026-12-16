@@ -10,20 +10,20 @@
  */
 const _GRANT_HINTS: Record<string, string> = {
   '1:USE CATALOG':
-    'Lets the SP enter the control catalog - nothing inside is addressable without it. Unblocks every control-table read.',
+    'Lets the app access the control catalog. Reading migration records also requires schema and table privileges.',
   '1:USE SCHEMA':
-    'Enter the migration control schema. Unblocks reading the manifest, wave plan, and audit log.',
+    'Lets the app access the control schema. Reading the manifest, wave plan and audit log also requires SELECT.',
   '1:SELECT':
-    'Read access that inherits to all current + future control tables and views in one grant. Unblocks every Overview/dashboard/status read.',
+    'Provides read access to current and future control tables and views in this schema.',
   '1:MODIFY':
-    "The app's single write, scoped to this one table (not ALL PRIVILEGES) so it can't rewrite audit_log / wave_plan / freeze_ledger. Unblocks resolving and annotating actions from the app.",
+    'The app uses MODIFY on migration_actions to update notes and assignees. This grant does not extend to other control tables.',
   '2:USE CATALOG':
     'Reference the target catalog. Unblocks the profiler reaching this namespace.',
   '2:USE SCHEMA': 'Reference the target schema. Unblocks profiler discovery of its tables.',
   '2:SELECT':
     'Read the tables being migrated. Unblocks dry-run gate checks and validate reads.',
   '2:MANAGE':
-    'Toggle Predictive Optimization on the schema. Unblocks the freeze bracket (03c/05b) that pauses compaction around convert.',
+    'Supports managing Predictive Optimization on the schema. Ownership stays unchanged. Conversion also requires other privileges.',
 };
 
 /** The tooltip line for one grant, or '' when there is no copy for that (tier, privilege). */

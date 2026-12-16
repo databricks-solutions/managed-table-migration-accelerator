@@ -39,15 +39,15 @@ STATE_DROPPED = "DROPPED"
 # UNSET MANAGED sends CONVERTED/VALIDATED back to ASSESSED. CONVERTING is deliberately NOT a
 # CONVERTED_EXTERNAL source — job_04_convert owns that mid-flight reconciliation.
 _TRANSITIONS: dict[str, set] = {
-    STATE_DISCOVERED: {STATE_ASSESSED, STATE_ELIGIBLE, STATE_BLOCKED, STATE_CONVERTED_EXTERNAL, STATE_DROPPED},
-    STATE_ASSESSED: {STATE_ELIGIBLE, STATE_BLOCKED, STATE_CONVERTED_EXTERNAL, STATE_DROPPED},
+    STATE_DISCOVERED: {STATE_ASSESSED, STATE_ELIGIBLE, STATE_DRY_RUN_OK, STATE_BLOCKED, STATE_CONVERTED_EXTERNAL, STATE_DROPPED},
+    STATE_ASSESSED: {STATE_ELIGIBLE, STATE_DRY_RUN_OK, STATE_BLOCKED, STATE_CONVERTED_EXTERNAL, STATE_DROPPED},
     STATE_ELIGIBLE: {STATE_DRY_RUN_OK, STATE_BLOCKED, STATE_CONVERTING, STATE_CONVERTED_EXTERNAL, STATE_DROPPED},
     STATE_DRY_RUN_OK: {STATE_CONVERTING, STATE_BLOCKED, STATE_CONVERTED_EXTERNAL, STATE_DROPPED},
     STATE_CONVERTING: {STATE_CONVERTED, STATE_BLOCKED, STATE_DROPPED},
     STATE_CONVERTED: {STATE_VALIDATED, STATE_ROLLING_BACK, STATE_BLOCKED, STATE_ASSESSED, STATE_DROPPED},
     STATE_VALIDATED: {STATE_ROLLING_BACK, STATE_CLEANED, STATE_ASSESSED, STATE_DROPPED},
     STATE_ROLLING_BACK: {STATE_ROLLED_BACK, STATE_BLOCKED, STATE_DROPPED},
-    STATE_ROLLED_BACK: {STATE_ASSESSED, STATE_ELIGIBLE, STATE_CONVERTED_EXTERNAL, STATE_DROPPED},
+    STATE_ROLLED_BACK: {STATE_ASSESSED, STATE_ELIGIBLE, STATE_DRY_RUN_OK, STATE_BLOCKED, STATE_CONVERTED_EXTERNAL, STATE_DROPPED},
     STATE_BLOCKED: {STATE_ASSESSED, STATE_ELIGIBLE, STATE_DRY_RUN_OK, STATE_CONVERTED_EXTERNAL, STATE_DROPPED},
     STATE_CLEANED: set(),
     # CONVERTED_EXTERNAL has the same FORWARD downstream as CONVERTED minus ROLLING_BACK: the
@@ -130,6 +130,8 @@ PHASE_SUCCESS = "SUCCESS"
 PHASE_FAILED = "FAILED"
 PHASE_SKIPPED = "SKIPPED"
 
+ACTION_LIFECYCLE_CLAIM = "LIFECYCLE_CLAIM"
+
 AUDIT_COLUMNS: tuple[tuple[str, str], ...] = (
     ("audit_id", "STRING"),
     ("full_name", "STRING"),
@@ -155,6 +157,9 @@ AUDIT_COLUMNS: tuple[tuple[str, str], ...] = (
     ("actual_cores", "INT"),
     ("recommended_cores", "INT"),
     ("cluster_size_status", "STRING"),
+    ("operation_id", "STRING"),
+    ("conversion_cycle_id", "STRING"),
+    ("uc_table_id", "STRING"),
     # Jobs run provenance — the Databricks run that performed this action, so the app can
     # render a verifiable "View run" deep link. Fed by set_run_context() at the notebook edge
     # from the job's {{job.id}} / {{job.run_id}}. NULL for events off a job / historic rows.
@@ -220,9 +225,15 @@ def build_audit_row(
     cluster_size_status: Optional[str] = None,
     job_id: Optional[str] = None,
     job_run_id: Optional[str] = None,
+    operation_id: Optional[str] = None,
+    conversion_cycle_id: Optional[str] = None,
+    uc_table_id: Optional[str] = None,
 ) -> dict:
     row = {
         "audit_id": audit_id or new_audit_id(),
+        "operation_id": operation_id,
+        "conversion_cycle_id": conversion_cycle_id,
+        "uc_table_id": uc_table_id,
         "full_name": full_name,
         "action": action,
         "phase": phase,

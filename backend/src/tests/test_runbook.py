@@ -24,12 +24,12 @@ def _action(kind, *, phase, blocking=False, sql=None, api=None, full_name="c.s.t
     }
 
 
-def _ledger(op_kind, *, status=ex.LEDGER_FROZEN, catalog="c", schema="s", full_name="c.s.t",
+def _ledger(op_kind, *, status=ex.LEDGER_PLANNED, catalog="c", schema="s", full_name="c.s.t",
             target_id="job-9", scope=ac.SCOPE_TABLE, prior_pause_status=ex.PAUSE_UNPAUSED,
             prior_po_enabled=None):
     return {
         "op_kind": op_kind, "ledger_key": ex.ledger_key(op_kind, full_name, target_id),
-        "status": status, "scope": scope, "catalog": catalog, "schema": schema,
+        "status": status, "dry_run": status == ex.LEDGER_PLANNED, "scope": scope, "catalog": catalog, "schema": schema,
         "full_name": full_name, "target_kind": ac.TARGET_JOB, "target_id": target_id,
         "prior_pause_status": prior_pause_status, "prior_po_enabled": prior_po_enabled,
         "plan_run_id": "p1", "wave_id": "w1",
@@ -98,8 +98,53 @@ def test_ledger_disable_po_prior_off_no_reenable():
     assert "DISABLE PREDICTIVE OPTIMIZATION" in freeze["statement"]
 
 
-def test_ledger_ignores_unfrozen_and_failed():
+def test_ledger_ignores_unfrozen():
     assert rb.entries_from_ledger([_ledger(ex.OP_PAUSE_JOB, status=ex.LEDGER_UNFROZEN)]) == []
+
+
+def test_pending_and_legacy_rows_direct_inspection_not_replay_in_builder_and_view():
+    import re
+    import sqlite3
+    from datetime import datetime, timezone
+
+    view = rb.create_runbook_view_sql("main", "migration").replace("main.migration.", "")
+    # The ledger branch should stand alone, without the Spark-only blocker exploder.
+    branch = view.split("freeze AS (", 1)[1].split("),\nown AS (", 1)[0]
+    branch = re.sub(r"to_json\(array\(([^)]+)\)\)", r"json_array(\1)", branch)
+    branch = branch.replace("try_cast(", "cast(").replace(" AS STRING)", " AS TEXT)")
+    branch = branch.replace("get_json_object(", "json_extract(")
+    db = sqlite3.connect(":memory:")
+    db.row_factory = sqlite3.Row
+    db.create_function("concat", -1, lambda *parts: "".join(map(str, parts)))
+    db.execute(f"CREATE TABLE freeze_ledger ({','.join(ex.LEDGER_COLUMN_NAMES)})")
+    cases = [(_ledger(ex.OP_STOP_STREAM_JOB, status=s), s) for s in ("FREEZE_PENDING", "RESTORE_PENDING", "FAILED")]
+    cases.append((_ledger(ex.OP_STOP_STREAM_JOB, status="FROZEN"), "LEGACY_FROZEN"))
+    verified = dict(_ledger(ex.OP_STOP_STREAM_JOB, status="FROZEN", target_id="7"),
+                    resource_key='["11","JOB","7"]', operation_id="owner", verified_at=datetime.now(timezone.utc))
+    cases.extend([(verified, "FROZEN"), (dict(verified, resource_key='["11","PIPELINE","7"]'), "UNKNOWN"),
+                  (dict(verified, schema="b"), "UNKNOWN"), (dict(verified, wave_id=None), "UNKNOWN")])
+    for lr, expected in cases:
+        entry, = rb.entries_from_ledger([lr])
+        assert entry["status"] == expected
+        assert entry["phase"] == ("POST_CONVERT" if expected in ("RESTORE_PENDING", "FROZEN") else "PRE_CONVERT")
+        assert ("05b" if expected == "FROZEN" else "inspect") in entry["statement"].lower()
+        assert lr["target_id"] in entry["statement"]
+        db.execute(f"INSERT INTO freeze_ledger ({','.join(lr)}) VALUES ({','.join('?' for _ in lr)})",
+                   [v.isoformat() if isinstance(v, datetime) else v for v in lr.values()])
+        actual, = db.execute(branch)
+        assert (actual["phase"], actual["status"], actual["statement"]) == (
+            entry["phase"], entry["status"], entry["statement"])
+        db.execute("DELETE FROM freeze_ledger")
+    db.close()
+
+
+def test_runbook_cannot_emit_unconditional_po_sql_for_pending_obligation():
+    lr = _ledger(ex.OP_DISABLE_PO, status="RESTORE_PENDING", scope="SCHEMA", full_name=None, target_id=None)
+    actions = ac.generate_actions([dict(catalog="c", schema="s", full_name="c.s.t")],
+                                  compaction_by_table={"c.s.t": [dict(actor_kind="PREDICTIVE_OPTIMIZATION")]})
+    script = rb.to_sql_script(rb.build_runbook(actions, [lr]))
+    assert "ALTER SCHEMA" not in script
+    assert "inspect" in script.lower()
 
 
 # --------------------------------------------------------------------------- #

@@ -11,6 +11,12 @@ import {
   mergeActiveRun,
   newFailures,
   newSuccesses,
+  parseActiveRuns,
+  parseRecentRuns,
+  reconcileRuns,
+  recordRun,
+  runHistory,
+  startTracking,
   runningLabel,
   type ActiveRun,
   type RecentRun,
@@ -144,6 +150,12 @@ describe('mergeActiveRun', () => {
     expect(mergeActiveRun([other], seed)).toEqual([other, seed]);
   });
 
+  it('keeps a queued pin separate and never lends its link to the active conductor', () => {
+    const current = { ...activeRunSeed('conductor', 31), state: 'RUNNING' };
+    const queued = activeRunSeed('conductor', 32, 'https://example.invalid/run/32');
+    expect(mergeActiveRun([current], queued)).toStrictEqual([current, queued]);
+  });
+
   it('does not duplicate an alias the poll already tracks (canonical row wins)', () => {
     const canonical: ActiveRun = {
       alias: 'campaign',
@@ -210,6 +222,148 @@ describe('runningLabel', () => {
 
 const r = (alias: string, run_id: number, result_state: string | null): RecentRun => ({
   alias, run_id, result_state, run_page_url: null, state_message: null, end_time: null, scope: null,
+});
+
+describe('exact parent run tracking', () => {
+  const url = 'https://example.invalid/jobs/21/runs/31';
+  const seed = activeRunSeed('convert', 31, url);
+  const running = { ...seed, state: 'RUNNING', run_page_url: null };
+  const terminal = r('convert', 31, 'SUCCESS');
+
+  it('retains the trigger URL through active, recent and history reads, even if the poll won the race', () => {
+    const first = reconcileRuns(startTracking(), [running], []);
+    const tracked = recordRun(first, seed);
+    const active = reconcileRuns(tracked, [{ ...running, run_page_url: 'https://other.invalid/run/31' }], []);
+    expect(active.runs).toEqual([{ ...running, run_page_url: url }]);
+    const done = reconcileRuns(active, [], [terminal]);
+    expect(done.runs).toEqual([]);
+    expect(done.notices).toEqual([{ ...terminal, run_page_url: url }]);
+    expect(runHistory(done.tracked, done.runs, [terminal])).toEqual(done.notices);
+    expect(runHistory(done.tracked, done.runs, [])).toEqual(done.notices);
+    expect(reconcileRuns({ ...done, notices: [] }, [], [terminal]).notices).toEqual([]);
+  });
+
+  it('keeps a delayed submission locked through an empty first poll without using an older success', () => {
+    const waiting = reconcileRuns(recordRun(startTracking(), seed), [], [r('convert', 12, 'SUCCESS')]);
+    expect(waiting.runs).toEqual([seed]);
+    expect(waiting.notices).toEqual([]);
+    const observed = reconcileRuns(waiting, [running], []);
+    expect(observed.runs).toEqual([{ ...running, run_page_url: url }]);
+    expect(observed.tracked).toEqual([]);
+  });
+
+  it('keeps a late trigger response from rearming a completed or dismissed job', () => {
+    const observed = reconcileRuns(startTracking(), [running], []);
+    const done = reconcileRuns(observed, [], [terminal]);
+    const late = recordRun(done, seed);
+    expect(late.runs).toEqual([]);
+    expect(late.notices).toStrictEqual([{ ...terminal, run_page_url: url }]);
+    expect(late.tracked).toEqual(late.notices);
+    const dismissed = recordRun({ ...late, notices: [] }, seed);
+    expect(reconcileRuns(dismissed, [], [terminal]).notices).toEqual([]);
+  });
+
+  it('retains a submitted pin even if it first appears after several polls of a sibling', () => {
+    const pin = activeRunSeed('conductor', 31, url);
+    const sibling = { ...activeRunSeed('conductor', 41), state: 'RUNNING' };
+    const previous = reconcileRuns(startTracking(), [sibling], []);
+    let gap = recordRun(previous, pin);
+    for (let i = 0; i < 3; i++) gap = reconcileRuns(gap, [sibling], [r('conductor', 30, 'SUCCESS')]);
+    expect(runHistory(gap.tracked, gap.runs, [])).toMatchObject([{ run_id: 31, run_page_url: url, result_state: null }]);
+    expect(gap.notices).toEqual([]);
+    const visible = reconcileRuns(gap, [{ ...pin, state: 'QUEUED', run_page_url: null }], [r('conductor', 41, 'SUCCESS')]);
+    expect(visible.notices).toEqual([]);
+    expect(visible.runs).toMatchObject([{ run_id: 31, run_page_url: url, state: 'QUEUED' }]);
+    const done = reconcileRuns(visible, [], [r('conductor', 31, 'SUCCESS')]);
+    expect(done.notices).toEqual([{ ...r('conductor', 31, 'SUCCESS'), run_page_url: url }]);
+  });
+
+  it('never swaps in the latest by alias or a different alias with the same ID', () => {
+    const first = reconcileRuns(recordRun(startTracking(), seed), [running], []);
+    const replacement = { ...running, run_id: 32 };
+    const other = [r('convert', 35, 'SUCCESS'), r('validate', 31, 'SUCCESS')];
+    const gap = reconcileRuns(first, [replacement], other);
+    expect(gap.runs).toEqual([replacement]);
+    expect(gap.notices).toEqual([]);
+    expect(gap.tracked).toMatchObject([{ alias: 'convert', run_id: 31, run_page_url: url, result_state: null }]);
+    const history = runHistory(gap.tracked, gap.runs, [...other, terminal, r('convert', 32, 'SUCCESS')]);
+    expect(history).toHaveLength(3);
+    expect(history).toContainEqual({ ...terminal, run_page_url: url });
+    expect(history).toContainEqual(other[0]);
+  });
+
+  it('keeps an already tracked parent first even if the next active poll is newest-first', () => {
+    const second = { ...running, run_id: 32 };
+    const poll = reconcileRuns(recordRun(startTracking(), seed), [second, running], []);
+    expect(poll.runs.map(run => run.run_id)).toEqual([31, 32]);
+    expect(poll.runs[0].run_page_url).toBe(url);
+    expect(poll.runs[1].run_page_url).toBeNull();
+  });
+
+  it('does not promote a conflicting cached history response over an observed failure', () => {
+    const failure = { ...r('convert', 31, 'FAILED'), run_page_url: url, state_message: 'worker failed' };
+    expect(runHistory([failure], [], [terminal])).toMatchObject([{
+      alias: 'convert', run_id: 31, run_page_url: url, result_state: null, state_message: null,
+    }]);
+  });
+
+  it('keeps queued and active parents independent even as one finishes, including cancellation', () => {
+    const pin = activeRunSeed('conductor', 45, 'https://example.invalid/run/45');
+    const current = { ...activeRunSeed('conductor', 44), state: 'RUNNING' };
+    const both = recordRun(reconcileRuns(startTracking(), [current], []), pin);
+    const done = reconcileRuns(both, [current], [r('conductor', 45, 'CANCELED')]);
+    expect(done.notices).toEqual([{ ...r('conductor', 45, 'CANCELED'), run_page_url: pin.run_page_url }]);
+    expect(done.runs).toEqual([current]);
+  });
+
+  it('suppresses automatic refresh success noise but keeps explicitly tracked pins and failures', () => {
+    const conductor = activeRunSeed('conductor', 42);
+    const done = r('conductor', 42, 'SUCCESS');
+    const observed = reconcileRuns(startTracking(), [conductor], []);
+    expect(reconcileRuns(observed, [], [done]).notices).toEqual([]);
+    expect(reconcileRuns(recordRun(observed, conductor), [], [done]).notices).toEqual([done]);
+    expect(reconcileRuns(observed, [], [r('conductor', 42, 'FAILED')]).notices).toHaveLength(1);
+  });
+
+  it('withdraws a stale banner and cached result during a repair and keeps only the new status', () => {
+    const original = reconcileRuns(recordRun(startTracking(), seed), [], [terminal]);
+    const repair = reconcileRuns(original, [running], []);
+    expect(repair.notices).toEqual([]);
+    expect(runHistory(repair.tracked, repair.runs, [terminal])).toEqual([]);
+    const failed = reconcileRuns(repair, [], [r('convert', 31, 'FAILED')]);
+    expect(failed.notices).toEqual([{ ...r('convert', 31, 'FAILED'), run_page_url: url }]);
+  });
+
+  it('does not restore the same stale completion from recent or history after a parent reappears', () => {
+    const old = { ...terminal, end_time: 123 };
+    const original = reconcileRuns(recordRun(startTracking(), seed), [], [old]);
+    const repair = reconcileRuns(original, [running], []);
+    const gap = reconcileRuns(repair, [], [old]);
+    expect(gap.notices).toEqual([]);
+    expect(runHistory(gap.tracked, gap.runs, [old])).toMatchObject([{ result_state: null, run_page_url: url }]);
+    const refreshed = { ...old, end_time: 234 };
+    expect(runHistory(gap.tracked, gap.runs, [refreshed])).toEqual([{ ...refreshed, run_page_url: url }]);
+  });
+
+  it('distinguishes empty lists from partial, malformed, conflicting and failed reads', () => {
+    expect(parseActiveRuns({ runs: [running] })).toEqual([running]);
+    expect(parseRecentRuns({ runs: [terminal] })).toEqual([terminal]);
+    for (const parse of [parseActiveRuns, parseRecentRuns]) {
+      expect(parse({ runs: [] })).toEqual([]);
+      for (const bad of [null, {}, { error: 'denied' }, { error: 'missing', runs: [] }, { runs: [null] }]) {
+        expect(parse(bad)).toBeNull();
+      }
+    }
+    for (const bad of [{ run_id: 0 }, { run_id: 1e20 }, { run_id: '31' }, { alias: '' },
+      { run_page_url: 'https://example.invalid/run/32' }, { run_page_url: 'http://example.invalid/run/31' }]) {
+      expect(parseActiveRuns({ runs: [{ ...running, ...bad }] })).toBeNull();
+      expect(parseRecentRuns({ runs: [{ ...terminal, ...bad }] })).toBeNull();
+    }
+    expect(parseRecentRuns({ runs: [terminal, { ...terminal, result_state: 'FAILED' }] })).toBeNull();
+    expect(parseActiveRuns({ runs: [running, running] })).toBeNull();
+    expect(parseActiveRuns({ runs: [{ ...running, state: 'SUCCESS' }] })).toBeNull();
+    expect(parseRecentRuns({ runs: [{ ...terminal, result_state: 'RUNNING' }] })).toBeNull();
+  });
 });
 
 describe('isFailedResultState', () => {

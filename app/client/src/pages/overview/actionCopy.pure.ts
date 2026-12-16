@@ -5,17 +5,17 @@
  * humanized (Title Case of the words) rather than shown as a raw enum, and empty/null -> 'Action'.
  */
 const _LABELS: Record<string, string> = {
-  FREEZE_COMPACTION: 'Pause OPTIMIZE / compaction',
-  UNFREEZE_COMPACTION: 'Resume OPTIMIZE / compaction',
+  FREEZE_COMPACTION: 'Pause maintenance',
+  UNFREEZE_COMPACTION: 'Review maintenance after conversion',
   STOP_STREAM: 'Stop the streaming job',
-  RESTART_STREAM: 'Restart the streaming job',
+  RESTART_STREAM: 'Restart the streaming job and verify the run',
   STOP_WRITER_JOB: 'Pause the writer job',
-  RESTART_WRITER_JOB: 'Restart the writer job',
+  RESTART_WRITER_JOB: 'Restart the writer job or restore its schedule',
   RESHARE_D2D: 'Re-share the table (Delta Sharing)',
   ENABLE_COMPAT: 'Decide how external readers connect',
   FIX_PATH_ACCESS: 'Switch consumers to name-based access',
   UPGRADE_CONSUMER_DBR: 'Upgrade the consumer runtime',
-  LEASE_OWNERSHIP: 'Lease table ownership',
+  LEASE_OWNERSHIP: 'Grant missing permissions',
   RESTORE_OWNERSHIP: 'Hand back convert permission',
   RETIRE_MAINTENANCE_JOB: 'Retire the maintenance job',
   ENABLE_PREDICTIVE_OPTIMIZATION: 'Enable Predictive Optimization',

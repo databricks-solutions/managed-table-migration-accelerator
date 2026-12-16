@@ -54,7 +54,7 @@ Grants the convert identity only the missing privileges it can grant itself. It 
 
 ### Convert (`04`, mutating, human-triggered)
 
-Runs `ALTER TABLE … SET MANAGED` (with `TRUNCATE UNIFORM HISTORY` when UniForm/Iceberg reads are enabled). It requires an explicit selector (`target_schema`, `bucket` or `wave_ids`); there is no "convert everything". It works one wave at a time, or one parallel-safe batch via the bulk campaign. Waves are atomic (no partial waves) and resumable (an interrupted convert picks up `DRY_RUN_OK` and `CONVERTING` tables). A fully migrated scope is a no-op, and a selector that matches no wave fails. Streaming waves are excluded unless streaming is explicitly opted in. Before every conversion it re-asserts the gates below. If any conversion fails, it persists all state and audit rows and then fails loud, so a re-run resumes rather than marching on.
+Runs `ALTER TABLE … SET MANAGED` (with `TRUNCATE UNIFORM HISTORY` when UniForm/Iceberg reads are enabled). Review one wave or a parallel-safe batch using the [reviewed job parameters](job_commands.md). An exact selector and matching digest bind the review; they do not establish permission. Starting a streaming conversion requires explicit opt-in. A wave can have partial results. Inspect any `CONVERTING` table, claim or interrupted effect with its owner and audit evidence; never relaunch automatically.
 
 ### Validate (`05`, read-only against user tables)
 
@@ -78,7 +78,7 @@ Outside the main line: reverses a conversion within the rollback window, started
 
 ### Conductor (`08_conductor`, read-only) and campaign (`10`, gated sequencer)
 
-The conductor records the single recommended next step with its exact command. Every wave-moving stage re-runs it at the end, so the recommendation never stays on the step just run. The campaign chains the read-only prep stages (resolve → dry run → conductor → decide) for one schema and then **stops**; it never converts. See [Next step and operations](next_step_and_operations.md).
+The conductor publishes `disposition`, `evidence_complete`, `plan_finished` and `remaining_reasons` with a `snapshot_id`, `as_of` and `plan_run_id` shared by the estate and focused rows. Missing or stale evidence means `UNKNOWN`, not a command. A successful refresh says nothing about the success of the preceding worker. The campaign chains the read-only prep stages (resolve → dry run → conductor → decide) for one schema and then **stops**; it never converts. See [Next step and operations](next_step_and_operations.md).
 
 ### Bulk campaign (`11*`, optional)
 
@@ -169,15 +169,20 @@ Each verdict carries `missing`, the exact `grant_sql`, and `grant_requests`, eac
 - Authorize never grants on a table that cannot convert: a `target_schema` run is narrowed to the planned tables (plus tables held only because the identity cannot read them), and the guided card and the conductor's command pin the wave. It also takes a `batch_id` selector to authorize a whole bulk batch.
 - The paired work items are `LEASE_OWNERSHIP` (pre-convert, blocking; carries the missing grants and who can run them) and `RESTORE_OWNERSHIP` (the revoke at cleanup). The kind and job names are historical.
 
-**The grants are held, then revoked at cleanup.** Unlike the freeze, the grants are not undone at unfreeze: they stay through convert, validate and the whole rollback window, because an in-window rollback needs the same permission. Cleanup then revokes only the `added = true` grants, once each table is `CLEANED` or `ROLLED_BACK` and a shared schema or catalog grant's last table is done; a privilege held before Authorize ran is never revoked. See [Rollback and cleanup](rollback_and_cleanup.md). Rows with `op_kind = LEASE` (`LEASED` / `RESTORED`) are legacy ownership changes from before convert authority; cleanup still restores their recorded prior owner. `table_owner_group` is deprecated and ignored.
+**The grants are held through the rollback window.** Rollback needs the same
+permission. At [cleanup](rollback_and_cleanup.md), `confirm_execute=true` allows
+revoking only grants Authorize added. All dependent tables must be unclaimed,
+`CLEANED` or `ROLLED_BACK`, and within scope and budget. Legacy `LEASED` rows
+lack immutable UC table IDs. They require manual review; cleanup never transfers
+ownership. `table_owner_group` is deprecated and ignored.
 
 **When to run it.** The recommender suggests Authorize (step `lease`) for a ready wave whose tables still to convert are not all `AUTHORIZED`. When the identity is already authorized it is a skippable detour. A wave held only by an open `LEASE_OWNERSHIP` item (for example a grant applied but not yet verified) is also routed to Authorize.
 
 ## The gates convert re-asserts before every `SET MANAGED`
 
-Every gate below is checked at the dry run and then **re-asserted by convert immediately before each mutation**. A failed gate stops convert before any change and prints the exact fix.
+Dry-run results do not authorize conversion. Convert checks live conditions before each mutation. A refusal for one table does not prove that no other table changed.
 
-- **Plan pinning.** Convert pins to an exact `(plan_run_id, wave_id)` and fails on drift before any mutation.
+- **Reviewed scope.** Convert checks the pinned plan and complete membership digest. Verify maintenance suspension and independently attest the entire `confirm_vacuum_window`; a lack of logged VACUUM activity is not proof.
 - **Managed location (fail-closed).** A table converts only on a proven `CONFIGURED` verdict.
 - **Convert permission (fail-closed).** Convert re-reads the permission live for every table and stops unless each one is `AUTHORIZED`, printing each missing `GRANT` and who can run it, and suggesting Authorize (it never runs it). An operator can skip it with `require_ownership_leased=false`.
 - **Open blocking work items.** A wave with open blocking pre-convert items fails fast, unless an operator deliberately sets `require_pre_convert_actions_cleared=false`.
@@ -197,7 +202,7 @@ After a conversion the validate stage runs eight checks on each converted table 
 4. **readability** — the converted table can be read back.
 5. **history_retained** — the pre-conversion history survived the conversion.
 6. **predictive_optimization** — whether Predictive Optimization is on for the converted table (it removes the old external data after the rollback window). Also feeds day-14 cleanup.
-7. **streaming_restart** — streaming jobs that read or write the table were restarted after conversion.
+7. **streaming_restart** — reports restart evidence separately from table validation. A validated table can still owe verified reader and writer restarts, even when starting new streaming conversions is excluded.
 8. **compatibility_mode** — Compatibility Mode for tables whose non-Databricks readers need it. A table whose readers use the UC open APIs (the preferred path) never enables it, so "off" is expected there.
 
 **Severities.** **FAIL** is a real problem and the **only** one that holds a table back: it stays `CONVERTED` with `validation_failed`. It is not lost (rollback is still available), but it is explicitly not validated, so investigate, fix the cause and re-run validate. **WARN** (advisory, a follow-up owed) and **INFO** (context) still let the table advance to `VALIDATED`.

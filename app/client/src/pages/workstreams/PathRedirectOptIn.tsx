@@ -4,6 +4,7 @@ import { ExternalLink } from 'lucide-react';
 import { JobTriggerDialog } from '../../components/JobTriggerDialog';
 import { SectionHeader } from '../../components/SectionHeader';
 import { DIALOG_COPY, SECTION_COPY, dialogProps } from '../../lib/sectionCopy';
+import { IssueName } from './IssueEvidence';
 import {
   PATH_REDIRECT_DOC_URL,
   canOptIn,
@@ -75,7 +76,7 @@ export function PathRedirectOptIn({ rows }: { rows: readonly PathRedirectRow[] }
                 return (
                   <li key={r.full_name} className="flex flex-col gap-1.5 rounded-lg border border-border p-3">
                     <div className="flex flex-wrap items-center gap-2">
-                      <span className="min-w-0 flex-1 break-all font-mono text-[12px]">{r.full_name}</span>
+                      <span className="min-w-0 flex-1 break-all font-mono text-[12px]"><IssueName name={r.full_name} /></span>
                       <JobTriggerDialog
                         alias="profiler"
                         {...dialogProps(DIALOG_COPY.pathRedirectPreview, { name: r.full_name })}
@@ -119,7 +120,7 @@ export function PathRedirectOptIn({ rows }: { rows: readonly PathRedirectRow[] }
               return (
                 <li key={r.full_name} className="flex flex-wrap items-center gap-2 rounded-lg border border-border p-3">
                   <Badge variant={s.tone === 'warn' ? 'outline' : 'secondary'}>{s.label}</Badge>
-                  <span className="min-w-0 flex-1 break-all font-mono text-[12px]">{r.full_name}</span>
+                  <span className="min-w-0 flex-1 break-all font-mono text-[12px]"><IssueName name={r.full_name} /></span>
                   {r.path_redirect_optin_by ? (
                     <span className="w-full text-xs text-muted-foreground">
                       By {r.path_redirect_optin_by}

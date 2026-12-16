@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   cleanupOption,
+  pickerUtc,
   rollbackOption,
   chooseTable,
   chooseWave,
@@ -12,9 +13,6 @@ import {
   type RollbackRow,
 } from './maintenance.pure';
 
-// Fixed "now" so converted-ago strings are deterministic. 2026-02-01T00:00:00Z.
-const NOW = Date.parse('2026-02-01T00:00:00Z');
-
 const cleanupRow = (over: Partial<CleanupRow> = {}): CleanupRow => ({
   full_name: 'main.sales.orders',
   catalog: 'main',
@@ -22,8 +20,8 @@ const cleanupRow = (over: Partial<CleanupRow> = {}): CleanupRow => ({
   table_name: 'orders',
   size_band: '~1TB',
   po_enabled: false,
-  converted_at: '2026-01-01 00:00:00',
-  days_since_convert: 31,
+  disposition: 'ELIGIBLE',
+  deadline_at: '2026-01-15T01:00:00.654321Z',
   ...over,
 });
 
@@ -33,48 +31,63 @@ const rollbackRow = (over: Partial<RollbackRow> = {}): RollbackRow => ({
   schema: 'sales',
   table_name: 'orders',
   state: 'CONVERTED',
-  converted_at: '2026-01-25 00:00:00',
-  days_since_convert: 7,
+  disposition: 'ELIGIBLE',
+  deadline_at: '2026-01-15 00:00:00.123456',
   within_window: true,
-  days_left: 7,
   ...over,
 });
 
+describe('pickerUtc', () => {
+  it('preserves SQL microseconds and normalizes offset timestamps without local time rounding', () => {
+    for (const ts of ['2026-01-15 01:00:00.654321', '2026-01-14T20:00:00.654321-05:00',
+      '2026-01-15T06:30:00.654321+0530']) {
+      expect(pickerUtc(ts)).toBe('2026-01-15 01:00:00.654321 UTC');
+    }
+    expect(pickerUtc('2026-01-15T00:00:00.1Z')).toBe('2026-01-15 00:00:00.100000 UTC');
+    for (const ts of [null, undefined, 1234, '', '2026-01-15', '2026-02-30T00:00:00Z',
+      '2026-01-15T24:00:00Z', '2026-01-15T00:00:00.0000001Z', '2026-01-15T01:00:00-00:00']) {
+      expect(pickerUtc(ts)).toBeNull();
+    }
+  });
+});
+
 describe('cleanupOption', () => {
-  it('marks a non-PO table ready and carries search keywords', () => {
-    const o = cleanupOption(cleanupRow(), NOW);
+  it('offers review only, with the supplied cleanup deadline and search keywords', () => {
+    const o = cleanupOption(cleanupRow());
     expect(o.full_name).toBe('main.sales.orders');
-    expect(o.badge).toEqual({ label: 'ready', tone: 'ready' });
+    expect(o.badge).toEqual({ label: 'Review', tone: 'waiting' });
     expect(o.keywords).toEqual(['main', 'sales', 'orders']);
     expect(o.secondary).toContain('~1TB');
-    expect(o.secondary).toContain('converted');
+    expect(o.secondary).toContain('Cleanup after 2026-01-15 01:00:00.654321 UTC');
   });
 
-  it('mutes a PO-managed table (VACUUM skipped)', () => {
-    const o = cleanupOption(cleanupRow({ po_enabled: true }), NOW);
-    expect(o.badge).toEqual({ label: 'VACUUM skipped', tone: 'muted' });
-    expect(o.secondary).toContain('PO auto-cleaned');
+  it('keeps SKIP_PO visible without claiming an effect', () => {
+    const o = cleanupOption(cleanupRow({ po_enabled: true, disposition: 'SKIP_PO' }));
+    expect(o.badge).toEqual({ label: 'No VACUUM', tone: 'muted' });
+    expect(o.secondary).not.toMatch(/auto-cleaned|removed|skipped/i);
   });
 
-  it('renders an unknown convert date honestly, never as ready-with-date', () => {
-    const o = cleanupOption(cleanupRow({ converted_at: null }), NOW);
-    expect(o.secondary).toContain('convert date unknown');
+  it('never infers a decision from a flag or an unknown deadline', () => {
+    for (const change of [{ disposition: 'UNKNOWN' }, { deadline_at: null }, { po_enabled: null }]) {
+      expect(cleanupOption(cleanupRow(change)).badge?.tone).toBe('muted');
+    }
   });
 });
 
 describe('rollbackOption', () => {
-  it('shows days-left while within the window', () => {
-    const o = rollbackOption(rollbackRow({ within_window: true, days_left: 5 }), NOW);
-    expect(o.badge).toEqual({ label: '5d left', tone: 'expiring' });
+  it('uses the supplied earlier deadline, not rounded days or elapsed age', () => {
+    const o = rollbackOption(rollbackRow());
+    expect(o.badge).toEqual({ label: 'Review', tone: 'waiting' });
     expect(o.secondary).toContain('CONVERTED');
+    expect(o.secondary).toContain('Rollback before 2026-01-15 00:00:00.123456 UTC');
   });
 
-  it('mutes an expired row as window closed', () => {
-    const o = rollbackOption(
-      rollbackRow({ within_window: false, days_left: -3, state: 'VALIDATED' }),
-      NOW,
-    );
-    expect(o.badge).toEqual({ label: 'window closed', tone: 'muted' });
+  it('distinguishes closed from unverified, neither implies cleanup', () => {
+    const o = rollbackOption(rollbackRow({ within_window: false, disposition: 'EXPIRED', state: 'VALIDATED' }));
+    expect(o.badge).toEqual({ label: 'Window closed', tone: 'muted' });
+    for (const change of [{ disposition: 'UNKNOWN' }, { within_window: null }, { deadline_at: 'x' }]) {
+      expect(rollbackOption(rollbackRow(change)).badge?.label).toBe('Check unavailable');
+    }
   });
 });
 

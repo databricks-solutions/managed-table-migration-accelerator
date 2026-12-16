@@ -1,0 +1,16 @@
+{
+  "validate": {"alias": "validate", "children": ["SUCCEEDED"], "outcome": "SUCCEEDED"},
+  "failed": {"alias": "validate", "children": ["FAILED"], "outcome": "FAILED"},
+  "schema": {"alias": "bulk_validate", "children": ["SUCCEEDED"], "outcome": "SUCCEEDED"},
+  "repair": {"alias": "validate", "repair": true, "children": ["SUCCEEDED"], "outcome": "SUCCEEDED"},
+  "repair_fanout": {"alias": "convert", "repair": true, "children": ["SUCCEEDED"], "outcome": "SUCCEEDED"},
+  "convert": {"alias": "convert", "children": ["SUCCEEDED"], "outcome": "SUCCEEDED"},
+  "bulk_convert": {"alias": "bulk_convert", "children": ["SUCCEEDED"], "outcome": "SUCCEEDED"},
+  "bulk_unfreeze": {"alias": "bulk_unfreeze", "children": ["SUCCEEDED"], "outcome": "SUCCEEDED"},
+  "empty": {"alias": "convert", "children": [], "outcome": "NO_OP"},
+  "refused": {"alias": "convert", "children": ["REFUSED"], "outcome": "REFUSED"},
+  "partial": {"alias": "convert", "children": ["SUCCEEDED", "REFUSED"], "outcome": "PARTIAL"},
+  "mixed": {"alias": "convert", "children": ["REFUSED", "FAILED"], "outcome": "FAILED"},
+  "unknown": {"alias": "convert", "children": ["UNKNOWN", "SUCCEEDED"], "outcome": "UNKNOWN"},
+  "unfreeze": {"alias": "unfreeze_verify", "children": ["SUCCEEDED"], "outcome": "SUCCEEDED"}
+}

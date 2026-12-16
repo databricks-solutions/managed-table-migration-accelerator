@@ -73,6 +73,7 @@ from datetime import datetime, timezone
 from migration import actions as ax
 from migration import audit as au
 from migration import external_writes as ew
+from migration import lifecycle as lc
 from migration import manifest as mf
 from migration import path_access as pa
 from migration import scoping as scp
@@ -111,7 +112,8 @@ now = datetime.now(timezone.utc)
 rows = {
     r["full_name"]: r.asDict()
     for r in spark.table(manifest_fqn).select(
-        "full_name", "eligibility", "blockers", "has_path_based_access",
+        "full_name", "state", "state_revision", "operation_id",
+        "eligibility", "blockers", "has_path_based_access",
         "path_redirect_verdict", "path_redirect_consumers", *pa.OPTIN_MANIFEST_COLUMNS,
     ).where(scp.full_name_in_predicate(TABLES)).collect()
 }
@@ -152,17 +154,20 @@ if not CONFIRM_EXECUTE:
 
 if decisions:
     au.ensure_audit_table(spark, MANIFEST_CATALOG, MANIFEST_SCHEMA)
+    names = [x["full_name"] for x in decisions]
+    redirect_claim = lc.claim(spark, MANIFEST_CATALOG, MANIFEST_SCHEMA, [rows[fn] for fn in names],
+                              stage="redirect", operator=OPERATOR)
+    redirect_claim.verify()
     au.append_audit_rows(spark, MANIFEST_CATALOG, MANIFEST_SCHEMA, [
         au.build_audit_row(
             full_name=x["full_name"], action=x["out"]["audit_action"], phase=au.PHASE_SUCCESS,
-            operator=OPERATOR, created_at=now,
+            operator=OPERATOR, created_at=now, operation_id=redirect_claim.operation_id,
             detail=(f"reason: {REASON}; fingerprint={x['out']['updates'].get('path_redirect_optin_fingerprint')}"
                     if ACTION == pa.OPTIN_ACCEPT else "opt-in revoked; table held until name-based or opted in again"),
         )
         for x in decisions
     ])
-    mf.merge_manifest_columns(
-        spark, MANIFEST_CATALOG, MANIFEST_SCHEMA,
+    redirect_claim.advance(
         [{"full_name": x["full_name"],
           **{c: rows[x["full_name"]].get(c) for c in pa.OPTIN_MANIFEST_COLUMNS},
           **x["out"]["updates"], "eligibility": x["eligibility"], "blockers": x["blockers"],
@@ -170,7 +175,7 @@ if decisions:
          for x in decisions],
         [*pa.OPTIN_MANIFEST_COLUMNS, "eligibility", "blockers", "updated_at"],
     )
-    names = [x["full_name"] for x in decisions]
+    redirect_claim.verify()
     if ACTION == pa.OPTIN_ACCEPT:
         moved = ax.set_path_fix_status(
             spark, MANIFEST_CATALOG, MANIFEST_SCHEMA, names,
@@ -185,6 +190,7 @@ if decisions:
             resolution=f"path-based redirect opt-in revoked by {OPERATOR}",
             updated_at=now,
         )
+    redirect_claim.release()
     print(f"{ACTION}: {len(decisions)} table(s) recorded; {len(moved)} FIX_PATH_ACCESS action(s) updated")
 
 # Fail loud after persisting what was valid, so a refused or mistyped table is never silent.

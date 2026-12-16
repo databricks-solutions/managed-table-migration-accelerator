@@ -47,7 +47,7 @@ export function CoveragePage() {
       key: 'last_seen_at',
       header: 'Last seen',
       className: 'font-mono text-[11px] text-muted-foreground',
-      render: (r) => r.last_seen_at ?? 'never',
+      render: (r) => r.last_seen_at ?? 'unknown',
     },
     {
       key: 'staleness',
@@ -110,8 +110,8 @@ export function CoveragePage() {
         <CardContent>
           <DataSurface
             result={reconciledQ}
-            emptyTitle="Nothing reconciled"
-            emptyDescription="No table was converted, rolled back, or dropped outside this app since the last profiler run with reconcile enabled."
+            emptyTitle="No reconciled changes listed"
+            emptyDescription="Check when reconciliation last covered this scope. An empty result is not proof that no tables changed."
           >
             {(rows) => (
               <PagedTable
@@ -130,8 +130,8 @@ export function CoveragePage() {
         <CardContent>
           <DataSurface
             result={staleQ}
-            emptyTitle="Nothing looks stale"
-            emptyDescription="Every in-scope manifest row was re-seen by its workspace’s latest covering run (or no covering run exists yet, in which case staleness is not judged)."
+            emptyTitle="No stale records listed"
+            emptyDescription="Staleness can only be assessed against a profiler run that covered the table."
           >
             {(rows) => (
               <PagedTable
@@ -155,8 +155,8 @@ export function CoveragePage() {
         <CardContent>
           <DataSurface
             result={coverageQ}
-            emptyTitle="No profiler runs recorded yet"
-            emptyDescription="Run the profiler. Each run adds a row here."
+            emptyTitle="No workspace coverage listed"
+            emptyDescription="Check profiler runs and their scope. This view reports the latest run per workspace."
           >
             {(rows) => (
               <div className="flex flex-col gap-3">
@@ -189,8 +189,8 @@ export function CoveragePage() {
         <CardContent>
           <DataSurface
             result={blindQ}
-            emptyTitle="No blind spots detected"
-            emptyDescription="Either every bound catalog is covered, or the bindings scan hasn’t run in this workspace."
+            emptyTitle="No coverage gaps listed"
+            emptyDescription="Check catalog bindings and scan coverage. Missing binding data can hide gaps."
           >
             {(rows) => (
               <PagedTable

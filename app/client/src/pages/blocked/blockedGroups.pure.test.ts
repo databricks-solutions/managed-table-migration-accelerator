@@ -50,6 +50,13 @@ describe('blockedSections', () => {
     expect(review.groups.map((g) => g.tables)).toEqual([1, 1]);
   });
 
+  it('names the external writer hold in plain language without losing the recorded cause', () => {
+    const code = 'external_writer_blocks_managed';
+    const [group] = blockedSections([row('c.s.t', code)])[1].groups;
+    expect(group).toMatchObject({ code, title: 'External writer needs review' });
+    expect(group.fix).toMatch(/owner.*reassess/i);
+  });
+
   it('puts BLOCKED tables in the Blocked section', () => {
     const [blocked, review] = blockedSections([
       row('c.s.broken', 'corrupted_or_inaccessible', { eligibility: 'BLOCKED' }),

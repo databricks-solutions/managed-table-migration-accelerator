@@ -245,8 +245,15 @@ def test_held_directly_ignores_inherited_rows_and_other_principals():
 
 def _granted(fn, level, name, priv, *, added=True, prior_held=False, status="GRANTED", dry_run=False):
     req = {"securable_type": level, "securable_name": name, "privilege": priv, "grantee": "sp-app"}
+    cat, sch, table = fn.split(".")
     return {"ledger_key": own.grant_ledger_key(fn, req), "op_kind": own.OP_GRANT, "full_name": fn,
+            "catalog": cat, "schema": sch, "table_name": table, "scope": "TABLE",
             "status": status, "dry_run": dry_run, "added": added, "prior_held": prior_held, **req}
+
+
+def _members(**states):
+    return [dict(catalog="c", schema="s", table_name=name, full_name=f"c.s.{name}", state=state,
+                 operation_id=None, scope_rows=len(states)) for name, state in states.items()]
 
 
 def test_revoke_plan_never_revokes_a_prior_held_or_unproven_grant():
@@ -255,17 +262,17 @@ def test_revoke_plan_never_revokes_a_prior_held_or_unproven_grant():
             _granted("c.s.a", "TABLE", "c.s.a", "MANAGE", added=False, prior_held=None),
             _granted("c.s.a", "SCHEMA", "c.s", "USE SCHEMA", dry_run=True),
             _granted("c.s.a", "CATALOG", "c", "USE CATALOG", status="REVOKED")]
-    plan = own.revoke_plan(rows, {"c.s.a"})
+    plan = own.revoke_plan(rows, _members(a="CLEANED"))
     assert [g["statement"] for g in plan["revokes"]] == ["REVOKE MODIFY ON TABLE c.s.a FROM `sp-app`"]
 
 
 def test_revoke_plan_holds_a_shared_grant_until_every_table_is_done():
     rows = [_granted("c.s.a", "SCHEMA", "c.s", "USE SCHEMA"), _granted("c.s.b", "SCHEMA", "c.s", "USE SCHEMA"),
             _granted("c.s.a", "TABLE", "c.s.a", "SELECT")]
-    plan = own.revoke_plan(rows, {"c.s.a"})
+    plan = own.revoke_plan(rows, _members(a="CLEANED", b="VALIDATED"))
     assert [g["privilege"] for g in plan["revokes"]] == ["SELECT"]
     assert [g["full_names"] for g in plan["held_back"]] == [["c.s.a", "c.s.b"]]
-    both = own.revoke_plan(rows, {"c.s.a", "c.s.b"})
+    both = own.revoke_plan(rows, _members(a="CLEANED", b="ROLLED_BACK"))
     assert [g["privilege"] for g in both["revokes"]] == ["SELECT", "USE SCHEMA"]
     assert len(both["revokes"][1]["ledger_keys"]) == 2 and both["held_back"] == []
 

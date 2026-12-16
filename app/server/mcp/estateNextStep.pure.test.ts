@@ -14,25 +14,14 @@ import {
   MUTATING_ALIASES as PURE_MUTATING,
   PIPELINE,
 } from './estateNextStep.pure.js';
-import { mcpParamsSchema, TOOL_NAME, isMutating } from './job-tools.js';
+import { TOOL_NAME, isMutating } from './job-tools.js';
 import { backendStepJobAlias } from './stepJobAlias.testutil.js';
-
-const TOOL_TO_ALIAS: Record<string, string> = Object.fromEntries(
-  Object.entries(TOOL_NAME).map(([alias, tool]) => [tool, alias]),
-);
-
-function expectArgsAcceptedByTool(tool: string, args: Record<string, unknown>): void {
-  const alias = TOOL_TO_ALIAS[tool];
-  expect(alias, `no alias maps to ${tool}`).toBeDefined();
-  const { confirm: _confirm, ...rest } = args;
-  const schema = mcpParamsSchema(alias);
-  expect(schema, `no params schema for ${alias}`).toBeDefined();
-  const res = schema!.safeParse(rest);
-  expect(res.success, `args ${JSON.stringify(rest)} rejected by ${alias}: ${res.success ? '' : JSON.stringify(res.error.issues)}`).toBe(true);
-}
+import { expectSuggestedArgs } from './suggestedArgs.testutil.js';
+import { liveWave, recommendation } from './recommendation.testutil.js';
 
 const CONVERT_ROW: Record<string, unknown> = {
-  next_step_kind: 'convert',
+  ...recommendation('convert'),
+  next_group_key: 'main.e2e_real_silver',
   next_selector: 'main.e2e_real_silver',
   next_selector_kind: 'target_schema',
   next_wave_id: 'wave_02',
@@ -51,152 +40,190 @@ const CONVERT_ROW: Record<string, unknown> = {
 };
 
 describe('buildEstateNextStep', () => {
-  it('wraps a convert row with an imperative recommendation naming the SCHEMA first (truncation-resistant)', () => {
+  const shared = JSON.parse(readFileSync(
+    new URL('../../../backend/src/tests/fixtures/hardening_cases.json', import.meta.url), 'utf8',
+  )) as { id: string; reason: string; decision: string }[];
+  it.each(['D01', 'D02', 'D03', 'D04'])('preserves backend review without offering a launch: %s', (id) => {
+    const { decision, reason } = shared.find((row) => row.id === id)!;
+    const out = buildEstateNextStep(recommendation('blocked', {
+      disposition: decision, remaining_reasons: JSON.stringify([reason]), plan_finished: String(id === 'D03'),
+    }));
+    expect(out).toMatchObject({
+      disposition: 'REVIEW', remaining_reasons: [reason], plan_finished: id === 'D03',
+      next_step: null, exact_command: null, then: [],
+    });
+  });
+
+  it('routes a convert recommendation to read-only review and suppresses stale launch instructions', () => {
     const out = buildEstateNextStep(CONVERT_ROW);
     expect(out.verdict).toBe('convert');
-    expect(out.next_step).toMatchObject({ tool: 'mtm_convert', mutating: true, reversible: true });
-    expect(out.next_step?.args).toMatchObject({ target_schema: 'main.e2e_real_silver' });
+    expect(out.next_step).toEqual({
+      tool: 'mtm_conversion_preflight', args: { target: 'wave:wave_02' }, mutating: false, reversible: false,
+    });
     // schema leads, catalog is parenthetical — a trailing-truncation can't hide "e2e_real_silver"
     expect(out.recommendation).toMatch(/e2e_real_silver \(catalog main\)/);
-    expect(out.recommendation).toContain('mtm_convert');
-    expect(out.recommendation).toMatch(/confirm=true/);
-    expect(out.recommendation).toMatch(/Reversible within 14 days/);
-    // no wave row supplied -> every finish step is listed (honest fallback)
-    expect(out.then).toEqual(['mtm_validate', 'mtm_unfreeze', 'mtm_reshare', 'mtm_enable_compat', 'mtm_enable_optimization']);
-    expect(out.exact_command).toContain('job_04_convert');
+    expect(out.recommendation).toContain('mtm_conversion_preflight');
+    expect(out.recommendation).toContain('wave:wave_02');
+    expect(out.recommendation).not.toMatch(/confirm=true|mtm_convert\b/);
+    expect(out.then).toEqual([]);
+    expect(out.exact_command).toBeNull();
+    expect(out.directive).toBeNull();
+    expect(out.next_preview).toBeNull();
     expect(out.estate?.estate_total_tables).toBe('119');
     expect(out.do_not[0]).toMatch(/do not invent, reorder, or skip/i);
     expect(out.do_not.join(' ')).toMatch(/WAVE-ATOMIC/);
   });
 
-  it('convert and resume args carry confirm_compaction_paused=true (04_convert hard-requires it) and no require_* knob', () => {
+  it('never constructs a conversion from a stored plan, digest or readiness flag', () => {
     for (const row of [
       CONVERT_ROW,
-      { ...CONVERT_ROW, next_step_kind: 'resume' },
-      { next_step_kind: 'convert', next_wave_id: 'wave_02' },
+      { ...CONVERT_ROW, scope_digest: 'a'.repeat(64), readiness_evaluated: 'true' },
     ]) {
-      const args = buildEstateNextStep(row).next_step?.args ?? {};
-      expect(args.confirm_compaction_paused, JSON.stringify(row)).toBe(true);
-      expect(Object.keys(args).filter((k) => k.startsWith('require_'))).toEqual([]);
-      expectArgsAcceptedByTool('mtm_convert', args);
+      const out = buildEstateNextStep(row);
+      expect(out.next_step?.tool).toBe('mtm_conversion_preflight');
+      expect(out.next_step?.args).toEqual({ target: 'wave:wave_02' });
+      expect(out.recommendation).toMatch(/review/i);
+      expect(out.hints.join(' ')).not.toMatch(/resume it/i);
+      expect(out.hints.join(' ')).toMatch(/no VACUUM.*120 min/i);
+      expectSuggestedArgs(out.next_step!.tool, out.next_step!.args);
     }
-    expect(buildEstateNextStep({ next_step_kind: 'convert', next_wave_id: 'wave_02' }).next_step?.args)
-      .toEqual({ wave_ids: 'wave_02', confirm_compaction_paused: true });
+  });
+
+  it.each([
+    { next_step_kind: 'resume' }, { resume_needed: 'true' }, { resume_needed: null }, { next_wave_id: null },
+    { next_wave_id: 'w1,w2' }, { next_wave_id: 'w1;w2' }, { next_selector: 'cat.a' },
+    { plan_run_id: '' }, { scope_key: 'cat.a' }, { evidence_complete: 'false' }, { evidence_complete: null },
+    { snapshot_id: '' }, { as_of: null }, { as_of: 'not-a-date' }, { plan_finished: null },
+    { remaining_reasons: 'oops' }, { remaining_reasons: {} }, { remaining_reasons: '["CONVERT",null]' },
+    { disposition: 'UNKNOWN' }, { disposition: 'REVIEW' }, { next_job_alias: 'wave_planner' },
+    { pin_applied_scope: 'other.schema' }, { next_selector: '%.%', next_group_key: '%.%' },
+  ])('withholds stale or incomplete advice including legacy resume: %j', (extra) => {
+    const row = { ...CONVERT_ROW, ...extra };
+    const out = buildEstateNextStep(row);
+    expect(out).toMatchObject({
+      disposition: 'UNKNOWN', evidence_complete: false, plan_finished: false, next_step_kind: 'blocked',
+      next_step: null, then: [], directive: null, exact_command: null, next_preview: null,
+    });
+    expect(estateImpactsScope(row)).toBeNull();
+    expect(JSON.stringify(out)).not.toContain('job_04_convert');
   });
 
   it('relays the conductor directive verbatim for a navigate-only "blocked" kind (no next_step)', () => {
-    const out = buildEstateNextStep({ next_step_kind: 'blocked', directive: 'Resolve 3 path-based-access blockers first.', blockers_summary: '3 path_based_access' });
+    const out = buildEstateNextStep(recommendation('blocked', {
+      directive: 'Resolve 3 path-based-access blockers first.', blockers_summary: '3 path_based_access',
+    }));
     expect(out.next_step).toBeNull();
     expect(out.recommendation).toBe('Resolve 3 path-based-access blockers first.');
     expect(out.blockers_summary).toBe('3 path_based_access');
   });
 
-  it('handles the terminal "done" kind', () => {
-    const out = buildEstateNextStep({ next_step_kind: 'done' });
-    expect(out.next_step).toBeNull();
-    expect(out.recommendation).toMatch(/complete/i);
+  it('passes independent reasons and plan completion through, ignoring rounded percentages', () => {
+    for (const plan of ['p1', null]) {
+      const out = buildEstateNextStep(recommendation('blocked', {
+        plan_run_id: plan, plan_finished: !!plan, estate_pct_validated: 100, estate_ineligible_tables: '4',
+        remaining_reasons: '["HELD","BLOCKED"]', directive: 'Review 4 held tables.',
+        exact_command: 'run planner', next_next_preview: 'Then convert',
+      }));
+      expect(out).toMatchObject({
+        disposition: 'REVIEW', remaining_reasons: ['HELD', 'BLOCKED'], plan_finished: !!plan,
+        recommendation: 'Review 4 held tables.', next_step: null, exact_command: null, next_preview: null, then: [],
+      });
+    }
+    const directive = 'No outstanding migration or restart work. 1 advisory action deferred; see the runbook.';
+    expect(buildEstateNextStep(recommendation('done', { directive }))).toMatchObject({
+      disposition: 'FINISHED', plan_finished: true, recommendation: directive, next_step: null,
+    });
+    expect(buildEstateNextStep(recommendation('done', {
+      plan_finished: false, plan_run_id: null, disposition: 'EMPTY', directive: 'No active tables.',
+    }))).toMatchObject({ disposition: 'EMPTY', recommendation: 'No active tables.', next_step: null });
   });
 
-  it('handles an absent row (no recommendation yet)', () => {
-    const out = buildEstateNextStep(undefined);
-    expect(out.verdict).toBe('none');
-    expect(out.next_step).toBeNull();
-    expect(out.recommendation).toMatch(/mtm_conversion_preflight|mtm_run_profiler/);
+  it.each([
+    undefined, { next_step_kind: 'done' }, recommendation('done', { plan_finished: false }),
+    recommendation('done', { remaining_reasons: '["PENDING_RESTART"]' }),
+    recommendation('done', { next_selector: 'cat.other' }),
+    recommendation('done', { disposition: 'EMPTY', estate_discovered_tables: '1' }),
+    recommendation('replan', { pin_applied_scope: 'cat.a' }),
+    recommendation('done', { plan_run_id: null }), recommendation('replan', { remaining_reasons: '["HELD"]' }),
+    recommendation('blocked', { disposition: 'UNKNOWN', evidence_complete: false }),
+  ])('never infers completion or a job from an absent/contradictory decision: %j', (row) => {
+    const out = buildEstateNextStep(row);
+    expect(out).toMatchObject({ disposition: 'UNKNOWN', next_step: null, then: [], exact_command: null });
+    expect(out.recommendation).toMatch(/refresh/i);
   });
 
-  describe('a replan row with nothing profiled recommends the profiler (needs_profile fixture)', () => {
+  describe('only backend dispositions can recommend the profiler or planner', () => {
     const HERE = dirname(fileURLToPath(import.meta.url));
     const GOLDEN = JSON.parse(
       readFileSync(resolve(HERE, '../../../backend/src/tests/fixtures/needs_profile_cases.json'), 'utf8'),
     ) as { cases: { name: string; row: Record<string, unknown>; expected: boolean }[] };
 
     it.each(GOLDEN.cases.map((c) => [c.name, c] as const))('%s', (_name, c) => {
-      const out = buildEstateNextStep(c.row);
-      if (c.expected) {
-        expect(out.verdict).toBe('replan');
-        expect(out.next_step).toEqual({ tool: 'mtm_run_profiler', args: {}, mutating: false, reversible: false });
-        expectArgsAcceptedByTool('mtm_run_profiler', out.next_step!.args);
-        expect(out.recommendation).toMatch(/Run the profiler first/);
-        expect(out.recommendation).not.toMatch(/confirm=true/);
-        expect(out.do_not.join(' ')).toMatch(/Do NOT plan waves yet/);
-        expect(out.then[0]).toBe('mtm_plan_waves');
-      } else {
-        expect(out.next_step?.tool).not.toBe('mtm_run_profiler');
-      }
+      // The legacy client fixture has counts, not assessment evidence.
+      expect(buildEstateNextStep(c.row)).toMatchObject({ disposition: 'UNKNOWN', next_step: null });
     });
 
-    it('a placeholder row written before the first profile plans the waves once the manifest has tables', () => {
-      const row = { next_step_kind: 'replan', estate_total_schemas: '0', estate_discovered_tables: '0',
-        directive: 'No tables profiled yet. Run the profiler (job_00_profiler); plan the waves after it.' };
-      const out = buildEstateNextStep(row, { liveDiscoveredTables: 128 });
-      expect(out.next_step).toMatchObject({ tool: 'mtm_plan_waves', args: {}, mutating: false });
-      expect(out.directive).toBeNull();
-      expect(out.hints).toEqual([expect.stringMatching(/found 128 table\(s\) since this recommendation/)]);
-      expect(out.do_not.join(' ')).not.toMatch(/Do NOT plan waves yet/);
-      // An empty or unread manifest keeps the profiler.
-      for (const live of [0, null, undefined]) {
-        expect(buildEstateNextStep(row, { liveDiscoveredTables: live }).next_step?.tool).toBe('mtm_run_profiler');
-      }
+    it('NOT_ASSESSED is distinct from a completed empty assessment', () => {
+      const row = recommendation('replan', {
+        next_job_alias: 'profiler', disposition: 'NOT_ASSESSED', remaining_reasons: '["NOT_ASSESSED"]',
+      });
+      const out = buildEstateNextStep(row);
+      expect(out.next_step).toEqual({ tool: 'mtm_run_profiler', args: {}, mutating: false, reversible: false });
+      expectSuggestedArgs('mtm_run_profiler', out.next_step!.args);
+      expect(out.do_not.join(' ')).toMatch(/Do NOT plan waves yet/);
+      expect(out.recommendation).toMatch(/confirm_estate/);
     });
 
     it('a profiled, unplanned estate still plans the waves', () => {
-      const out = buildEstateNextStep({ next_step_kind: 'replan', estate_total_schemas: '0', estate_discovered_tables: '128' });
+      const out = buildEstateNextStep(recommendation('replan', { estate_total_schemas: '0', estate_discovered_tables: '128' }));
       expect(out.next_step).toMatchObject({ tool: 'mtm_plan_waves', args: {}, mutating: false });
       expect(out.recommendation).toMatch(/Re-plan waves/);
     });
   });
 
   it('a freeze recommendation names writer jobs (CUJ-4)', () => {
-    const out = buildEstateNextStep({ next_step_kind: 'freeze', next_selector: 'cat.sales', reversible: 'true' });
+    const out = buildEstateNextStep(recommendation('freeze'));
     expect(out.recommendation.toLowerCase()).toMatch(/writer job/);
   });
 
-  it('freeze args carry confirm_execute=true and target_schema', () => {
-    const out = buildEstateNextStep({ next_step_kind: 'freeze', next_selector: 'cat.bronze', reversible: 'true' });
+  it('freeze keeps the exact wave pin, without pre-filling human consent', () => {
+    const out = buildEstateNextStep(recommendation('freeze'));
     expect(out.next_step).toMatchObject({ tool: 'mtm_freeze', mutating: true });
-    expect(out.next_step?.args).toMatchObject({ target_schema: 'cat.bronze', confirm_execute: true });
+    expect(out.next_step?.args).toEqual({ plan_run_id: 'p1', wave_id: 'wave_02', confirm_execute: true });
   });
 
   it('validate scopes by catalog_filter + schema_filter (job_05), NOT target_schema', () => {
-    const out = buildEstateNextStep({ next_step_kind: 'validate', next_selector: 'cat.bronze' });
+    const out = buildEstateNextStep(recommendation('validate'));
     expect(out.next_step?.tool).toBe('mtm_validate');
     expect(out.next_step?.args).toEqual({ catalog_filter: 'cat', schema_filter: 'bronze' });
     expect(out.next_step?.args).not.toHaveProperty('target_schema');
   });
 
   it('authorize (lease_ownership) pins plan_run_id + the singular wave_id (job_03d) and executes', () => {
-    const out = buildEstateNextStep({
-      next_step_kind: 'lease', plan_run_id: 'p1', next_wave_id: 'wave_02', next_selector: 'cat.bronze',
-    });
+    const out = buildEstateNextStep(recommendation('lease'));
     expect(out.next_step?.tool).toBe('mtm_authorize_convert');
     expect(out.next_step?.args).toEqual({ plan_run_id: 'p1', wave_id: 'wave_02', confirm_execute: true });
     expect(out.next_step?.args).not.toHaveProperty('wave_ids');
   });
 
-  it('authorize never sends a bare wave_id: without the plan it falls back to the schema', () => {
-    const out = buildEstateNextStep({ next_step_kind: 'lease', next_wave_id: 'wave_02', next_selector: 'cat.bronze' });
-    expect(out.next_step?.args).toEqual({ target_schema: 'cat.bronze', confirm_execute: true });
+  it('authorize never widens an incomplete wave pin to the schema', () => {
+    const out = buildEstateNextStep(recommendation('lease', { plan_run_id: null }));
+    expect(out).toMatchObject({ disposition: 'UNKNOWN', next_step: null });
   });
 
-  it('every mapped kind produces next_step.args accepted by the tool\'s strict alias schema (no drift)', () => {
+  it('every mapped kind fits the strict tool schema after required human confirmation', () => {
     for (const kind of Object.keys(KIND_TO_ALIAS)) {
-      for (const pin of [{}, { plan_run_id: 'p1' }]) {
-        const out = buildEstateNextStep({
-          next_step_kind: kind, next_selector: 'cat.bronze', next_wave_id: 'wave_02', reversible: 'true', ...pin,
-        });
-        expect(out.next_step, `${kind} ${JSON.stringify(pin)}`).not.toBeNull();
-        if (out.next_step) expectArgsAcceptedByTool(out.next_step.tool, out.next_step.args);
-      }
+      const out = buildEstateNextStep(recommendation(kind));
+      expect(out.next_step, kind).not.toBeNull();
+      expect(out.next_step?.args).not.toHaveProperty('confirm');
+      if (out.next_step) expectSuggestedArgs(out.next_step.tool, out.next_step.args);
     }
   });
 });
 
 describe('finish steps in the estate answer (M4)', () => {
   const DIRECTIVE = 'NEXT: enable optimization for cat.bronze \u2014 every table is converted and validated.';
-  const OPTIMIZE_ROW = {
-    next_step_kind: 'optimize', plan_run_id: 'p1', next_wave_id: 'wave_02', next_selector: 'cat.bronze',
-    reversible: 'true', directive: DIRECTIVE,
-  };
+  const OPTIMIZE_ROW = recommendation('optimize', { reversible: 'true', directive: DIRECTIVE });
 
   it('optimize -> mtm_enable_optimization with the wave pin and the D3 args (mutating)', () => {
     const out = buildEstateNextStep(OPTIMIZE_ROW);
@@ -211,40 +238,38 @@ describe('finish steps in the estate answer (M4)', () => {
     expect(out.then).toEqual([]);
   });
 
-  it('falls back to target_schema when the row has no plan_run_id', () => {
+  it('rejects a missing plan instead of widening to target_schema', () => {
     const out = buildEstateNextStep({ ...OPTIMIZE_ROW, plan_run_id: null });
-    expect(out.next_step?.args).toMatchObject({ target_schema: 'cat.bronze' });
-    expect(out.next_step?.args).not.toHaveProperty('wave_id');
+    expect(out).toMatchObject({ disposition: 'UNKNOWN', next_step: null });
   });
 
-  it('never offers an unscoped finish step: no pin and a non-schema selector relays the directive', () => {
+  it('never relays an unscoped finish directive', () => {
     const out = buildEstateNextStep({ next_step_kind: 'reshare', next_selector: 'pilot', directive: 'NEXT: re-share pilot.' });
     expect(out.next_step).toBeNull();
-    expect(out.recommendation).toBe('NEXT: re-share pilot.');
+    expect(out.directive).toBeNull();
     expect(out.then).toEqual([]);
   });
 
   it('unfreeze and reshare execute; compat is a dry run and says a human supplies the location', () => {
-    const base = { plan_run_id: 'p1', next_wave_id: 'wave_02', next_selector: 'cat.bronze' };
-    const unfreeze = buildEstateNextStep({ ...base, next_step_kind: 'unfreeze' });
+    const unfreeze = buildEstateNextStep(recommendation('unfreeze'));
     expect(unfreeze.next_step?.args).toEqual({ plan_run_id: 'p1', wave_id: 'wave_02', confirm_execute: true });
     expect(unfreeze.do_not.join(' ')).toMatch(/MUST be restarted/);
-    const reshare = buildEstateNextStep({ ...base, next_step_kind: 'reshare' });
+    const reshare = buildEstateNextStep(recommendation('reshare'));
     expect(reshare.next_step?.args).toEqual({ plan_run_id: 'p1', wave_id: 'wave_02', confirm_execute: true });
     expect(reshare.do_not.join(' ')).toMatch(/finish_action="defer"/);
-    const compat = buildEstateNextStep({ ...base, next_step_kind: 'compat' });
+    const compat = buildEstateNextStep(recommendation('compat'));
     expect(compat.next_step?.args).toEqual({ plan_run_id: 'p1', wave_id: 'wave_02' });
     expect(compat.do_not.join(' ')).toMatch(/Do NOT invent a compat_location/);
   });
 
   it('then lists only the finish steps the recommended wave still needs', () => {
-    const wave = { wave_state: 'AWAITING_ACTIONS', fully_migrated: 'true', open_reshare: '1', open_compat: '0', optimize_pending: 'true' };
-    const out = buildEstateNextStep({ next_step_kind: 'reshare', plan_run_id: 'p1', next_wave_id: 'wave_02', next_selector: 'cat.bronze' }, { wave });
+    const wave = { ...liveWave, wave_state: 'AWAITING_ACTIONS', fully_migrated: 'true', open_reshare: '1', open_compat: '0', optimize_pending: 'true' };
+    const out = buildEstateNextStep(recommendation('reshare'), { wave });
     expect(out.then).toEqual(['mtm_enable_optimization']);
 
-    const preConvert = { fully_migrated: 'false', open_post_convert_holding: '2', open_reshare: '0', open_compat: '0' };
+    const preConvert = { ...liveWave, group_key: 'main.e2e_real_silver', open_post_convert_holding: '2', open_reshare: '0', open_compat: '0' };
     const convert = buildEstateNextStep(CONVERT_ROW, { wave: preConvert });
-    expect(convert.then).toEqual(['mtm_validate', 'mtm_unfreeze', 'mtm_enable_optimization']);
+    expect(convert.then).toEqual([]); // only a fresh reviewed preflight can name the remaining path
   });
 });
 
@@ -297,10 +322,10 @@ describe('estate hints + impacts (MS2)', () => {
   };
 
   const FULL_ROW = {
-    next_step_kind: 'convert',
+    ...recommendation('convert'),
+    next_group_key: 'cat.silver',
     next_selector: 'cat.silver',
     estate_open_pre_convert: '2',
-    resume_needed: 'true',
     below_floor_consumers: '1',
     readiness_evaluated: 'true',
     min_slack_min: '12',
@@ -311,8 +336,8 @@ describe('estate hints + impacts (MS2)', () => {
 
   it('buildEstateHints emits every fired signal in priority order', () => {
     expect(buildEstateHints(FULL_ROW)).toEqual([
+      expect.stringMatching(/confirm_vacuum_window/),
       '2 open pre-convert action(s) must be cleared (freeze / authorize) before converting.',
-      'A conversion is in flight — resume it (idempotent); do not restart from the beginning.',
       '1 consumer(s) are below the DBR 15.4 floor — verify reader/writer runtimes first.',
       'Writer-schedule slack for the ready set is ~12 min — convert in an off-peak window to avoid racing a scheduled write.',
       'Post-convert: streaming jobs touching these tables must be restarted.',
@@ -321,16 +346,22 @@ describe('estate hints + impacts (MS2)', () => {
     ]);
   });
 
-  it('buildEstateHints returns [] when no signal fires', () => {
-    expect(buildEstateHints({ next_step_kind: 'convert', next_selector: 'cat.silver' })).toEqual([]);
+  it('a clean convert still needs human confirmation; other steps do not', () => {
+    expect(buildEstateHints({ next_step_kind: 'convert', next_selector: 'cat.silver' })).toEqual([
+      expect.stringMatching(/confirm_vacuum_window/),
+    ]);
+    expect(buildEstateHints({ next_step_kind: 'validate', next_selector: 'cat.silver' })).toEqual([]);
     expect(buildEstateHints({ estate_open_pre_convert: '0', resume_needed: 'false', below_floor_consumers: '0' })).toEqual([]);
   });
 
-  it('estateImpactsScope returns the selector only for gate-adjacent kinds', () => {
-    expect(estateImpactsScope({ next_step_kind: 'convert', next_selector: 'cat.silver' })).toBe('cat.silver');
-    expect(estateImpactsScope({ next_step_kind: 'freeze', next_selector: 'cat.bronze' })).toBe('cat.bronze');
-    expect(estateImpactsScope({ next_step_kind: 'lease', next_selector: 'cat.bronze' })).toBe('cat.bronze');
-    expect(estateImpactsScope({ next_step_kind: 'resume', next_selector: 'cat.bronze' })).toBe('cat.bronze');
+  it('estateImpactsScope requires the exact wave and never infers a resume', () => {
+    expect(estateImpactsScope(CONVERT_ROW)).toBe('wave:wave_02');
+    expect(estateImpactsScope({ ...CONVERT_ROW, next_step_kind: 'resume' })).toBeNull();
+    expect(estateImpactsScope({ ...CONVERT_ROW, next_wave_id: 'w1,w2' })).toBeNull();
+    expect(estateImpactsScope({ next_step_kind: 'convert', next_selector: 'cat.silver' })).toBeNull();
+    expect(estateImpactsScope(recommendation('freeze'))).toBe('wave:wave_02');
+    expect(estateImpactsScope(recommendation('lease'))).toBe('wave:wave_02');
+    expect(estateImpactsScope({ next_step_kind: 'resume', next_selector: 'cat.bronze' })).toBeNull();
     expect(estateImpactsScope({ next_step_kind: 'validate', next_selector: 'cat.bronze' })).toBeNull();
     expect(estateImpactsScope({ next_step_kind: 'convert', next_selector: '' })).toBeNull();
     expect(estateImpactsScope(undefined)).toBeNull();
@@ -339,11 +370,11 @@ describe('estate hints + impacts (MS2)', () => {
   it('buildEstateNextStep places impacts only when supplied, and always includes hints', () => {
     const withImpacts = buildEstateNextStep(FULL_ROW, { impacts: IMPACTS_FIXTURE });
     expect(withImpacts.impacts).toBe(IMPACTS_FIXTURE); // identity — same object, not a copy
-    expect(withImpacts.hints.length).toBe(7);
+    expect(withImpacts.hints).toHaveLength(7);
 
     const without = buildEstateNextStep(FULL_ROW);
     expect(without.impacts).toBeUndefined();
-    expect(without.hints.length).toBe(7);
+    expect(without.hints).toHaveLength(7);
   });
 
   it('no-row result has empty hints and no impacts', () => {
@@ -365,7 +396,7 @@ describe('estate hints + impacts (MS2)', () => {
   });
 
   it('a finish step never carries the pre-convert reader warning', () => {
-    const out = buildEstateNextStep({ ...FULL_ROW, next_step_kind: 'compat', readers_undecided: '3' });
+    const out = buildEstateNextStep(recommendation('compat', { readers_undecided: '3' }));
     expect(out.hints.join(' ')).not.toContain(preconvertReaderWarning(3, 0));
     expect(out.do_not.join(' ')).not.toContain(preconvertReaderWarning(3, 0));
   });

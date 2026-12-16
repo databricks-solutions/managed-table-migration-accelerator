@@ -4,7 +4,6 @@ import {
   AlertDescription,
   AlertDialog,
   AlertDialogCancel,
-  AlertDialogContent,
   AlertDialogDescription,
   AlertDialogFooter,
   AlertDialogHeader,
@@ -20,7 +19,7 @@ import { TriangleAlert } from 'lucide-react';
 import { useJobTrigger } from '../hooks/useJobTrigger';
 import { DIALOG_COPY, SECTION_COPY } from '../lib/sectionCopy';
 import { useActiveRuns } from '../context/ActiveRunsProvider';
-import { activeRunSeed } from '../context/activeRuns.pure';
+import { ReviewDialogContent } from './JobTriggerDialog';
 
 /**
  * ReplanDialog — the GUARDED tier (job_02_wave_planner).
@@ -41,7 +40,7 @@ export function ReplanDialog({
   planRunId: string;
   convertingActive: boolean;
 }) {
-  const { isActive, refetch, markActive } = useActiveRuns();
+  const { isActive } = useActiveRuns();
   const { phase, trigger, reset } = useJobTrigger();
   const [open, setOpen] = useState(false);
   const [typed, setTyped] = useState('');
@@ -62,8 +61,6 @@ export function ReplanDialog({
   async function run() {
     const result = await trigger('wave_planner', {});
     if (result.status === 'success' || result.status === 'conflict') {
-      markActive(activeRunSeed('wave_planner', result.runId, result.runPageUrl));
-      refetch();
       onOpenChange(false);
     }
   }
@@ -77,55 +74,57 @@ export function ReplanDialog({
   return (
     <AlertDialog open={open} onOpenChange={onOpenChange}>
       <AlertDialogTrigger asChild>
-        <Button variant="destructive" size="sm" disabled={disabled} title={disabledReason}>
+        <Button variant="destructive" size="sm" className="review-trigger" disabled={disabled} title={disabledReason}>
           {DIALOG_COPY.replan.label}
         </Button>
       </AlertDialogTrigger>
-      <AlertDialogContent>
+      <ReviewDialogContent>
         <AlertDialogHeader>
-          <AlertDialogTitle>{DIALOG_COPY.replan.title}</AlertDialogTitle>
+          <AlertDialogTitle tabIndex={-1}>{DIALOG_COPY.replan.title}</AlertDialogTitle>
           <AlertDialogDescription>{DIALOG_COPY.replan.description}</AlertDialogDescription>
           <p className="text-[11px] text-muted-foreground">
             Technical detail: {DIALOG_COPY.replan.technical}
           </p>
         </AlertDialogHeader>
 
-        <div className="rounded-lg border border-[var(--warning-border)] bg-[var(--warning-bg)] p-3 text-[var(--warning-foreground)]">
-          <div className="flex items-center gap-2 text-[10px] font-semibold uppercase tracking-[0.1em]">
-            <TriangleAlert className="size-4" aria-hidden />
-            {SECTION_COPY.shared.replanChanges.title}
+        <div className="min-h-0 space-y-4 overflow-y-auto p-1">
+          <div className="rounded-lg border border-[var(--warning-border)] bg-[var(--warning-bg)] p-3 text-[var(--warning-foreground)]">
+            <div className="flex items-center gap-2 text-[10px] font-semibold uppercase tracking-[0.1em]">
+              <TriangleAlert className="size-4" aria-hidden />
+              {SECTION_COPY.shared.replanChanges.title}
+            </div>
+            <ul className="mt-2 list-disc pl-4 text-xs">
+              <li>
+                {SECTION_COPY.shared.replanChanges.subtitle}{' '}
+                <span className="font-mono">({planRunId})</span>
+              </li>
+              <li>{SECTION_COPY.shared.replanChanges.detail}</li>
+            </ul>
+            <div className="mt-2 text-[11px]">{SECTION_COPY.shared.replanChanges.technical}</div>
           </div>
-          <ul className="mt-2 list-disc pl-4 text-xs">
-            <li>
-              {SECTION_COPY.shared.replanChanges.subtitle}{' '}
-              <span className="font-mono">({planRunId})</span>
-            </li>
-            <li>{SECTION_COPY.shared.replanChanges.detail}</li>
-          </ul>
-          <div className="mt-2 text-[11px] opacity-80">{SECTION_COPY.shared.replanChanges.technical}</div>
-        </div>
 
-        {phase.status === 'error' ? (
-          <Alert variant="destructive">
-            <AlertTitle>Couldn’t start</AlertTitle>
-            <AlertDescription>{phase.message}</AlertDescription>
-          </Alert>
-        ) : null}
+          {phase.status === 'error' ? (
+            <Alert variant="destructive">
+              <AlertTitle>Couldn’t start</AlertTitle>
+              <AlertDescription>{phase.message}</AlertDescription>
+            </Alert>
+          ) : null}
 
-        <div className="flex flex-col gap-1.5">
-          <Label id="replan-confirm-label" className="select-text text-xs">
-            Type the current plan id to confirm:{' '}
-            <span className="font-mono font-semibold">{planRunId}</span>
-          </Label>
-          <Input
-            id="replan-confirm"
-            aria-labelledby="replan-confirm-label"
-            value={typed}
-            autoComplete="off"
-            spellCheck={false}
-            placeholder={planRunId}
-            onChange={(e) => setTyped(e.target.value)}
-          />
+          <div className="flex flex-col gap-1.5">
+            <Label id="replan-confirm-label" className="block select-text text-xs">
+              Type the current plan id to confirm:{' '}
+              <span className="font-mono font-semibold">{planRunId}</span>
+            </Label>
+            <Input
+              id="replan-confirm"
+              aria-labelledby="replan-confirm-label"
+              value={typed}
+              autoComplete="off"
+              spellCheck={false}
+              placeholder={planRunId}
+              onChange={(e) => setTyped(e.target.value)}
+            />
+          </div>
         </div>
 
         <AlertDialogFooter>
@@ -141,7 +140,7 @@ export function ReplanDialog({
             {DIALOG_COPY.replan.confirm}
           </Button>
         </AlertDialogFooter>
-      </AlertDialogContent>
+      </ReviewDialogContent>
     </AlertDialog>
   );
 }

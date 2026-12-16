@@ -8,7 +8,7 @@
 -- (job_03c / job_04 / job_05b / job_06). This is the single mechanism for exposing the
 -- current plan to the client — no config endpoint, no provider state.
 SELECT CASE
-         WHEN COUNT(DISTINCT plan_run_id) = 1 THEN MAX(plan_run_id)
+         WHEN COUNT(DISTINCT plan_run_id) = 1 AND COUNT(NULLIF(TRIM(plan_run_id), '')) = COUNT(*) THEN MIN(plan_run_id)
          ELSE raise_error('Invalid plan snapshot: ' || CAST(COUNT(DISTINCT plan_run_id) AS STRING) || ' plans found in wave_plan')
        END AS plan_run_id
 FROM IDENTIFIER(:catalog || '.' || :schema || '.wave_plan')

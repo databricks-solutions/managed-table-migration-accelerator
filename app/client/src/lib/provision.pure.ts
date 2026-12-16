@@ -58,7 +58,7 @@ export const WARN = 'WARN';
 export const UNKNOWN = 'UNKNOWN';
 export type CheckStatus = typeof GO | typeof NO_GO | typeof WARN | typeof UNKNOWN;
 
-export const PLAN_RULES_VERSION = '2';
+export const PLAN_RULES_VERSION = '3';
 
 export const SCOPES_ALL = 'all';
 export const SCOPES_FROM_OPTION = 'option';
@@ -1061,24 +1061,37 @@ export interface AuditRecord {
   created_at?: unknown;
 }
 
-/** Grants the installer ran and has not revoked since (mirror of `provision.granted_by_tool`). */
-export function grantedByTool(auditRows: AuditRecord[] | null | undefined): Record<string, unknown>[] {
+function latestInstallRecords(auditRows: AuditRecord[] | null | undefined, strict: boolean) {
   const latest = new Map<string, [string, string, Record<string, unknown>]>();
+  const seen = new Set<string>();
   for (const r of auditRows ?? []) {
     if (![AUDIT_INSTALL_GRANT, AUDIT_INSTALL_REVOKE].includes(String(r.action)) || r.phase !== 'SUCCESS') continue;
     let d: Record<string, unknown>;
     try {
       d = JSON.parse(typeof r.detail === 'string' && r.detail ? r.detail : '{}') as Record<string, unknown>;
     } catch {
+      if (strict) return null;
       continue;
     }
-    if (!d || typeof d !== 'object' || !d.privilege) continue;
+    if (!d || typeof d !== 'object' || ![d.grantee, d.privilege, d.securable_type, d.securable].every((v) => detailText(v).trim())) {
+      if (strict) return null;
+      continue;
+    }
     const k = lineKeyString({ grantee: detailText(d.grantee), privilege: detailText(d.privilege),
       securable_type: detailText(d.securable_type), securable: detailText(d.securable) });
     const ts = cellText(r.created_at);
     const prev = latest.get(k);
+    if (strict && (!ts || seen.has(`${k}:${ts}`))) return null;
+    seen.add(`${k}:${ts}`);
     if (!prev || ts >= prev[0]) latest.set(k, [ts, String(r.action), d]);
   }
+  return latest;
+}
+
+/** Grants the installer ran and has not revoked since (mirror of `provision.granted_by_tool`). */
+export function grantedByTool(auditRows: AuditRecord[] | null | undefined): Record<string, unknown>[] {
+  const latest = latestInstallRecords(auditRows, false);
+  if (!latest) return [];
   return [...latest.values()].filter(([, act, d]) => act === AUDIT_INSTALL_GRANT && d.added).map(([, , d]) => d);
 }
 
@@ -1197,7 +1210,7 @@ export type LedgerRow = Record<string, unknown> & {
 };
 
 export const isInstallerLedgerRow = (row: { ledger_key?: unknown }): boolean =>
-  cellText(row.ledger_key).startsWith(`${LEDGER_PREFIX}|`);
+  cellText(row.ledger_key).toUpperCase().startsWith(`${LEDGER_PREFIX}|`);
 
 /** `INSTALL|<TYPE> <securable>|<privilege>|<grantee>` — never an Authorize key. */
 export const ledgerKey = (ln: Pick<PlanLine, 'securable_type' | 'securable' | 'privilege' | 'grantee'>): string =>
@@ -1214,13 +1227,36 @@ export function handbackActionKey(row: { securable_name?: unknown; securable?: u
 
 export type SchemaStates = Record<string, Record<string, number>>;
 
-export function schemaStates(manifestRows: { catalog?: unknown; schema?: unknown; state?: unknown }[]): SchemaStates {
+export function completeRows(rows: Record<string, unknown>[] | null): rows is Record<string, unknown>[] {
+  return Array.isArray(rows) && rows.every((r) => r != null && String(r.scope_rows) === String(rows.length));
+}
+
+const namePart = (value: unknown): value is string =>
+  typeof value === 'string' && !!value && value.trim() === value && !value.includes('.') && value !== '*';
+
+export function schemaStates(manifestRows: Record<string, unknown>[], storedScopes: unknown[] = []): SchemaStates {
+  if (!completeRows(manifestRows)) return {};
   const out: SchemaStates = {};
-  for (const r of manifestRows ?? []) {
-    const k = `${String(r.catalog)}.${String(r.schema)}`.toLowerCase();
-    const st = cellText(r.state);
+  const seen = new Set<string>();
+  for (const r of manifestRows) {
+    const parts = [r.catalog, r.schema, r.table_name];
+    if (!parts.every(namePart) || r.full_name !== parts.join('.')) return {};
+    const name = parts.join('.').toLowerCase();
+    if (seen.has(name)) return {};
+    seen.add(name);
+    const k = name.slice(0, name.lastIndexOf('.'));
+    const st = typeof r.state === 'string' && r.operation_id === null ? r.state : UNKNOWN;
     out[k] ??= {};
-    out[k][st] = (out[k][st] ?? 0) + 1;
+    const state = TERMINAL_STATES.has(st) || IN_WINDOW_STATES.has(st) ? st : UNKNOWN;
+    out[k][state] = (out[k][state] ?? 0) + 1;
+  }
+  const scopeKeys = new Set<string>();
+  for (const scope of storedScopes) {
+    if (typeof scope !== 'string' || scopeKeys.has(scope.toLowerCase())) return {};
+    scopeKeys.add(scope.toLowerCase());
+    const parts = scope.toLowerCase().split('.');
+    if (parts.length !== 2 || !namePart(parts[0]) || !(parts[1] === '*' || namePart(parts[1]))) return {};
+    if (parts[1] !== '*' || !Object.keys(out).some((s) => s.startsWith(`${parts[0]}.`))) out[scope.toLowerCase()] ??= {};
   }
   return out;
 }
@@ -1237,8 +1273,19 @@ function schemasOf(row: LedgerRow, states: SchemaStates): string[] {
 }
 
 function held(row: LedgerRow): boolean {
-  return isInstallerLedgerRow(row) && !row.dry_run && !!row.added && !row.prior_held &&
+  const { catalog: cat, schema: sch, securable_type: level, securable_name: name, grantee: who } = row;
+  return row.op_kind === 'GRANT' && row.scope === level && row.privilege === 'MANAGE' && namePart(cat) &&
+    ((level === 'CATALOG' && sch == null && name === cat) ||
+      (level === 'SCHEMA' && namePart(sch) && name === `${cat}.${sch}`)) &&
+    row.full_name == null && row.table_name == null && typeof who === 'string' && !!who && who.trim() === who &&
+    row.ledger_key === ledgerKey({ securable_type: level, securable: name, privilege: 'MANAGE', grantee: who }) &&
+    row.dry_run === false && row.added === true && row.prior_held === false &&
     (row.status === LEDGER_STATUS_GRANTED || row.status === LEDGER_STATUS_HANDBACK_READY);
+}
+
+function allTerminal(states: Record<string, number> | undefined): boolean {
+  const entries = Object.entries(states ?? {});
+  return entries.length > 0 && entries.every(([s, n]) => TERMINAL_STATES.has(s) && Number.isSafeInteger(n) && n > 0);
 }
 
 export interface RevokeItem {
@@ -1279,11 +1326,27 @@ export function handbackPlan(
   states: SchemaStates,
   scopes: string[] = [],
   windowEnds: Record<string, string> = {},
+  auditRows: AuditRecord[] = [],
 ): { revokes: RevokeItem[]; refused: RevokeItem[]; waiting: string[] } {
   const revokes: RevokeItem[] = [];
   const refused: RevokeItem[] = [];
   const waiting = new Set<string>();
-  for (const r of ledgerRows ?? []) {
+  const history = latestInstallRecords(auditRows, true);
+  const keys = new Set<string>();
+  const grants = new Set<string>();
+  const evidence = { ...states };
+  for (const r of ledgerRows) {
+    const key = casefold(cellText(r.ledger_key));
+    const grant = lineKeyString({ grantee: cellText(r.grantee), privilege: cellText(r.privilege),
+      securable_type: cellText(r.securable_type), securable: cellText(r.securable_name) });
+    if (keys.has(key) || grants.has(grant)) return { revokes, refused, waiting: [] };
+    keys.add(key);
+    grants.add(grant);
+    if (r.securable_type === 'SCHEMA' && r.status !== LEDGER_STATUS_REVOKED) {
+      evidence[cellText(r.securable_name).toLowerCase()] ??= {};
+    }
+  }
+  for (const r of ledgerRows) {
     if (!held(r)) continue;
     const fqn = String(r.securable_name ?? '').toLowerCase();
     const stype = String(r.securable_type ?? '').toUpperCase();
@@ -1296,7 +1359,8 @@ export function handbackPlan(
       waiting.add(String(r.securable_name));
       continue;
     }
-    const busy = schemasOf(r, states).filter((s) => inWindow(states[s] ?? {}));
+    const schemas = schemasOf(r, evidence);
+    const busy = schemas.filter((s) => inWindow(evidence[s] ?? {}));
     const item: RevokeItem = {
       ledger_key: r.ledger_key,
       securable_type: stype,
@@ -1305,10 +1369,17 @@ export function handbackPlan(
       grantee: String(r.grantee),
       statement: revokeSql(String(r.privilege), stype, String(r.securable_name), String(r.grantee)),
     };
-    if (busy.length) {
+    const record = history?.get(lineKeyString(item));
+    if (!history || (record && (record[1] !== AUDIT_INSTALL_GRANT || record[2].set !== SET_CHANGE ||
+      record[2].added !== true || record[2].prior_held !== false))) {
+      refused.push({ ...item, reason: 'Installer grant history is ambiguous or conflicts with the ledger.' });
+    } else if (busy.length) {
       const ends = busy.map((s) => windowEnds[s]).filter((v): v is string => !!v).sort(byString);
-      const when = ends.length ? ` It becomes possible after ${ends[ends.length - 1]}.` : '';
+      const when = ends.length ? ` Recorded window estimate: ${ends[ends.length - 1]}.` : '';
       refused.push({ ...item, reason: `${busy.join(', ')} has a table inside its 14-day rollback window; rollback needs these rights.${when}` });
+    } else if (!schemas.length || !schemas.every((s) => allTerminal(evidence[s]))) {
+      refused.push({ ...item, reason: `${fqn} needs a complete, non-empty scope of unclaimed CLEANED or ROLLED_BACK tables. ` +
+        'Refresh the manifest and check outstanding work.' });
     } else {
       revokes.push(item);
     }

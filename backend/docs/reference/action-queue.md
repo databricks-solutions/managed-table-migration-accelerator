@@ -87,8 +87,14 @@ conversion the same way, with two differences from the freeze pairs:
   never changes; and
 - its `RESTORE_OWNERSHIP` partner (only for self-grantable tables) carries the `REVOKE`s and is
   closed by `job_07_post_convert_cleanup` **at cleanup, not at unfreeze**, once every privilege
-  Authorize added is revoked. Because the in-window `UNSET MANAGED` rollback needs the same
+  Authorize added is revoked and no real legacy lease shares the action. Because the in-window `UNSET MANAGED` rollback needs the same
   privileges, they are held through the whole 14-day window.
+
+Legacy `LEASED` rows lack immutable UC table IDs. Their actions remain open for
+manual inspection; cleanup never transfers ownership. For installer `MANAGE`,
+`07` opens or reopens a distinct schema-scoped reminder. The installer records
+the revoke in the audit and ledger only. A later `07` closes the matching reminder
+only if the unique grant is still revoked and all dependencies fit its scope and cap.
 
 ## Enumerations
 
@@ -178,7 +184,7 @@ re-profile run at any time without wiping human or executor progress.
 The same pattern applies to the freeze ledger: `LEDGER_IDENTITY_COLUMNS` (11) and
 `LEDGER_MUTABLE_COLUMNS` (17) partition the 28 `freeze_ledger` columns exactly once, guarded
 by `src/tests/test_executor.py`. The `ownership_ledger` follows the identical discipline:
-11 identity + 11 mutable over its 22 columns, and the captured `prior_owner` (an identity
+15 identity + 15 mutable over its 30 columns, and the captured `prior_owner` (an identity
 column) is never overwritten once set.
 
 ## Writing to the queue
@@ -259,7 +265,7 @@ confirms the change:
 | `ENABLE_COMPAT` | `compat.compat_verified`, via live table properties |
 | `ENABLE_AUTO_LIQUID` | live `clusterByAuto` is on |
 | `LEASE_OWNERSHIP` | each granted privilege shows in `SHOW GRANTS` and the table re-evaluates `AUTHORIZED` |
-| `RESTORE_OWNERSHIP` | each privilege Authorize added is gone from `SHOW GRANTS` (a legacy `LEASED` row: the captured `prior_owner` is restored) |
+| `RESTORE_OWNERSHIP` | `07` verifies Authorize additions absent with `SHOW GRANTS`, or reconciles a revoked installer grant in scope. Outstanding legacy leases stay open. |
 
 Applied-but-unverified stays `IN_PROGRESS`. An external control plane should apply the same
 discipline: do not mark `DONE` on "the API call returned 200"; mark `DONE` on observed truth.

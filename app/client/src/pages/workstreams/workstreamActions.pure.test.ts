@@ -3,8 +3,12 @@ import {
   ALL_ACTION_KINDS,
   ORPHAN_ACTION_KINDS,
   WORKSTREAM_ACTION_KINDS,
+  actionDestination,
   actionsForWorkstream,
+  distinctTableCount,
+  evidenceKeys,
   isAdvisoryWorkstream,
+  linkedFirst,
 } from './workstreamActions.pure';
 import type { Workstream } from '../../hooks/useMigrationQuery';
 
@@ -143,4 +147,41 @@ describe('actionsForWorkstream', () => {
     expect(out).not.toBe(rows);
     expect(rows).toHaveLength(6);
   });
+});
+
+it('counts distinct named tables without collapsing two reasons, a shared job or a schema action', () => {
+  const rows = [
+    { action_key: 'a', full_name: 'c.s.a', target_id: '42' },
+    { action_key: 'b', full_name: null, target_id: null },
+    { action_key: 'c', full_name: 'c.s.b', target_id: '42' },
+    { action_key: 'd', full_name: 'c.s.b', target_id: '43' },
+  ];
+  expect(distinctTableCount([...rows, { full_name: ' ' }])).toBe(2);
+  expect(linkedFirst(rows, 'c.s.b').map(r => r.action_key)).toEqual(['c', 'd', 'a', 'b']);
+  expect(linkedFirst(rows, 'c.s.B')).toEqual(rows);
+  expect(linkedFirst(rows, undefined)).toEqual(rows);
+  expect(rows.map(r => r.action_key)).toEqual(['a', 'b', 'c', 'd']);
+});
+
+it('routes every kind to its review page, including workload inspection and unmapped work', () => {
+  for (const kind of [...ALL_ACTION_KINDS, 'FUTURE_KIND']) {
+    const owner = ALL_WORKSTREAMS.find(k => WORKSTREAM_ACTION_KINDS[k].some(v => v === kind));
+    const expected = ['FREEZE_COMPACTION', 'UNFREEZE_COMPACTION', 'STOP_STREAM', 'RESTART_STREAM',
+      'STOP_WRITER_JOB', 'RESTART_WRITER_JOB'].includes(kind)
+      ? '/freeze' : kind === 'RESHARE_D2D' ? '/waves' : owner ? `/workstreams/${owner}` : '/runbook';
+    expect(actionDestination(kind), kind).toBe(expected);
+  }
+});
+
+it('preserves indistinguishable source records without treating a bare job ID as a unique resource', () => {
+  const rows = [{ entity_id: '42', entity_type: 'JOB' }, { entity_id: '42', entity_type: 'PIPELINE' }];
+  const keyed = evidenceKeys([...rows, rows[0]]);
+  expect(keyed.map(r => r.value)).toEqual([...rows, rows[0]]);
+  expect(new Set(keyed.map(r => r.key)).size).toBe(3);
+  expect(evidenceKeys([...rows].reverse()).reverse()).toEqual(keyed.slice(0, 2));
+});
+
+it('does not count schema or catalog scope references as a named table', () => {
+  const rows = [{ full_name: 'c.s', scope: 'SCHEMA' }, { full_name: 'c', scope: 'CATALOG' }, { full_name: 'c.s.t' }];
+  expect(distinctTableCount(rows)).toBe(1);
 });

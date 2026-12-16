@@ -1,6 +1,8 @@
 import { useMemo, useState } from 'react';
 import { useInView } from '../../../hooks/useInView';
+import { HOW_HELP } from '../howCopy';
 import {
+  BUCKET_BLURB,
   BUCKET_LABEL,
   BUCKET_ORDER,
   CAP_BOUNDS,
@@ -49,7 +51,7 @@ export function WaveBucketViz() {
         <span className="font-semibold uppercase tracking-[0.12em] text-muted-foreground">Wave order</span>
         {BUCKET_ORDER.map((b, i) => (
           <span key={b} className="flex items-center gap-1.5">
-            <span className="rounded-full border border-border bg-muted px-2 py-0.5 text-muted-foreground">
+            <span title={BUCKET_BLURB[b]} className="rounded-full border border-border bg-muted px-2 py-0.5 text-muted-foreground">
               {BUCKET_LABEL[b]}
             </span>
             {i < BUCKET_ORDER.length - 1 ? <span className="text-muted-foreground">›</span> : null}
@@ -127,8 +129,7 @@ export function WaveBucketViz() {
         ))}
       </div>
       <p className="text-[11px] text-muted-foreground">
-        Streaming is always isolated into its own wave. Real caps are 300 tables / 25 TB. The
-        planner stamps one plan and converts buckets in this order.
+        {HOW_HELP.sample}
       </p>
     </div>
   );

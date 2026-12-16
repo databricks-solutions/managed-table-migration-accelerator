@@ -47,7 +47,8 @@ describe('locationPlanView', () => {
     expect(v.managedRoot).toBe('abfss://managed@acct.dfs.core.windows.net/uc/sales');
     expect(v.managedScopeLabel).toBe('schema-level');
     expect(v.tone).toBe('neutral');
-    expect(v.copy).toContain('managed root below');
+    expect(v.copy).toMatch(/managed root.*not.*table path/i);
+    expect(v.copy).not.toMatch(/nothing is deleted|below/i);
   });
 
   it('multiple source roots → null root + "N source locations", never a guessed path', () => {
@@ -67,7 +68,7 @@ describe('locationPlanView', () => {
     expect(v.managedRoot).toBeNull();
     expect(v.managedScopeLabel).toBeNull();
     expect(v.tone).toBe('neutral');
-    expect(v.copy).toContain('dry-run resolves');
+    expect(v.copy).toMatch(/dry run.*check.*managed root/i);
   });
 
   it('NOT_CONFIGURED is a warning matching the convert hard-gate', () => {
@@ -84,6 +85,7 @@ describe('locationPlanView', () => {
     expect(v.managedRoot).toBeNull(); // only CONFIGURED exposes a managed root
     expect(v.tone).toBe('warning');
     expect(v.copy).toContain('fails closed');
+    expect(v.copy).not.toMatch(/after fixing access/i);
   });
 });
 

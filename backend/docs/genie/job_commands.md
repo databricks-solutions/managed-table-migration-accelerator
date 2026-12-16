@@ -1,9 +1,9 @@
 # Job Commands — How to Run Each Stage
 
-This document is the command reference for the migration: the exact, copy-pasteable
-`databricks bundle run` line for every stage, with its parameters and the notes an operator needs
-to run it safely. It answers "what is the exact command to …?". Every stage is a deployed Workflow
-job; the Agent never runs any of these, it only surfaces the right one, and a human runs it. Why a
+This document describes job parameters, preparation commands and review requirements.
+Examples explain the jobs; they are not current recommendations. Never supply a conversion
+or recovery launch command, or substitute an example for missing evidence. Every stage is a
+deployed Workflow job; the Agent never runs one. Why a
 stage exists and what it decides live in the topic documents linked from each section; the order
 and safety classes of the stages are in [Stages and gates](stages_and_gates.md).
 
@@ -20,8 +20,8 @@ and safety classes of the stages are in [Stages and gates](stages_and_gates.md).
   `--params` value when a value contains spaces or a semicolon.
 - Gated stages are **dry runs by default** (`confirm_execute=false`): a plain run plans and records
   the exact statements and changes nothing. Re-run with `confirm_execute=true` to act.
-- Every wave-moving stage ends by recomputing the next-step recommendation, so
-  `migration_next_actions` moves on by itself.
+- Check the `migration_next_actions` publication after a stage: a refresh can fail or
+  run after a failed worker. It is not an operation receipt.
 
 ## Install-time setup — `job_99_setup`
 
@@ -167,41 +167,25 @@ ignored. The job is App-bound, and also runs from the Jobs UI and the command li
 
 ## Convert a wave — the mutating step
 
-Issues `SET MANAGED`; a human triggers it deliberately. **A selector is required — there is no
-implicit "convert all".** Choose exactly one of `target_schema`, `bucket`, or `wave_ids`; a selector
-that matches no wave fails on purpose, to catch typos.
-
-Safest form — one schema:
-
-```bash
-databricks bundle run job_04_convert -t <target> \
-  --params target_schema=<catalog.schema>,confirm_compaction_paused=true
-```
-
-All waves in a bucket:
-
-```bash
-databricks bundle run job_04_convert -t <target> \
-  --params bucket=<bucket>,confirm_compaction_paused=true
-```
-
-One explicit wave:
-
-```bash
-databricks bundle run job_04_convert -t <target> \
-  --params wave_ids=<wave_id>,confirm_compaction_paused=true
-```
+`job_04_convert` can issue `SET MANAGED`. Use `09_cockpit` with `action=show` to review
+one exact `wave_ids` value, all members and the actionable subset. A reviewed launch
+requires `expected_plan_run_id` and `expected_scope_digest` from this review. Verify the
+deployed job supports reviewed execution (`mtm_review=scope-v1` and matching configuration).
+An older job may ignore parameters. Stop on mismatch, missing evidence or a changed
+scope; never retry without the pins, widen to a schema or bucket, or use an expert override.
 
 Notes on convert (the gates themselves are in [Stages and gates](stages_and_gates.md)):
 
-- `confirm_compaction_paused=true` is an operator **attestation**, not an action: it pauses nothing
-  and bypasses nothing; convert still machine-verifies the pause and re-checks recent compaction.
+- `confirm_compaction_paused` (`confirm_convert` in 09) and `confirm_vacuum_window` need
+  separate human attestations. Confirm no VACUUM in the entire selected scope during the
+  preceding window (default 120 minutes), none running and none scheduled through conversion.
+  Logging may be incomplete. Never prefill either answer. Live checks still apply.
 - `require_ownership_leased=true` (default) re-checks the convert permission live and stops before any
   change unless every table is `AUTHORIZED`; `require_ownership_leased=false` skips that gate.
 - Streaming waves are excluded unless you add `include_streaming=true`, and only after the stream
   restarts are planned.
-- Waves are atomic and resumable: an interrupted run resumes on re-run, and a fully-migrated scope is
-  a harmless no-op.
+- A wave can have partial results. Inspect any `CONVERTING` table or unresolved operation
+  with its owner, live state and audit evidence. A new launch cannot take over an interruption.
 
 ## Validate conversions
 
@@ -297,43 +281,42 @@ wave pin when the wave is not known.
 
 ## Roll back a wave or a table (within 14 days)
 
-Mutating, manual only, and possible only inside the rollback window. A `reason` is **required** and
-is recorded in the audit trail (see [Rollback and cleanup](rollback_and_cleanup.md)).
+Verify `mtm_recovery: cycle-v1` and matching deployed notebooks on `06` and `07`
+before even a preview. Older jobs may ignore new parameters. Preview **one**
+historical wave or **one** exact table:
 
 ```bash
 databricks bundle run job_06_rollback -t <target> \
-  --params plan_run_id=<plan_run_id>,wave_id=<wave_id>,reason="<why>"
+  --params plan_run_id=<plan_run_id>,wave_id=<wave_id>
 
 databricks bundle run job_06_rollback -t <target> \
-  --params full_name=<catalog.schema.table>,reason="<why>"
+  --params full_name=<catalog.schema.table>
 ```
 
-`restore_prior_state=true` and `reconcile_finalize=true` are the defaults; set either to `false` to
-skip that part of the restore.
+Only after reviewing every member and obtaining explicit approval, repeat the
+same selector with `expected_recovery_digest=<reviewed_digest>,reason="<why>"`.
+A reason alone previews. For [interrupted work](rollback_and_cleanup.md), include
+`recover_operation_id` with one exact table on **both** runs.
 
 ## Day-14 cleanup
 
-Mutating (`VACUUM`), scheduled but paused by default; it acts only on tables past the rollback window
-(see [Rollback and cleanup](rollback_and_cleanup.md)).
-
-```bash
-databricks bundle run job_07_post_convert_cleanup -t <target>
-```
-
-Its separate `confirm_execute` (default `false`) gates **only** the revoke of the grants Authorize
-added (and the legacy owner restore); the VACUUM behaviour does not change:
+Run now requires an exact table. Start with both approvals off:
 
 ```bash
 databricks bundle run job_07_post_convert_cleanup -t <target> \
-  --params confirm_execute=true
+  --params full_name=<catalog.schema.table>
 ```
 
-`full_name=<catalog.schema.table>` narrows it to one table; `max_tables` (default 50) caps VACUUMs
-per run.
+`confirm_vacuum=true` approves only irreversible post-window VACUUM.
+`confirm_execute=true` approves only revocation of grants Authorize added.
+Neither transfers ownership. Legacy leases are manual only. Installer reminders
+can be reconciled with both flags off. `max_tables` (default 50) covers all
+work. See [Rollback and cleanup](rollback_and_cleanup.md).
 
 ## Recommend the next step — conductor
 
-Read-only. Appends its recommendation, with the exact command to run, to the next-actions record (see
+Read-only. Appends the disposition, evidence and recommendation, with preparation or preview
+guidance where applicable, to the next-actions record (see
 [Next step and operations](next_step_and_operations.md)).
 
 ```bash
@@ -356,8 +339,10 @@ At estate scale, convert a whole **parallel-safe batch** of waves (see
 [Planning and eligibility](planning_and_eligibility.md)). It is still **separate, deliberate
 launches**, one per step for the whole batch; nothing auto-sequences, and each job re-verifies the
 batch is conflict-free and fails closed on drift. Authorize and the finish steps are the single-wave
-jobs run with the batch selector (`plan_run_id` + `batch_id`). A batch whose convert stopped partway
-resumes with the same `job_11_bulk_convert` launch, which fans out only over waves with work left.
+jobs run with the batch selector (`plan_run_id` + `batch_id`). A partial result requires
+inspection, not a replay. For `job_11_bulk_convert`, review the entire batch and verify
+the deployed review contract first. In addition to the batch selector, require the
+`expected_batch_digest` and both independent confirmations described above.
 
 ```bash
 # 1. Freeze the whole batch (dry-run by default; add confirm_execute=true to apply).
@@ -368,9 +353,7 @@ databricks bundle run job_11b_bulk_freeze -t <target> \
 databricks bundle run job_03d_lease_ownership -t <target> \
   --params plan_run_id=<plan_run_id>,batch_id=<batch_id>,confirm_execute=true
 
-# 3. Convert the batch, or resume it (the only mutating bulk job; per-wave gates still enforced).
-databricks bundle run job_11_bulk_convert -t <target> \
-  --params plan_run_id=<plan_run_id>,batch_id=<batch_id>,confirm_compaction_paused=true
+# 3. Stop for a separate reviewed batch conversion. Never chain the steps.
 
 # 4. Validate the batch to green (read-only) …
 databricks bundle run job_11c_bulk_validate -t <target> \
@@ -404,10 +387,9 @@ The repository ships `make` targets for the common flows (for example `make test
 
 ## Epistemic rule
 
-Show a command; never run one. Give only parameters this reference lists, and prefer the
-recommendation's own `exact_command`, which is already pinned to the right wave. A command's
-defaults are not a promise about the outcome: most stages default to a dry run
-(`confirm_execute=false`), and every gate is re-checked by the job when it runs.
+The Agent never runs a command. Explain only a verified, current recommendation.
+On `UNKNOWN`, `REVIEW` or legacy `resume`, explain the evidence to inspect and give no
+launch command. A preview or stored command is never authorization to execute.
 
 ## Related documents
 

@@ -333,9 +333,94 @@ def test_required_freeze_unit_manual_actors_are_none():
 # compaction_coverage_gap — the machine-verified confirm_compaction_paused
 # --------------------------------------------------------------------------- #
 
-def _lrow(op_kind, target_id, *, status=None, dry_run=False):
-    return {"op_kind": op_kind, "target_id": target_id,
-            "status": status or ex.LEDGER_FROZEN, "dry_run": dry_run}
+def _lrow(op_kind, target_id, *, status=None, dry_run=False, full_name="c.s.t"):
+    import json
+
+    catalog, schema, _ = full_name.split(".")
+    po = op_kind == ex.OP_DISABLE_PO
+    ref = f"{catalog}.{schema}" if po else full_name
+    namespace = "PIPELINE" if op_kind == ex.OP_STOP_PIPELINE else "JOB"
+    resource = ["PO", catalog, schema] if po else ["11", namespace, target_id]
+    return dict(op_kind=op_kind, target_id=target_id, target_kind="NONE" if po else namespace,
+                scope="SCHEMA" if po else "TABLE", catalog=catalog, schema=schema,
+                full_name=None if po else full_name, ledger_key=ex.ledger_key(op_kind, ref, target_id),
+                status=status or ex.LEDGER_FROZEN, dry_run=dry_run, operation_id="freeze:one",
+                resource_key=json.dumps(resource, separators=(",", ":")), verified_at=datetime(2026, 1, 1))
+
+
+@pytest.mark.parametrize("change", [
+    dict(status="FREEZE_PENDING"), dict(status="RESTORE_PENDING"), dict(status="FAILED"),
+    dict(status="UNFROZEN"), dict(status="PLANNED"), dict(status="frozen"),
+    dict(dry_run=True), dict(dry_run=0), dict(dry_run=None),
+    dict(verified_at=None), dict(verified_at="not a time"), dict(verified_at=True),
+    dict(operation_id=None), dict(operation_id=" "), dict(operation_id=1),
+    dict(target_kind="PIPELINE"), dict(resource_key=None), dict(resource_key="not json"),
+    dict(resource_key='["11","PIPELINE","42"]'), dict(resource_key='["11","JOB","43"]'),
+    dict(resource_key='["","JOB","42"]'), dict(resource_key='[11,"JOB","42"]'),
+    dict(resource_key='["11","JOB",42]'), dict(resource_key='["11", "JOB", "42"]'),
+    dict(resource_key='["11","JOB","42","extra"]'), dict(resource_key={}),
+])
+def test_verified_freeze_requires_real_linked_evidence(change):
+    row = dict(_lrow(ex.OP_PAUSE_WRITER_JOB, "42"), **change)
+    assert not ex.verified_freeze(row)
+    assert ex.compaction_coverage_gap([_src("JOB", actor_id="42")], [row])
+
+
+@pytest.mark.parametrize("kind", [ex.OP_PAUSE_JOB, ex.OP_PAUSE_WRITER_JOB, ex.OP_STOP_STREAM_JOB,
+                                  ex.OP_STOP_PIPELINE])
+def test_physical_key_is_bound_to_op_even_without_target_kind(kind):
+    row = _lrow(kind, "42")
+    del row["target_kind"]
+    assert ex.verified_freeze(row) and ex.verified_freeze(row, workspace_id=11)
+    assert not ex.verified_freeze(row, workspace_id="12")
+    wrong = "JOB" if kind == ex.OP_STOP_PIPELINE else "PIPELINE"
+    assert not ex.verified_freeze(dict(row, resource_key=f'["11","{wrong}","42"]'))
+
+
+def test_po_resource_is_estate_local_and_requires_exact_schema():
+    row = _lrow(ex.OP_DISABLE_PO, None)
+    assert ex.verified_freeze(row, workspace_id=11)
+    assert not ex.verified_freeze(dict(row, resource_key='["PO","c","other"]'))
+    assert not ex.verified_freeze(dict(row, target_id="42"))
+
+
+@pytest.mark.parametrize("status", ["FROZEN", "FREEZE_PENDING", "RESTORE_PENDING", "FAILED"])
+def test_ambiguous_obligations_are_protected_not_stop_proof(status):
+    row = dict(_lrow(ex.OP_PAUSE_JOB, "42", status=status), verified_at=None, operation_id=None,
+               resource_key=None)
+    assert ex.frozen_target_ids([row]) == {"42"}
+    assert ex.frozen_target_ids([dict(row, dry_run=None)]) == {"42"}
+    assert not ex.frozen_target_ids([dict(row, dry_run=True)])
+    assert ex.compaction_coverage_gap([_src("JOB", actor_id="42")], [row])
+
+
+@pytest.mark.parametrize("op", [ex.OP_PAUSE_JOB, ex.OP_PAUSE_WRITER_JOB,
+                                ex.OP_STOP_STREAM_JOB, ex.OP_STOP_PIPELINE])
+def test_coverage_requires_each_members_own_obligation(op):
+    names = ["c.s.t", "c.s.other"]
+    rows = [_lrow(op, "42", full_name=name) for name in names]
+    if op == ex.OP_PAUSE_JOB:
+        gap = ex.compaction_coverage_gap
+        sources = [_src("JOB", actor_id="42", full_name=name) for name in names]
+    elif op == ex.OP_PAUSE_WRITER_JOB:
+        gap = ex.writer_stop_coverage_gap
+        sources = [dict(writer_class="EVENT_JOB", entity_type="JOB", entity_id="42", full_name=name)
+                   for name in names]
+    else:
+        gap = ex.stream_stop_coverage_gap
+        sources = [_sp("DLT" if op == ex.OP_STOP_PIPELINE else "STRUCTURED_STREAMING",
+                       jid="42", full_name=name) for name in names]
+    assert gap(sources, rows) == []
+    assert gap(sources, rows[:1])[0]["tables"] == [names[1]]
+    assert gap(sources, rows, workspace_id="12")[0]["tables"] == names
+    assert gap(sources, [rows[0], rows[0]])[0]["tables"] == names
+    assert gap(sources, [dict(rows[0], full_name=names[1])])[0]["tables"] == names
+
+
+def test_writer_pause_can_cover_compaction_only_for_same_member():
+    writer = _lrow(ex.OP_PAUSE_WRITER_JOB, "42")
+    sources = [_src("JOB", actor_id="42", full_name=name) for name in ("c.s.t", "c.s.other")]
+    assert ex.compaction_coverage_gap(sources, [writer])[0]["tables"] == ["c.s.other"]
 
 
 def test_coverage_gap_flags_unfrozen_job_and_po():
@@ -349,6 +434,16 @@ def test_coverage_gap_flags_unfrozen_job_and_po():
         assert g.get("remediation_sql") or g.get("remediation_api")
 
 
+def test_compaction_po_coverage_is_per_catalog_and_schema():
+    sources = [_src("PREDICTIVE_OPTIMIZATION", catalog=c, schema=s, full_name=f"{c}.{s}.t")
+               for c, s in [("c", "a"), ("c", "b"), ("d", "a")]]
+    assert len(ex.compaction_coverage_gap(sources, [])) == 3
+    ledger = [_lrow(ex.OP_DISABLE_PO, None, full_name="c.a.t")]
+    gaps = ex.compaction_coverage_gap(sources, ledger)
+    assert sorted(g["tables"] for g in gaps) == [["c.b.t"], ["d.a.t"]]
+    assert ex.frozen_target_ids(ledger) == set()
+
+
 def test_coverage_gap_flags_unfrozen_vacuum_job():
     # A discovered scheduled VACUUM job must be FROZEN before SET MANAGED (the desired defense);
     # an empty ledger => a gap requiring PAUSE_JOB.
@@ -360,14 +455,14 @@ def test_coverage_gap_flags_unfrozen_vacuum_job():
 
 
 def test_coverage_gap_vacuum_job_cleared_by_real_frozen_row():
-    sources = [_src("JOB", actor_id="vac-9", operation_class="VACUUM")]
-    ledger = [_lrow(ex.OP_PAUSE_JOB, "vac-9", status=ex.LEDGER_FROZEN, dry_run=False)]
+    sources = [_src("JOB", actor_id="9", operation_class="VACUUM")]
+    ledger = [_lrow(ex.OP_PAUSE_JOB, "9", status=ex.LEDGER_FROZEN, dry_run=False)]
     assert ex.compaction_coverage_gap(sources, ledger) == []
 
 
 def test_coverage_gap_cleared_by_real_frozen_row():
-    sources = [_src("JOB", actor_id="job-9")]
-    ledger = [_lrow(ex.OP_PAUSE_JOB, "job-9", status=ex.LEDGER_FROZEN, dry_run=False)]
+    sources = [_src("JOB", actor_id="9")]
+    ledger = [_lrow(ex.OP_PAUSE_JOB, "9", status=ex.LEDGER_FROZEN, dry_run=False)]
     assert ex.compaction_coverage_gap(sources, ledger) == []
 
 
@@ -377,6 +472,15 @@ def test_coverage_gap_not_cleared_by_dry_run_row():
     ledger = [_lrow(ex.OP_PAUSE_JOB, "job-9", status=ex.LEDGER_FROZEN, dry_run=True)]
     gaps = ex.compaction_coverage_gap(sources, ledger)
     assert len(gaps) == 1 and gaps[0]["target_id"] == "job-9"
+
+
+def test_missing_dry_run_bit_cannot_prove_direct_or_cross_bracket_coverage():
+    source = [_src("JOB", actor_id="42")]
+    for kind in (ex.OP_PAUSE_JOB, ex.OP_PAUSE_WRITER_JOB):
+        ledger = [_lrow(kind, "42", dry_run=None)]
+        assert len(ex.compaction_coverage_gap(source, ledger)) == 1
+        # Preserve ambiguous restore obligations during queue regeneration.
+        assert ex.frozen_target_ids(ledger) == {"42"}
 
 
 # --------------------------------------------------------------------------- #
@@ -427,6 +531,7 @@ def test_coverage_gap_empty_when_no_sources():
 
 def _sp(type_, *, jid=None, role="WRITE", full_name="c.s.t"):
     return {"full_name": full_name, "job_or_pipeline_id": jid, "type": type_,
+            "entity_type": "PIPELINE" if type_ == "DLT" else "JOB",
             "role": role, "owner": None, "confidence": "high"}
 
 
@@ -468,8 +573,8 @@ def test_stream_gap_flags_unfrozen_pipeline_and_job():
 
 
 def test_stream_gap_cleared_by_real_frozen_row():
-    rows = [_sp("STRUCTURED_STREAMING", jid="job-7")]
-    ledger = [_lrow(ex.OP_STOP_STREAM_JOB, "job-7", status=ex.LEDGER_FROZEN, dry_run=False)]
+    rows = [_sp("STRUCTURED_STREAMING", jid="7")]
+    ledger = [_lrow(ex.OP_STOP_STREAM_JOB, "7", status=ex.LEDGER_FROZEN, dry_run=False)]
     assert ex.stream_stop_coverage_gap(rows, ledger) == []
 
 
@@ -511,7 +616,7 @@ def test_stream_gap_empty_when_no_rows():
 
 def test_required_writer_stop_unit_for_scheduled_and_event():
     for wc in ("SCHEDULED_JOB", "EVENT_JOB"):
-        u = ex.required_writer_stop_unit({"writer_class": wc, "entity_id": "812", "full_name": "c.s.t"})
+        u = ex.required_writer_stop_unit(dict(writer_class=wc, entity_type="JOB", entity_id="812", full_name="c.s.t"))
         assert u["op_kind"] == ex.OP_PAUSE_WRITER_JOB and u["target_id"] == "812"
         assert u["remediation_api"]  # non-empty for the gate report / runbook
 
@@ -522,29 +627,27 @@ def test_required_writer_stop_unit_none_for_adhoc_or_unattributed():
 
 
 def test_writer_stop_coverage_gap_until_a_real_frozen_row_exists():
-    writers = [{"writer_class": "SCHEDULED_JOB", "entity_id": "812", "full_name": "c.s.t"}]
+    writers = [dict(writer_class="SCHEDULED_JOB", entity_type="JOB", entity_id="812", full_name="c.s.t")]
     assert len(ex.writer_stop_coverage_gap(writers, [])) == 1                       # nothing frozen
     planned = [{"op_kind": ex.OP_PAUSE_WRITER_JOB, "target_id": "812",
                 "status": ex.LEDGER_FROZEN, "dry_run": True}]
     assert len(ex.writer_stop_coverage_gap(writers, planned)) == 1                  # dry-run != frozen
-    frozen = [{"op_kind": ex.OP_PAUSE_WRITER_JOB, "target_id": "812",
-               "status": ex.LEDGER_FROZEN, "dry_run": False}]
+    frozen = [_lrow(ex.OP_PAUSE_WRITER_JOB, "812")]
     assert ex.writer_stop_coverage_gap(writers, frozen) == []                       # covered
 
 
 def test_writer_stop_gap_not_satisfied_by_compaction_freeze_on_same_job():
     # THE distinct-op guard: a compaction PAUSE_JOB FROZEN row on the SAME job id must NOT
     # satisfy the writer gate (different op_kind key).
-    writers = [{"writer_class": "SCHEDULED_JOB", "entity_id": "812", "full_name": "c.s.t"}]
-    comp_frozen = [{"op_kind": ex.OP_PAUSE_JOB, "target_id": "812",
-                    "status": ex.LEDGER_FROZEN, "dry_run": False}]
+    writers = [dict(writer_class="SCHEDULED_JOB", entity_type="JOB", entity_id="812", full_name="c.s.t")]
+    comp_frozen = [_lrow(ex.OP_PAUSE_JOB, "812")]
     assert len(ex.writer_stop_coverage_gap(writers, comp_frozen)) == 1
 
 
 def test_writer_stop_gap_dedupes_across_tables():
     writers = [
-        {"writer_class": "SCHEDULED_JOB", "entity_id": "812", "full_name": "c.s.t1"},
-        {"writer_class": "SCHEDULED_JOB", "entity_id": "812", "full_name": "c.s.t2"},
+        dict(writer_class="SCHEDULED_JOB", entity_type="JOB", entity_id="812", full_name="c.s.t1"),
+        dict(writer_class="SCHEDULED_JOB", entity_type="JOB", entity_id="812", full_name="c.s.t2"),
     ]
     gaps = ex.writer_stop_coverage_gap(writers, [])
     assert len(gaps) == 1 and sorted(gaps[0]["tables"]) == ["c.s.t1", "c.s.t2"]
@@ -556,8 +659,8 @@ def test_writer_stop_gap_skips_absent_deleted_jobs():
     # unsatisfiable gap (which would permanently deadlock the convert). A live attributed writer
     # with no coverage still gaps.
     writers = [
-        {"writer_class": "SCHEDULED_JOB", "entity_id": "gone", "full_name": "c.s.t1"},
-        {"writer_class": "SCHEDULED_JOB", "entity_id": "live", "full_name": "c.s.t2"},
+        dict(writer_class="SCHEDULED_JOB", entity_type="JOB", entity_id="gone", full_name="c.s.t1"),
+        dict(writer_class="SCHEDULED_JOB", entity_type="JOB", entity_id="live", full_name="c.s.t2"),
     ]
     assert len(ex.writer_stop_coverage_gap(writers, [])) == 2                       # both gap by default
     gaps = ex.writer_stop_coverage_gap(writers, [], absent_target_ids={"gone"})
@@ -572,7 +675,7 @@ class _FakeJobs:
 
     def get(self, job_id):
         if str(job_id) not in self._present:
-            raise RuntimeError("Job 123 does not exist.")  # mimics ResourceDoesNotExist message
+            raise ResourceDoesNotExist("Job 123 does not exist.")
         return object()
 
 
@@ -600,6 +703,11 @@ def test_read_effective_po_for_table_maps_flag():
     assert ex.read_effective_po_for_table(_WsTables({"value": "ENABLE"}), "c.s.t") is True
     assert ex.read_effective_po_for_table(_WsTables({"value": "DISABLE"}), "c.s.t") is False
     assert ex.read_effective_po_for_table(_WsTables(None), "c.s.t") is None
+
+
+def test_live_maintenance_gate_never_treats_a_partial_flag_match_as_proof():
+    for malformed in ("NOT_DISABLED", "DISABLE_PENDING", "ENABLE_FAILED", ["DISABLE"]):
+        assert ex.read_effective_po_for_table(_WsTables({"value": malformed}), "c.s.t") is None
 
 
 def test_read_effective_po_for_table_degrades_on_error():
@@ -655,7 +763,7 @@ def test_absent_job_ids_fail_closed_on_non_404_error():
 def test_absent_writer_job_ids_resolves_stoppable_rows_only():
     w = _FakeWorkspace(present=set())  # every probed id 404s
     writer_rows = [
-        {"writer_class": "SCHEDULED_JOB", "entity_id": "812", "full_name": "c.s.t"},
+        dict(writer_class="SCHEDULED_JOB", entity_type="JOB", entity_id="812", full_name="c.s.t"),
         {"writer_class": "NOTEBOOK", "entity_id": "n1", "full_name": "c.s.t"},   # not stoppable -> ignored
         {"writer_class": "SCHEDULED_JOB", "entity_id": None, "full_name": "c.s.t"},  # no id -> ignored
     ]
@@ -683,8 +791,8 @@ def test_stream_stop_coverage_gap_skips_absent_stream_jobs_but_keeps_pipelines()
     # STOP_STREAM_JOB (a job) can be proven deleted and skipped; STOP_PIPELINE (a DLT pipeline id) is
     # NOT jobs-API-probeable, so it is never in the jobs-only absent set and stays required.
     rows = [
-        {"type": "STRUCTURED_STREAMING", "job_or_pipeline_id": "gone", "full_name": "c.s.t1"},
-        {"type": "DLT", "job_or_pipeline_id": "gone", "full_name": "c.s.t2"},  # pipeline: same literal id
+        _sp("STRUCTURED_STREAMING", jid="gone", full_name="c.s.t1"),
+        _sp("DLT", jid="gone", full_name="c.s.t2"),  # pipeline: same literal id
     ]
     assert len(ex.stream_stop_coverage_gap(rows, [])) == 2
     gaps = ex.stream_stop_coverage_gap(rows, [], absent_target_ids={"gone"})
@@ -699,16 +807,13 @@ def test_compaction_gap_cross_satisfied_by_writer_bracket_freeze():
     # compaction PAUSE_JOB row lagged UNFROZEN, deadlocking convert though the job WAS paused).
     sources = [{"actor_kind": "JOB", "actor_id": "1091", "full_name": "c.s.t"}]
     assert len(ex.compaction_coverage_gap(sources, [])) == 1                        # no coverage -> gap
-    writer_frozen = [{"op_kind": ex.OP_PAUSE_WRITER_JOB, "target_id": "1091", "status": "FROZEN",
-                      "dry_run": False}]
+    writer_frozen = [_lrow(ex.OP_PAUSE_WRITER_JOB, "1091")]
     assert ex.compaction_coverage_gap(sources, writer_frozen) == []                 # cross-covered
     # A DIFFERENT job frozen does NOT cover this one (no real risk is masked).
-    other = [{"op_kind": ex.OP_PAUSE_WRITER_JOB, "target_id": "999", "status": "FROZEN",
-              "dry_run": False}]
+    other = [_lrow(ex.OP_PAUSE_WRITER_JOB, "999")]
     assert len(ex.compaction_coverage_gap(sources, other)) == 1
     # An UNFROZEN writer row (stale) does NOT count.
-    unfrozen = [{"op_kind": ex.OP_PAUSE_WRITER_JOB, "target_id": "1091", "status": "UNFROZEN",
-                 "dry_run": False}]
+    unfrozen = [_lrow(ex.OP_PAUSE_WRITER_JOB, "1091", status=ex.LEDGER_UNFROZEN)]
     assert len(ex.compaction_coverage_gap(sources, unfrozen)) == 1
 
 
@@ -725,7 +830,7 @@ def test_absent_compaction_job_ids_resolves_job_actors_only():
 def test_absent_stream_job_ids_resolves_stream_jobs_only():
     w = _FakeWorkspace(present=set())  # every probed id 404s
     rows = [
-        {"type": "STRUCTURED_STREAMING", "job_or_pipeline_id": "907", "full_name": "c.s.t"},
+        _sp("STRUCTURED_STREAMING", jid="907"),
         {"type": "DLT", "job_or_pipeline_id": "p1", "full_name": "c.s.t"},        # pipeline -> ignored
         {"type": "UNKNOWN", "job_or_pipeline_id": "x", "full_name": "c.s.t"},     # unattributed -> ignored
     ]
@@ -757,12 +862,12 @@ def test_freeze_staleness_old_is_stale_with_reason():
     assert "05b_unfreeze_verify" in s["reason"]
 
 
-def test_freeze_staleness_naive_frozen_at_treated_as_utc():
+def test_freeze_staleness_naive_frozen_at_is_unknown():
     from datetime import datetime, timezone
     now = datetime(2026, 1, 5, tzinfo=timezone.utc)
-    frozen_naive = datetime(2026, 1, 1)  # 96h earlier, tz-naive
+    frozen_naive = datetime(2026, 1, 1)
     s = ex.freeze_staleness(frozen_naive, now=now, max_age_hours=72.0)
-    assert s["stale"] is True
+    assert s["age_hours"] is None and "ambiguous" in s["reason"]
 
 
 def test_freeze_staleness_future_clamped_to_zero():
@@ -845,25 +950,31 @@ class _FakeDF:
     def createOrReplaceTempView(self, name):  # noqa: D401 - test stub
         pass
 
+    def collect(self):
+        return [{"ledger_key": "PAUSE_JOB|c.s.t|job-9", "ok": True}]
+
 
 class _RecordingSpark:
     """Records every ``.sql()`` and (optionally) raises on the first ``fail_times`` calls.
 
-    Spark-free: ``createDataFrame`` returns a stub DataFrame whose only method is
-    ``createOrReplaceTempView``. The write sites call ``spark.sql`` exactly once per
-    attempt, so ``fail_times`` == number of simulated conflicts before success.
+    One statement per write attempt; key-only legacy closeout also checks readback.
     """
 
     def __init__(self, *, fail_times=0, error_message="ConcurrentAppendException"):
         self.sql_calls = []
+        self.catalog = self
+        self.dropped = []
         self._fail_times = fail_times
         self._error_message = error_message
         self._raised = 0
 
+    def dropTempView(self, view):
+        self.dropped.append(view)
+
     def createDataFrame(self, data, schema=None):
         return _FakeDF()
 
-    def sql(self, statement):
+    def sql(self, statement, args=None):
         self.sql_calls.append(statement)
         if self._raised < self._fail_times:
             self._raised += 1
@@ -874,7 +985,7 @@ class _RecordingSpark:
 def _ledger_row_for_merge():
     op = ex.freeze_op_for_action(_action(
         ac.KIND_FREEZE_COMPACTION, target_kind=ac.TARGET_JOB, target_id="job-9"))
-    return ex.build_ledger_row(op, status=ex.LEDGER_FROZEN, dry_run=False)
+    return ex.build_ledger_row(op, status=ex.LEDGER_PLANNED, dry_run=True)
 
 
 def test_merge_ledger_rows_retries_retryable_conflict_then_succeeds():
@@ -885,6 +996,8 @@ def test_merge_ledger_rows_retries_retryable_conflict_then_succeeds():
     assert n == len(rows)              # preserves the len(rows) return value
     assert len(spark.sql_calls) == 2   # 1 conflict + 1 success
     assert sleeps == [0.5]             # exactly one backoff before the retry
+    assert spark.sql_calls[0] == spark.sql_calls[1]
+    assert len(spark.dropped) == 1 and spark.dropped[0] in spark.sql_calls[0]
 
 
 def test_merge_ledger_rows_fails_loud_on_non_retryable():
@@ -896,6 +1009,7 @@ def test_merge_ledger_rows_fails_loud_on_non_retryable():
     assert "MetadataChangedException" in str(ei.value)
     assert len(spark.sql_calls) == 1   # no retry on metadata drift
     assert sleeps == []
+    assert len(spark.dropped) == 1 and spark.dropped[0] in spark.sql_calls[0]
 
 
 def test_mark_unfrozen_retries_retryable_conflict_then_succeeds():
@@ -904,7 +1018,10 @@ def test_mark_unfrozen_retries_retryable_conflict_then_succeeds():
     keys = ["PAUSE_JOB|c.s.t|job-9"]
     n = ex.mark_unfrozen(spark, "main", "migration", keys, sleep=sleeps.append)
     assert n == len(keys)              # preserves the len(keys) return value
-    assert len(spark.sql_calls) == 2   # 1 conflict + 1 success
+    assert len(spark.sql_calls) == 3   # 1 conflict + 1 success + 1 readback
+    assert spark.sql_calls[0] == spark.sql_calls[1]
+    assert "operation_id IS NULL" in spark.sql_calls[0]
+    assert spark.sql_calls[2].startswith("SELECT")
     assert sleeps == [0.5]
 
 
@@ -914,10 +1031,13 @@ def test_mark_rolled_back_retries_retryable_conflict_then_succeeds():
     keys = ["PAUSE_JOB|c.s.t|job-9"]
     n = ex.mark_rolled_back(spark, "main", "migration", keys, sleep=sleeps.append)
     assert n == len(keys)
-    assert len(spark.sql_calls) == 2   # 1 conflict + 1 success
+    assert len(spark.sql_calls) == 3   # 1 conflict + 1 success + 1 readback
     assert sleeps == [0.5]
-    assert "ROLLED_BACK" in spark.sql_calls[-1]
-    assert "'FROZEN', 'UNFROZEN'" in spark.sql_calls[-1]
+    assert spark.sql_calls[0] == spark.sql_calls[1]
+    assert "ROLLED_BACK" in spark.sql_calls[1]
+    assert "'FROZEN', 'UNFROZEN'" in spark.sql_calls[1]
+    assert "operation_id IS NULL" in spark.sql_calls[1]
+    assert spark.sql_calls[2].startswith("SELECT")
 
 
 def test_mark_rolled_back_empty_is_noop():
@@ -994,7 +1114,10 @@ class _ReadSpark:
 
 
 def test_read_restorable_ledger_rows_selects_frozen_and_unfrozen_excludes_dryrun():
-    spark = _ReadSpark([{"ledger_key": "k1", "status": ex.LEDGER_UNFROZEN}])
+    timestamps = {name for name, dtype in ex.LEDGER_COLUMNS if dtype == "TIMESTAMP"}
+    expected = dict.fromkeys(ex.LEDGER_COLUMN_NAMES)
+    expected.update(ledger_key="k1", status=ex.LEDGER_UNFROZEN)
+    spark = _ReadSpark([{f"{k}_us" if k in timestamps else k: v for k, v in expected.items()}])
     out = ex.read_restorable_ledger_rows(
         spark, "main", "migration", where_predicate="full_name = 'c.s.t'")
     sql = spark.sql_calls[0]
@@ -1002,7 +1125,8 @@ def test_read_restorable_ledger_rows_selects_frozen_and_unfrozen_excludes_dryrun
     assert "status IN ('FROZEN', 'UNFROZEN')" in sql
     assert "dry_run = false" in sql
     assert "full_name = 'c.s.t'" in sql
-    assert out == [{"ledger_key": "k1", "status": ex.LEDGER_UNFROZEN}]
+    assert all(f"unix_micros({name}) AS {name}_us" in sql for name in timestamps)
+    assert out == [expected]
 
 
 def test_read_restorable_ledger_rows_no_predicate():
@@ -1357,6 +1481,26 @@ class _ProbeJobs:
 def _probe_w(outcomes=None):
     jobs = _ProbeJobs(outcomes)
     return type("_W", (), {"jobs": jobs})(), jobs
+
+
+def test_deleted_job_gate_exemptions_require_the_same_strict_proof_as_closure():
+    w, jobs = _probe_w({
+        1: ResourceDoesNotExist("gone"),
+        2: RuntimeError("Job not found"),
+        3: PermissionError("Job does not exist or permission denied"),
+        4: FileNotFoundError("local configuration not found"),
+        5: TimeoutError("RESOURCE_DOES_NOT_EXIST"),
+    })
+    assert ex.absent_job_ids(w, ["1", 1, 2, 3, 4, 5]) == {"1"}
+    assert jobs.calls == [1, 2, 3, 4, 5]
+
+
+def test_deleted_job_proof_is_not_a_writer_pipeline_exemption():
+    w, jobs = _probe_w({1: ResourceDoesNotExist("gone")})
+    pipeline = [dict(full_name="c.s.t", writer_class="EVENT_JOB", entity_type="PIPELINE", entity_id="1")]
+    assert ex.absent_writer_job_ids(w, pipeline) == set()
+    assert not jobs.calls
+    assert ex.writer_stop_coverage_gap(pipeline, [], absent_target_ids={"1"})
 
 
 def test_probe_job_existence_deleted_only_on_the_typed_not_found():

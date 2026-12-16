@@ -6,9 +6,9 @@
 > that SHA alone cannot reproduce those uncommitted inputs. The first commit containing
 > this document is therefore the baseline contract revision.
 
-This is the authoritative column contract for the current control plane: **20 Delta
-tables / 399 table columns** and **10 SQL views / 169 view columns**, for **568 contract
-rows total** (counted from the table below). Source constants, row builders, notebook
+This is the authoritative column contract for the current control plane. The historical
+inventory (**20 Delta tables / 399 table columns** and **10 SQL views / 169 view columns**)
+excludes later additions, including the lifecycle fields below. Source constants, row builders, notebook
 writers, and SQL view builders take precedence over older prose documentation.
 
 > **WS1 addendum (discovery provenance).** The counts above include the WS1 estate-coverage
@@ -55,14 +55,13 @@ writers, and SQL view builders take precedence over older prose documentation.
 > `stale_manifest`. Written by the `job_00_profiler` reconcile pass on proven live evidence only.
 >
 > **Stage-run ledger addendum.** Post-baseline, the counts also include the new append-only
-> `stage_run_ledger` Delta table (20 columns): one row per convert / bulk-convert / campaign
-> job RUN, so the app records that a stage LAUNCHED even when it did no work (a `no_op` flag
-> marks the idempotent re-run the action-scoped `audit_log` omits). Also adds
+> `stage_run_ledger` Delta table (20 columns): best-effort wave and campaign summaries.
+> A required refusal is not a `no_op`. Early exits can leave no summary. Also adds
 > `migration_next_actions.estate_ineligible_tables` (held-back reconciliation). Written by
 > `04_convert` / `08_campaign_gate:decide`, read by the app's "Campaign & convert runs" panel.
 >
 > **Writer-attribution addendum (Milestone A).** Post-baseline, the counts also include the new
-> `writer_sources` Delta table (10 columns): one row per classified WRITE-lineage writer per table
+> `writer_sources` Delta table (now 11 columns): one row per classified WRITE-lineage writer per table
 > (mirrors `compaction_sources`), written by `migration.writers` via `job_00_profiler`. Also adds the
 > four `table_manifest` rollup columns (`writer_classes`, `has_adhoc_writer`, `writer_scanned_at`,
 > `writer_notes`) and the `wave_plan.has_adhoc_writer` planner-snapshot flag. Read-only; feeds the
@@ -104,9 +103,9 @@ declared column has no production writer.
 
 There is one canonical rule: the current plan is the **single non-null `plan_run_id`
 present in `wave_plan`**. `wave_plan` is fully replaced by each successful planner run;
-it is not a history table. An empty `wave_plan` means there is no current plan. More than
-one distinct non-null `plan_run_id` is an invalid mixed snapshot; consumers MUST fail
-closed and require a planner rerun rather than choosing one generation.
+it is not a history table. An empty `wave_plan` means there is no current plan. A NULL or
+blank ID on **any** row, or more than one distinct generation, invalidates the snapshot.
+Consumers MUST fail closed and require a planner rerun rather than choosing a generation.
 
 Neither lexical `plan_run_id` order nor `planned_at` order defines plan identity.
 `planned_at` records when the singleton generation was created. Consumers select the
@@ -114,6 +113,88 @@ latest persisted recommendation by `migration_next_actions.as_of`, then MUST ver
 `plan_run_id` equals the current plan id before combining its directive with
 `wave_plan`, `wave_status`, or `migration_progress`. A mismatch means the recommendation
 is stale and must be refreshed or recomputed; it must not be shown beside another plan.
+
+### Recommendation publication
+
+`08` publishes one estate observation (`scope_key='*'`) and best-effort
+scope rows with the same `snapshot_id`, `as_of` and nullable plan ID. Use one
+unambiguous newest estate observation, never the newest *valid* predecessor.
+Missing scope publication, duplicates, stale generation, later inventory/profile
+activity or unreadable evidence mean `UNKNOWN` for the affected read, not `done`.
+The [read contract](../integration/control-tables.md#migration_next_actions)
+describes the SQL checks. Scope status and step kind are not completion verdicts.
+
+`recommendations.snapshot` checks the full manifest/plan membership, exact state
+counts, generation, wave ordering and chunks, valid deferrals, current validation
+and cycle evidence, stream inventory, physical claims and restore obligations.
+Scope filtering and pin preference come **after** these checks. Percentages
+are display only. `plan_finished` can be true while held tables outside the
+plan still require `REVIEW`. A valid deferred re-share or Compat item alone
+does not hold a wave. A missing restart proof cannot be waived by an empty queue.
+
+### Reviewed conversion scope
+
+`migration.reviewed_scope` and the app server derive the following values at read time.
+They are **not new Delta columns**, grants, or proof that a live gate passed. Display and
+hash the same complete membership. A wave ID can be reused after replanning, and even
+the same plan, wave and table count can hide a different set of tables.
+
+- A wave returns `plan_run_id`, `wave_id`, `bucket`, `members`, the actionable subset
+  and `scope_digest`. Join every planned `full_name` to exactly one `table_manifest`
+  row. Members carry `full_name`, `eligibility`, `state`, `state_revision`. Reject a
+  missing join, duplicate name, unknown state/eligibility/bucket, mixed identity or
+  any non-NULL `operation_id` at review. IDs are nonempty, without whitespace, commas
+  or semicolons. Names have three nonempty parts; reject surrounding whitespace,
+  controls and surrogate code points.
+- The subset is `ELIGIBLE` in `DRY_RUN_OK` or `CONVERTING`: `actionable_members` (member
+  objects) on HTTP/MCP, `actionable` (names) in Python. This is a selection hint.
+  `04` cannot take over `CONVERTING` or an existing claim. Include inactive, held and
+  completed members in `members` and the digest.
+- A batch returns `plan_run_id`, `batch_id`, `waves` (full wave reviews) and
+  `batch_digest`. Resolve **all** matching `wave_parallel_groups` entries against
+  `wave_plan`, including completed waves omitted from fan-out. No repeated wave or
+  table, mixed bucket, empty wave or missing member. Streaming is isolated; app/MCP
+  directs it to single-wave review.
+
+**Canonical bytes.** SHA-256 of compact JSON encoded as UTF-8, returned as 64 lowercase
+hex digits. Use arrays in exactly this order (field names below stand for string values):
+
+```text
+scope_digest = SHA256(["scope-v1",plan_run_id,wave_id,bucket,[[full_name,eligibility,state,revision],...]])
+batch_digest = SHA256(["batch-v1",plan_run_id,batch_id,[[wave_id,scope_digest],...]])
+```
+
+Sort member tuples by `full_name` and batch pairs by `wave_id`, ascending by raw UTF-8
+bytes, not locale or UTF-16 order. Preserve case and Unicode without normalization.
+Use JSON string escaping, no ASCII escaping of non-ASCII text, no added whitespace or
+trailing newline. `revision` is the **decimal string** of the nonnegative BIGINT
+`state_revision` (0 through 9223372036854775807, no leading zeros). Keep a legacy
+NULL visible as null but hash it as `"0"`; a missing column is not a legacy NULL.
+Never round through a JavaScript number. For example, the following are the exact
+hash inputs for the completed wave and the entire two-wave batch in the
+[shared Unicode and BIGINT vectors](../../src/tests/fixtures/reviewed_scope_cases.json).
+Hash each line separately, without the line break.
+
+```text
+["scope-v1","plan_A","wave_01","normal",[["c.b.café","ELIGIBLE","VALIDATED","7"]]]
+["batch-v1","plan_A","batch_01",[["wave_01","e0a9d1e3353a44fde02c8b33ad2943a9fc6be22575afce6fd6fed7e5b168fdf3"],["wave_02","bd5c43af8d2a405bac0e3b423b8ccf246670ae56c6e024f23701c1b612bd8129"]]]
+```
+
+For a [pinned review](../integration/control-tables.md#conversion-review-reads),
+Spark and the app server accept 1–10,000 members per wave or entire batch.
+Both request one extra row to detect overflow (one Spark statement with
+`LIMIT 10001`; server `row_limit=10001`). Ordinary MCP reads are capped at
+500 rows and cannot substitute for a review.
+
+Never issue a digest for a truncated scope. Stored permissions,
+coverage, producer markers, action counts and recommendations are advisory evidence
+outside these hashes. A changed review requires fresh confirmation; unchanged hashes
+do not waive the [launch and live checks](./jobs.md#reviewed-conversion-launches).
+
+`audit_log.action` can record `REVIEWED_SCOPE_MISMATCH`, `WAVE_SELECTION_REFUSED`
+or `BULK_SELECTION_REFUSED` with `phase=FAILED`. A selector refusal concerns a
+stage, not a table effect. A worker can report a mismatch after acquiring a claim;
+inspect the owner and table outcomes before retrying.
 
 ### Bucket ↔ flag coherence (snapshot vs live)
 
@@ -143,7 +224,7 @@ can never produce).
 | table_manifest | table_name | STRING | `job_00_profiler`; `migration.manifest.build_manifest_row` / `merge_manifest_rows` | ALWAYS | Unqualified table name for each discovered row. |
 | table_manifest | full_name | STRING | `job_00_profiler`; `migration.manifest.plain_full_name` / `merge_manifest_rows` | ALWAYS | Plain `catalog.schema.table`; stable MERGE key. |
 | table_manifest | table_type | STRING | `job_00_profiler` discovery **and** its reconcile pass; `migration.manifest.build_manifest_row` | AFTER job_00_profiler | `information_schema.tables.table_type`; normally `EXTERNAL` at discovery. The **reconcile pass** refreshes it to `MANAGED` for a `CONVERTED_EXTERNAL` row (found live MANAGED) and to `EXTERNAL` for an out-of-band-rolled-back row — so it tracks the live type, not only the discovery-time type. |
-| table_manifest | reconcile_probed_at | TIMESTAMP | `job_00_profiler` reconcile pass; `merge_manifest_columns` | NULLABLE | Resumable marker: when the reconcile pass last ran a NOT_FOUND existence probe on this row. Lets a capped per-run drop-probe resume across runs. NULL until first probed; auto-evolves (declared in `MANIFEST_COLUMNS` + `_DEFERRED_DEFAULTS`). |
+| table_manifest | reconcile_probed_at | TIMESTAMP | `job_00_profiler` reconcile pass; `migration.lifecycle` | NULLABLE | Resumable marker: when the reconcile pass last ran a NOT_FOUND existence probe on this row. Lets a capped per-run drop-probe resume across runs. NULL until first probed; auto-evolves (declared in `MANIFEST_COLUMNS` + `_DEFERRED_DEFAULTS`). |
 | table_manifest | table_owner | STRING | `job_00_profiler`; `information_schema.tables.table_owner` via `migration.manifest.build_manifest_row` | AFTER job_00_profiler | Current UC owner captured at discovery (NULLABLE, never interpret NULL as "no owner"). Discovery-owned: refreshed each profiler run. Enables ownership classification (`comms_feed.ownership_change`) and the exact `prior_owner` restore target. |
 | table_manifest | data_source_format | STRING | `job_00_profiler`; `migration.manifest.build_manifest_row` | NULLABLE | Source metadata can omit format; null is not proof of Delta. |
 | table_manifest | storage_location | STRING | `job_00_profiler`; `DESCRIBE DETAIL.location` fallback to discovery `storage_path` | NULLABLE | External table path used for access/path attribution. |
@@ -157,13 +238,13 @@ can never produce).
 | table_manifest | min_writer_version | INT | `job_00_profiler`; `DESCRIBE DETAIL.minWriterVersion` | NULLABLE | Null when detail is unavailable. |
 | table_manifest | table_features | STRING | `job_00_profiler`; `migration.eligibility.normalize_table_features` | NULLABLE | Comma-separated feature names; not the blocker CSV. |
 | table_manifest | is_delta_shared | BOOLEAN | `job_00_profiler`; `SHOW SHARES` discovery set membership | AFTER job_00_profiler | Boolean evidence only; share names live outside this table. |
-| table_manifest | has_streaming_writer | BOOLEAN | `job_00_profiler`; `migration.streaming.has_streaming_writer`; `merge_manifest_columns` | AFTER job_00_profiler | Set for each history-assessment target; late-lineage re-evaluation can refresh it. |
+| table_manifest | has_streaming_writer | BOOLEAN | `job_00_profiler`; `migration.streaming.has_streaming_writer`; `migration.lifecycle` | AFTER job_00_profiler | Set for each history-assessment target; late-lineage re-evaluation can refresh it. |
 | table_manifest | has_external_non_databricks_writer | BOOLEAN | `job_00_profiler`; `migration.external_writes.derive_access_flags` | AFTER job_00_profiler | Best-effort lineage/path classification; false is not proof of absence. |
 | table_manifest | has_path_based_access | BOOLEAN | `job_00_profiler`; `migration.external_writes.derive_access_flags` caller | AFTER job_00_profiler | Actionable external path access; Databricks-native file I/O is excluded. |
 | table_manifest | needs_compatibility_mode | BOOLEAN | `job_00_profiler`; `migration.external_writes.derive_access_flags` | AFTER job_00_profiler | External read-only consumer signal; external writers do not qualify. |
-| table_manifest | downstream_consumer_count | INT | `job_02_wave_planner`; `migration.lineage.downstream_summary`; `merge_manifest_columns` | AFTER job_02_wave_planner | Current planner's observed downstream count; lineage-bounded. |
-| table_manifest | eligibility | STRING | `job_00_profiler`; `migration.eligibility.assess_eligibility`; external-writer + path-access reconciliation | AFTER job_00_profiler | Assessment label (`ELIGIBLE`, `BLOCKED`, or `NEEDS_REVIEW`), distinct from lifecycle `state`. Path-based access now downgrades to `NEEDS_REVIEW` (held out of the plan), not just a dry-run failure. |
-| table_manifest | blockers | STRING | `job_00_profiler`, `job_03_dry_run`, `job_04_convert`, `job_06_rollback`; eligibility/location/external-write logic | NULLABLE | Comma-delimited blocker-code set. Ownership and vocabulary are defined below; null means no recorded code, not universal safety. |
+| table_manifest | downstream_consumer_count | INT | `job_02_wave_planner`; `migration.lineage.downstream_summary`; `migration.lifecycle` | AFTER job_02_wave_planner | Current planner's observed downstream count; lineage-bounded. |
+| table_manifest | eligibility | STRING | `job_00_profiler`, `job_01_source_scan`; `migration.eligibility.assess_eligibility`; external-writer + path-access reconciliation | AFTER job_00_profiler | Assessment label (`ELIGIBLE`, `BLOCKED`, or `NEEDS_REVIEW`), distinct from lifecycle `state`. Path-based access now downgrades to `NEEDS_REVIEW` (held out of the plan), not just a dry-run failure. |
+| table_manifest | blockers | STRING | `job_00_profiler`, `job_01_source_scan`, `job_03_dry_run`, `job_04_convert`; eligibility/location/external-write logic | NULLABLE | Comma-delimited blocker-code set. Ownership and vocabulary are defined below; null means no recorded code, not universal safety. |
 | table_manifest | size_band | STRING | `job_00_profiler`; `migration.eligibility.size_band` | AFTER job_00_profiler | Size classification used by planning and sizing. |
 | table_manifest | size_source | STRING | `job_00_profiler` on insert (`manifest._DEFERRED_DEFAULTS` default `DESCRIBE_DETAIL`); preserved on update | NULLABLE | Provenance of `table_size_bytes`: `DESCRIBE_DETAIL` (real bytes) or `SYNTHETIC` (the dev e2e size patch in `backend/.e2e/seed_real_estate.py`). The discovery MERGE preserves it, so a synthetic stamp survives a re-profile. |
 | table_manifest | est_data_copy_minutes | DOUBLE | `job_00_profiler`; `migration.eligibility.estimate_data_copy_minutes` | NULLABLE | Null/estimate semantics follow unknown table size. |
@@ -201,16 +282,16 @@ can never produce).
 | table_manifest | compaction_actor_count | INT | `job_00_profiler`, `job_03b_compaction_scan`; compaction summary | CONDITIONAL | Count of attributed actors after a successful history scan. |
 | table_manifest | has_recurring_compaction | BOOLEAN | `job_00_profiler`, `job_03b_compaction_scan`; compaction summary | NULLABLE | Null when attribution/history cannot support a conclusion. |
 | table_manifest | compaction_scanned_at | TIMESTAMP | `job_00_profiler`, `job_03b_compaction_scan`; compaction pass | CONDITIONAL | Set only for a real compaction summary; failed history reads preserve prior values. |
-| table_manifest | compaction_notes | STRING | `job_00_profiler`, `job_03b_compaction_scan`; compaction summary | NULLABLE | Includes honest degradation tokens such as attribution unavailable. |
+| table_manifest | compaction_notes | STRING | `job_00_profiler`, `job_03b_compaction_scan`; compaction summary | NULLABLE | Notes from the published summary. A failed history or attribution read can leave these unchanged; check `producer_compaction`. |
 | table_manifest | last_vacuum_at | TIMESTAMP | `job_00_profiler`, `job_03b_compaction_scan`; `migration.compaction.build_manifest_compaction_update` | NULLABLE | Last observed VACUUM commit (separate maintenance class that must also be paused for the conversion window). Null != "no vacuum"; prior value preserved on failed history read. |
-| table_manifest | partition_columns | ARRAY&lt;STRING&gt; | `job_00_profiler`; layout pass `migration.layout.parse_describe_detail_layout` (`DESCRIBE DETAIL.partitionColumns`) / `build_manifest_layout_update` / `merge_manifest_columns` | NULLABLE | The table's partition columns. NULL = unread (degrade honestly); `[]` = known-unpartitioned; a non-empty list ⇒ the table is partitioned (excluded from the auto-liquid default — needs a REORG). Auto-evolves (declared in `MANIFEST_COLUMNS` + `_DEFERRED_DEFAULTS`, backfills NULL). Feeds `migration.optimization.auto_liquid_eligibility`. |
-| table_manifest | clustering_columns | ARRAY&lt;STRING&gt; | `job_00_profiler`; layout pass `migration.layout.parse_describe_detail_layout` (`DESCRIBE DETAIL.clusteringColumns`) / `build_manifest_layout_update` / `merge_manifest_columns` | NULLABLE | The table's clustering columns. NULL = unread; `[]` = known-none. Non-empty **with** `cluster_by_auto=false` ⇒ operator-chosen keys (auto-liquid stays MANUAL: "switch to auto?"). Auto-evolves (backfills NULL). Feeds `migration.optimization.auto_liquid_eligibility`. |
-| table_manifest | cluster_by_auto | BOOLEAN | `job_00_profiler`; layout pass `migration.layout.parse_cluster_by_auto` (`DESCRIBE TABLE EXTENDED … AS JSON` `clusterByAuto`, best-effort second read) / `build_manifest_layout_update` / `merge_manifest_columns` | NULLABLE | Whether automatic liquid clustering is already on, at profile time. Read from the string table property `table_properties.clusterByAuto` (`"true"`/`"false"`); a read that lists the table's properties without it means never turned on (FALSE). TRUE ⇒ already auto (auto-liquid is a no-op/SKIP). NULL = unread. Before 2026-10-15 the parser only accepted a JSON boolean, so every row read NULL; rows refresh on the next profile of an EXTERNAL table. `08c` plans on the LIVE flag (`executor.read_layout_for_table`), not this column. Auto-evolves (backfills NULL). Feeds `migration.optimization.auto_liquid_eligibility`. **UniForm (M3):** the auto-liquid gate holds both genuine `data_source_format=ICEBERG` and UniForm (Iceberg-reads) tables for confirmation (MANUAL, `uniform_needs_confirm`). UniForm reports `data_source_format=DELTA`, so the gate consults the profiler's `uniform_iceberg_enabled` manifest signal. **Residual:** this is a best-effort manifest-signal gate, not a guarantee — if the profiler could not read a table's properties, `uniform_iceberg_enabled` is NULL and the table is treated as non-UniForm. |
-| table_manifest | writer_classes | STRING | `job_00_profiler`; `migration.writers.writer_profile` / `build_manifest_writer_update`; `merge_manifest_columns` | NULLABLE | Comma-joined sorted WRITE-lineage writer classes (`STREAMING`, `COMPACTION_PO`, `SCHEDULED_JOB`, `EVENT_JOB`, `NOTEBOOK`, `USER`, `EXTERNAL`) from all entity types. Sampled ~90-day lineage; NULL/`writer_attribution_unavailable` ≠ no writers. |
-| table_manifest | has_adhoc_writer | BOOLEAN | `job_00_profiler`; `migration.writers.writer_profile` / `build_manifest_writer_update`; `merge_manifest_columns` | NULLABLE | True when any ad-hoc writer class (`NOTEBOOK`/`USER`/`EXTERNAL`) writes the table — an advisory coordination signal (never paused). Sampled ~90-day lineage; NULL/`writer_attribution_unavailable` ≠ no writers. |
-| table_manifest | writer_scanned_at | TIMESTAMP | `job_00_profiler`; writer-attribution pass; `merge_manifest_columns` | CONDITIONAL | Set when the WRITE-lineage attribution pass succeeds; a failed/empty read leaves prior values untouched. |
-| table_manifest | writer_notes | STRING | `job_00_profiler`; `migration.writers.writer_profile` (`migration.external_writes.merge_notes`); `merge_manifest_columns` | NULLABLE | Honest-degradation tokens such as `writer_attribution_unavailable`, and `writer_job_deleted` (≥1 lineage writer job was proven deleted and dropped from `writer_sources`; evidence only, never a gate). Sampled ~90-day lineage; NULL/`writer_attribution_unavailable` ≠ no writers. |
-| table_manifest | next_scheduled_write_at | TIMESTAMP | `job_00_profiler` (`scan_writer_schedule`, default on) via `job_schedule.build_manifest_schedule_update` + `manifest.merge_manifest_columns` | NULLABLE | Next scheduled fire (UTC) of the governing writer job. Advisory only, never a gate. NULL when there is no schedulable writer or the schedule could not be read. |
+| table_manifest | partition_columns | ARRAY&lt;STRING&gt; | `job_00_profiler`; layout pass `migration.layout.parse_describe_detail_layout` (`DESCRIBE DETAIL.partitionColumns`) / `build_manifest_layout_update` | NULLABLE | The table's partition columns. NULL = unread (degrade honestly); `[]` = known-unpartitioned; a non-empty list ⇒ the table is partitioned (excluded from the auto-liquid default — needs a REORG). Auto-evolves (declared in `MANIFEST_COLUMNS` + `_DEFERRED_DEFAULTS`, backfills NULL). Feeds `migration.optimization.auto_liquid_eligibility`. |
+| table_manifest | clustering_columns | ARRAY&lt;STRING&gt; | `job_00_profiler`; layout pass `migration.layout.parse_describe_detail_layout` (`DESCRIBE DETAIL.clusteringColumns`) / `build_manifest_layout_update` | NULLABLE | The table's clustering columns. NULL = unread; `[]` = known-none. Non-empty **with** `cluster_by_auto=false` ⇒ operator-chosen keys (auto-liquid stays MANUAL: "switch to auto?"). Auto-evolves (backfills NULL). Feeds `migration.optimization.auto_liquid_eligibility`. |
+| table_manifest | cluster_by_auto | BOOLEAN | `job_00_profiler`; layout pass `migration.layout.parse_cluster_by_auto` (`DESCRIBE TABLE EXTENDED … AS JSON` `clusterByAuto`, best-effort second read) / `build_manifest_layout_update` | NULLABLE | Whether automatic liquid clustering is already on, at profile time. Read from the string table property `table_properties.clusterByAuto` (`"true"`/`"false"`); a read that lists the table's properties without it means never turned on (FALSE). TRUE ⇒ already auto (auto-liquid is a no-op/SKIP). NULL = unread. Before 2026-10-15 the parser only accepted a JSON boolean, so every row read NULL; rows refresh on the next profile of an EXTERNAL table. `08c` plans on the LIVE flag (`executor.read_layout_for_table`), not this column. Auto-evolves (backfills NULL). Feeds `migration.optimization.auto_liquid_eligibility`. **UniForm (M3):** the auto-liquid gate holds both genuine `data_source_format=ICEBERG` and UniForm (Iceberg-reads) tables for confirmation (MANUAL, `uniform_needs_confirm`). UniForm reports `data_source_format=DELTA`, so the gate consults the profiler's `uniform_iceberg_enabled` manifest signal. **Residual:** this is a best-effort manifest-signal gate, not a guarantee — if the profiler could not read a table's properties, `uniform_iceberg_enabled` is NULL and the table is treated as non-UniForm. |
+| table_manifest | writer_classes | STRING | `job_00_profiler`; `migration.writers.writer_profile` / `build_manifest_writer_update`; `migration.lifecycle` | NULLABLE | Comma-joined sorted WRITE-lineage writer classes (`STREAMING`, `COMPACTION_PO`, `SCHEDULED_JOB`, `EVENT_JOB`, `NOTEBOOK`, `USER`, `EXTERNAL`) from all entity types. Sampled ~90-day lineage; NULL/`writer_attribution_unavailable` ≠ no writers. |
+| table_manifest | has_adhoc_writer | BOOLEAN | `job_00_profiler`; `migration.writers.writer_profile` / `build_manifest_writer_update`; `migration.lifecycle` | NULLABLE | True when any ad-hoc writer class (`NOTEBOOK`/`USER`/`EXTERNAL`) writes the table — an advisory coordination signal (never paused). Sampled ~90-day lineage; NULL/`writer_attribution_unavailable` ≠ no writers. |
+| table_manifest | writer_scanned_at | TIMESTAMP | `job_00_profiler`; writer-attribution pass; `migration.lifecycle` | CONDITIONAL | Set on successful WRITE attribution, including an empty result. An incomplete read or classification can leave an older timestamp. |
+| table_manifest | writer_notes | STRING | `job_00_profiler`; `migration.writers.writer_profile` (`migration.external_writes.merge_notes`); `migration.lifecycle` | NULLABLE | Honest-degradation tokens such as `writer_attribution_unavailable`, and `writer_job_deleted` (≥1 lineage writer job was proven deleted and dropped from `writer_sources`; evidence only, never a gate). Sampled ~90-day lineage; NULL/`writer_attribution_unavailable` ≠ no writers. |
+| table_manifest | next_scheduled_write_at | TIMESTAMP | `job_00_profiler` (`scan_writer_schedule`, default on) via `job_schedule.build_manifest_schedule_update` + `migration.lifecycle` | NULLABLE | Next scheduled fire (UTC) of the governing writer job. Advisory only, never a gate. NULL when there is no schedulable writer or the schedule could not be read. |
 | table_manifest | writer_schedule_verdict | STRING | same as `next_scheduled_write_at` | NULLABLE | `SAFE_NOW` \| `WARN_WINDOW` \| `MUST_STOP` \| `UNKNOWN`, composed from the writer jobs' schedules, the predictive convert window and `writer_schedule_safety_margin_min`. Surfaced as dry-run Check 14 and a per-wave `04_convert` print. `UNKNOWN` is never a green light. |
 | table_manifest | writer_schedule_reason | STRING | same as `next_scheduled_write_at` | NULLABLE | Readable derivation of the verdict. Display text, not a stable token. |
 | table_manifest | writer_schedule_notes | STRING | same as `next_scheduled_write_at` | NULLABLE | `job_schedule.NOTE_WRITER_SCHEDULE_UNAVAILABLE` when at least one writer job's schedule could not be read; else NULL. |
@@ -220,13 +301,13 @@ can never produce).
 | table_manifest | convert_window_ready | BOOLEAN | `job_00_profiler`; `migration.windowing.opportunistic_convert_ready` | CONDITIONAL | Advisory only. Convert-time recent-write/compaction gates remain authoritative. |
 | table_manifest | convert_window_slack_min | DOUBLE | `job_00_profiler`; windowing readiness | NULLABLE | Predicted idle slack after downtime and safety margin. |
 | table_manifest | convert_window_confidence | STRING | `job_00_profiler`; windowing readiness | CONDITIONAL | Confidence in cadence prediction. |
-| table_manifest | window_scanned_at | TIMESTAMP | `job_00_profiler`; `build_manifest_window_update` | CONDITIONAL | Coupled to history target selection: an existing `history_scanned_at` skips refresh unless `force_rescan=true`. |
+| table_manifest | window_scanned_at | TIMESTAMP | `job_00_profiler`; `build_manifest_window_update` | CONDITIONAL | Coupled to history target selection. A resumed history scan skips window refresh. |
 | table_manifest | convert_window_notes | STRING | `job_00_profiler`; windowing readiness | NULLABLE | Prediction caveats; stale until a forced/new history scan refreshes it. |
-| table_manifest | po_enabled | BOOLEAN | `job_05_validate`; `migration.validate.detect_po_enabled` | NULLABLE | Table/catalog-effective PO at validation time; unknown remains null. |
-| table_manifest | optimize_run_at | TIMESTAMP | `job_08c_enable_optimization` (stamp; `migration.optimization.optimize_stamp_rows` / `merge_manifest_columns`) and `job_06_rollback` (clears to NULL; `merge_manifest_columns`) | NULLABLE | Per-table optimize signal. **Stamp rule:** an executed `08c` (`confirm_execute=true`) stamps in-scope converted tables that have no FAILED PO or auto-liquid op. A PO pass (`enable_po_on_convert=true`) stamps every such table — PO-unreadable (MANUAL) and manual auto-liquid tables too (their `ENABLE_*` actions stay OPEN as runbook work) — and writes `optimize_po_declined=false`. A declined run (`enable_po_on_convert=false`) stamps only the not-yet-stamped non-FAILED tables and records `optimize_po_declined`. A dry run stamps nothing. A FAILED table stays unstamped, so optimize is offered again. The stamp is written after the op results are persisted and before the fail-loud cell. `06_rollback` sets it to NULL on each successfully rolled-back table, so a re-conversion re-offers optimize. `wave_status.optimize_pending` is true while any active member is NULL, so it survives a re-plan. Auto-evolved (`_DEFERRED_DEFAULTS`); preserved by the discovery MERGE. |
-| table_manifest | optimize_po_declined | BOOLEAN | `job_08c_enable_optimization` (stamp; `migration.optimization.optimize_stamp_rows` / `merge_manifest_columns`) and `job_06_rollback` (clears to NULL) | NULLABLE | `true` = an executed `08c` with `enable_po_on_convert=false` closed the optimize step and PO was not known ON ("operator declined PO"; one `ENABLE_PREDICTIVE_OPTIMIZATION` `SKIPPED` audit row per table, written before the stamp). `false` = stamped by a PO-pass run, or read as already PO-on. NULL = never stamped. A declined run never overwrites an existing stamp; a later PO pass re-stamps `false`. |
+| table_manifest | po_enabled | BOOLEAN | `job_05_validate`; `migration.validate.detect_po_enabled` | NULLABLE | Effective PO at validation time; unknown remains null. Picker hint only; `07` requires a fresh UC read and schema freeze evidence. |
+| table_manifest | optimize_run_at | TIMESTAMP | `job_08c_enable_optimization` (`migration.optimization.optimize_stamp_rows`) and `job_06_rollback` via `migration.lifecycle` | NULLABLE | Per-table optimize signal. **Stamp rule:** an executed `08c` (`confirm_execute=true`) stamps in-scope converted tables that have no FAILED PO or auto-liquid op. A PO pass (`enable_po_on_convert=true`) stamps every such table — PO-unreadable (MANUAL) and manual auto-liquid tables too (their `ENABLE_*` actions stay OPEN as runbook work) — and writes `optimize_po_declined=false`. A declined run (`enable_po_on_convert=false`) stamps only the not-yet-stamped non-FAILED tables and records `optimize_po_declined`. A dry run stamps nothing. Failed tables retain their claim for inspection, without a new stamp. `06_rollback` sets it to NULL on each successfully rolled-back table, so a re-conversion re-offers optimize. `wave_status.optimize_pending` is true while any active member is NULL, so it survives a re-plan. Auto-evolved (`_DEFERRED_DEFAULTS`); preserved by the discovery MERGE. |
+| table_manifest | optimize_po_declined | BOOLEAN | `job_08c_enable_optimization` (`migration.optimization.optimize_stamp_rows`) and `job_06_rollback` via `migration.lifecycle` | NULLABLE | `true` = an executed `08c` with `enable_po_on_convert=false` closed the optimize step and PO was not known ON ("operator declined PO"; one `ENABLE_PREDICTIVE_OPTIMIZATION` `SKIPPED` audit row per table, written before the stamp). `false` = stamped by a PO-pass run, or read as already PO-on. NULL = never stamped or cleared on rollback. A declined run never overwrites an existing stamp; a later PO pass re-stamps `false`. |
 | table_manifest | validation_failed | BOOLEAN | `job_05_validate`; `migration.validate.finalize_validation` | AFTER job_05_validate | Per processed converted table; true keeps lifecycle state at `CONVERTED`. |
-| table_manifest | history_scanned_at | TIMESTAMP | `job_00_profiler`; streaming history-batch writer | CONDITIONAL | Resume marker for expensive history assessment. It also indirectly gates convert-window refresh; late-lineage-only refresh deliberately does not touch it. |
+| table_manifest | history_scanned_at | TIMESTAMP | `job_00_profiler`; streaming history-batch writer | CONDITIONAL | Resume marker only with positive stream and, when enabled, compaction receipts. Late lineage enrichment does not advance it. |
 | table_manifest | discovery_run_id | STRING | `job_00_profiler`; `migration.run_ledger.build_manifest_provenance` / `merge_manifest_rows` | AFTER job_00_profiler | Run that most recently discovered/confirmed this row; FKs `profiler_run_ledger.run_id`. Refreshed each run. |
 | table_manifest | discovered_in_workspace_id | STRING | `job_00_profiler`; `migration.run_ledger.resolve_workspace_id` (authoritative-first) | NULLABLE | Numeric workspace id (as string) where discovery ran. **Authoritative-first**: the profiler's `workspace_id` param (`var.workspace_id`) is preferred over runtime probes, which BOTH fail on serverless, so this is reliably populated when the bundle var is set, and null only when neither the param nor any probe resolves. Refreshed each run. Signals convert-ownership under overlapping bindings (WS5); consumed by the evidence-based ownership guard. |
 | table_manifest | discovered_by_principal | STRING | `job_00_profiler`; `migration.run_ledger.current_principal` | NULLABLE | `current_user()` of the discovering run; null when the probe fails. Refreshed each run. |
@@ -234,8 +315,19 @@ can never produce).
 | table_manifest | first_seen_at | TIMESTAMP | `job_00_profiler`; `migration.run_ledger.build_manifest_provenance` | AFTER job_00_profiler | First run that discovered this `full_name`. **Write-once**, preserved on every UPDATE (`manifest.INSERT_ONLY_COLUMNS`, excluded from `manifest.manifest_update_columns`). |
 | table_manifest | last_seen_at | TIMESTAMP | `job_00_profiler`; `migration.run_ledger.build_manifest_provenance` | AFTER job_00_profiler | Most recent run that saw this `full_name` in its scope. Refreshed each run; drives WS5 staleness. |
 | table_manifest | state | STRING | `job_00_profiler` (discovery + reconcile pass), `job_03_dry_run`, `job_04_convert`, `job_05_validate`, `job_06_rollback`, `job_07_post_convert_cleanup`; manifest state updates | ALWAYS | Lifecycle state (13 values — see `state-machine.md`), preserved by profiler **discovery** MERGE on existing rows. The `job_00_profiler` **reconcile pass** additionally writes `CONVERTED_EXTERNAL` / `DROPPED` (and out-of-band-rollback `→ ASSESSED`) on proven live evidence, via a separate evidence-gated MERGE. Do not confuse with eligibility/check/action/wave statuses. |
+| table_manifest | state_revision | BIGINT | `migration.lifecycle`, discovery | NULLABLE | Monotone conditional-write counter, including claims, same-state writes and releases. Initial revision zero; legacy NULL compares as zero only. |
+| table_manifest | operation_id | STRING | `migration.lifecycle` | NULLABLE | Non-expiring owner of an in-flight operation. An unowned legacy intermediate state still requires inspection. Never use an observed ID to take over. |
+| table_manifest | conversion_cycle_id | STRING | `job_04_convert` via `migration.lifecycle` | NULLABLE | Per-table conversion identity published with the advance to `CONVERTING`, not with the initial claim or only on success. Retained through rollback; a new conversion replaces it. A pointer alone proves neither success nor age. |
+| table_manifest | last_operation_id | STRING | `migration.lifecycle` | NULLABLE | Written only on terminal publication or release to confirm the conditional write by readback. Neither current authority nor proof of a table effect. |
+| table_manifest | dry_run_operation_id | STRING | `job_03_dry_run` | NULLABLE | Last accepted dry-run check publication, including `BLOCKED`. NULL is not current evidence. |
+| table_manifest | validation_operation_id | STRING | `job_05_validate` | NULLABLE | Last accepted validation publication, including a failed data verdict. Not restart proof. |
+| table_manifest | producer_access | STRING | `job_00_profiler` | NULLABLE | Latest access outcome and discovery run ID. `OK` requires a resolved path and both general and native lineage reads. `FAILED`, `MISSING` and legacy NULL are not proof, even if prior signals remain. No time-based expiry. |
+| table_manifest | producer_stream | STRING | `job_00_profiler` | NULLABLE | Latest streaming publication outcome and profile operation ID. `OK` requires both history and streaming lineage and a `stream:v2` digest including entity type and actor workspace. A failed or disabled scan preserves prior detail without certifying it. |
+| table_manifest | producer_compaction | STRING | `job_00_profiler`, `job_03b_compaction_scan` | NULLABLE | Latest maintenance attribution outcome and profile operation ID. `OK` includes a digest of the maintenance job IDs excluded from writer classification. Failed, disabled or missing attribution is not proof. |
+| table_manifest | producer_writer | STRING | `job_00_profiler` | NULLABLE | Latest WRITE lineage classification outcome and profile operation ID. `OK` requires a `writer:v2` digest including actor workspace and a separate exclusion digest matching current compaction evidence. A successful empty read covers only the discovered set. |
+| table_manifest | producer_actions | STRING | `job_00_profiler`, `job_03b_compaction_scan` | NULLABLE | Queue publication outcome and operation/run ID. Upstream changes invalidate prior proof. Only `OK` after complete inputs and successful regeneration counts; `PENDING`, `FAILED`, `DISABLED` and NULL do not. Never proof of inactivity or a substitute for reading open actions. |
 | table_manifest | assessed_at | TIMESTAMP | `job_00_profiler`; `build_manifest_row` | AFTER job_00_profiler | Discovery assessment timestamp; profiler reruns refresh discovery-owned value. |
-| table_manifest | updated_at | TIMESTAMP | `job_00_profiler`, `job_02_wave_planner`, `job_03_dry_run`, `job_04_convert`, `job_05_validate`, `job_06_rollback`, `job_07_post_convert_cleanup`; `migration.manifest.merge_manifest_rows` / `merge_manifest_columns` | ALWAYS | Last application update to the manifest row, not necessarily last data mutation. |
+| table_manifest | updated_at | TIMESTAMP | Discovery and stage writers via `migration.manifest` / `migration.lifecycle` | ALWAYS | Freshness watermark. Guarded lifecycle writes use the SQL statement's current timestamp, including claims and releases. Not a commit sequence, timeout, conversion timestamp or concurrency token. |
 | location_map | scope_type | STRING | `job_00_profiler`; location-map MERGE using `migration.locations.resolve_*` | ALWAYS | `METASTORE`, `CATALOG`, or `SCHEMA`; composite key part. |
 | location_map | scope_name | STRING | `job_00_profiler`; location-map MERGE | ALWAYS | Metastore id/name, catalog, or `catalog.schema`; composite key part. |
 | location_map | managed_location | STRING | `job_00_profiler`; `migration.locations.resolve_*` | NULLABLE | Null with `resolution_status=OK` means confirmed absence; null with `ERROR` means unresolved. Prior value is preserved on an error update. |
@@ -249,7 +341,7 @@ can never produce).
 | wave_plan | schema | STRING | `job_02_wave_planner`; `build_plan_rows` | ALWAYS | Planned table schema. |
 | wave_plan | plan_run_id | STRING | `job_02_wave_planner`; planner run UUID | ALWAYS | Exact plan generation. All rows MUST carry the same value; consumers use that singleton value, never lexical or timestamp ordering. |
 | wave_plan | planned_at | TIMESTAMP | `job_02_wave_planner`; `build_plan_rows` | ALWAYS | Common generation timestamp; metadata only, not a current-plan selector or mixed-snapshot tie-breaker. |
-| wave_plan | wave_id | STRING | `job_02_wave_planner`; `migration.lineage.sequence_waves` | ALWAYS | Wave identity within the pinned plan: a plain sequential id `wave_NN` (e.g. `wave_00`, `wave_01`). It does **NOT** embed `plan_run_id`; the plan pin lives in the separate `plan_run_id` column, and callers pass `(plan_run_id, wave_id)` as a pair (`resolve_wave_targets` matches `wave_id` as an opaque exact string and never parses it, the app's Zod schema treats it as a bare string too). The E2E fixture (`e2e/seed_fixture_estate`) emits this same `wave_NN` shape; it previously composed `plan_run_id::wNN_bucket_group`, which the planner never produces. |
+| wave_plan | wave_id | STRING | `job_02_wave_planner`; `migration.lineage.sequence_waves` | ALWAYS | Sequential ID `wave_NN` within a plan, not globally unique. Match as an opaque exact string with `plan_run_id`. Reviewed `04` takes one ID as `wave_ids` plus `expected_plan_run_id` and `expected_scope_digest`. |
 | wave_plan | wave_order | INT | `job_02_wave_planner`; `sequence_waves` | ALWAYS | Global execution order. |
 | wave_plan | wave_label | STRING | `job_02_wave_planner`; `sequence_waves` | ALWAYS | Human-readable wave label. |
 | wave_plan | group_key | STRING | `job_02_wave_planner`; `sequence_waves` | ALWAYS | Grouping scope, normally `catalog.schema` or catalog per configured grain. |
@@ -285,7 +377,7 @@ can never produce).
 | wave_parallel_groups | batch_order | INT | `job_02_wave_planner`; `safe_batches` | ALWAYS | Global campaign order; monotonic in risk tier (pilot batches first). |
 | wave_parallel_groups | parallel_degree | INT | `job_02_wave_planner`; `safe_batches` | ALWAYS | How many waves ride together in this batch (`1` = serial). |
 | wave_parallel_groups | blocked_from_parallel | BOOLEAN | `job_02_wave_planner`; `build_parallel_group_rows` | ALWAYS | True when `parallel_degree = 1`. |
-| wave_parallel_groups | conflict_reason | STRING | `job_02_wave_planner`; `migration.parallelism.conflict_reasons` | NULLABLE | Why it is serial: `streaming_isolated` / `shared_schema:<gk>` / `shared_compaction_job:<id>` / `shared_stream:<id>` / `sole_wave_in_tier`; NULL when batched (`parallel_degree > 1`). |
+| wave_parallel_groups | conflict_reason | STRING | `job_02_wave_planner`; `migration.parallelism.conflict_reasons` | NULLABLE | Semicolon-separated reasons for a singleton: `streaming_isolated`, `attribution_unavailable`, `shared_schema:<catalog.schema>`, `shared_compaction_job:<id>`, `shared_stream:<id>`, `shared_job:<id>` (including writer vs maintenance), or `sole_wave_in_tier`. NULL for a multi-wave batch, not proof of current independence. |
 | wave_parallel_groups | table_count | INT | `job_02_wave_planner`; `build_parallel_group_rows` | ALWAYS | Tables in the wave. |
 | wave_parallel_groups | size_bytes | BIGINT | `job_02_wave_planner`; `build_parallel_group_rows` | ALWAYS | Total wave bytes. |
 | wave_parallel_groups | est_copy_min | DOUBLE | `job_02_wave_planner`; `build_parallel_group_rows` | ALWAYS | Summed per-table copy estimate. |
@@ -310,41 +402,50 @@ can never produce).
 | comms_feed | max_size_band | STRING | `job_02_wave_planner`; wave summary | ALWAYS | Wave-level value repeated per table. |
 | comms_feed | planned_window | STRING | `job_02_wave_planner`; wave assignment | ALWAYS | Human scheduling label. |
 | comms_feed | updated_at | TIMESTAMP | `job_02_wave_planner`; `build_plan_rows` | ALWAYS | Generation write time. |
-| audit_log | audit_id | STRING | `job_03c_freeze`, `job_04_convert`, `job_05b_unfreeze_verify`, `job_06_rollback`, `job_07_post_convert_cleanup`, `job_08_reshare`, `job_08b_enable_compat`; `migration.audit.build_audit_row` / `append_audit_rows` | ALWAYS | UUID per append-only event row. |
-| audit_log | full_name | STRING | `job_03c_freeze`, `job_04_convert`, `job_05b_unfreeze_verify`, `job_06_rollback`, `job_07_post_convert_cleanup`, `job_08_reshare`, `job_08b_enable_compat`; `migration.audit.build_audit_row` / `append_audit_rows` | ALWAYS | Table name, or `catalog.schema` for schema-scoped freeze operations. |
-| audit_log | action | STRING | `job_01_source_scan`, `job_03c_freeze`, `job_04_convert`, `job_05b_unfreeze_verify`, `job_06_rollback`, `job_07_post_convert_cleanup`, `job_08_reshare`, `job_08b_enable_compat`, `job_08c_enable_optimization`; `migration.audit.build_audit_row` / `append_audit_rows` | ALWAYS | Production values include convert, rollback, cleanup, freeze/unfreeze, stream stop/restart, reshare, and compat, plus `DEFER_ACTION` / `REOPEN_ACTION` (written by `08`/`08b` `finish_action=defer`/`reopen`, one row per affected action BEFORE its status flips; `detail` = `action_key: resolution`), `RETIRE_MAINTENANCE_JOB` (written by `08c`, one `SUCCESS` row per verified-retired job BEFORE its action closes `DONE`), `PATH_ACCESS_CLEAN` (written by the source scan, one `SUCCESS` row per `CLEAN` verdict BEFORE the path holds lift; `detail` names the located sources and `clean_at`), `PATH_REDIRECT_OPT_IN` / `PATH_REDIRECT_REVOKE` (written by the `job_00_profiler` `path_redirect_decision` task, one `SUCCESS` row per recorded decision BEFORE the manifest flips; accept `detail` = reason + fingerprint), and `PATH_REDIRECT_OPT_IN_LAPSED` (written by the profiler access pass BEFORE an `ACTIVE` opt-in flips to `LAPSED`; `detail` names the eligibility reasons or the changed consumer set). Also `GRANT_PRIVILEGE` (written by `job_03d_lease_ownership`: one `STARTED` row per table BEFORE any `GRANT` runs, then `SUCCESS` / `FAILED`, or `SKIPPED` on a dry-run; `detail` says `self-grant as metastore admin` when it applies) and `REVOKE_PRIVILEGE` (written by `job_07_post_convert_cleanup`: `STARTED` BEFORE each `REVOKE`, then `SUCCESS` / `FAILED`). `LEASE_OWNERSHIP` / `RESTORE_OWNERSHIP` are legacy (restore of a pre-authority lease). Also `INSTALL_GRANT` / `INSTALL_GRANT_SKIPPED` / `INSTALL_REVOKE` (written by the installer — the `install` notebook, `backend/scripts/install.py`, or the app's Settings → Permissions — through `migration.provision_io`: `STARTED` BEFORE each `GRANT` / `REVOKE`, then `SUCCESS` / `FAILED`; `INSTALL_GRANT_SKIPPED` = already held, nothing run. `full_name` is the securable (catalog, `catalog.schema` or table); `detail` JSON = `front_door`, `plan_id`, `set`, `grantee`, `privilege`, `securable_type`, `securable`, `added`, `prior_held`, plus `job_ids` on a jobs-permission line (`securable_type` `JOBS`). The app reads the newest `SUCCESS` jobs rows to decide the jobs line when it can't read the jobs' access lists: a `notebook` or `cli` grant or skip covering the current job ids, with no later revoke on any of them, counts as held; `app`-door rows never count, and the app writes no row for a jobs line it holds only on that record or because the jobs' identity created the jobs. The bootstrap and records-access grants run before the installer can write `audit_log`, so their rows are written right after, never skipped). `VALIDATE` is declared but job 05 does not append it. |
-| audit_log | phase | STRING | `job_03c_freeze`, `job_04_convert`, `job_05b_unfreeze_verify`, `job_06_rollback`, `job_07_post_convert_cleanup`, `job_08_reshare`, `job_08b_enable_compat`; `migration.audit.build_audit_row` / `append_audit_rows` | ALWAYS | Event phase (`STARTED`, `SUCCESS`, `FAILED`, `SKIPPED`), not action/runbook phase. |
-| audit_log | from_state | STRING | `job_04_convert`, `job_06_rollback`, `job_07_post_convert_cleanup`, `job_08c_enable_optimization`; `build_audit_row` | NULLABLE | Lifecycle origin when the writer supplies it. On `ENABLE_AUTO_LIQUID` rows (`08c`): the table layout `08c` saw before acting, as JSON `{"cluster_by_auto", "clustering_columns", "partition_columns", "source"}` (`optimization.layout_state_json`; `source` = `live` / `manifest` / `mixed`). |
-| audit_log | to_state | STRING | `job_04_convert`, `job_06_rollback`, `job_07_post_convert_cleanup`, `job_08c_enable_optimization`; `migration.audit.build_audit_row` | NULLABLE | Intended/result lifecycle state when supplied. On an `ENABLE_AUTO_LIQUID` `SUCCESS` row: the layout re-read after the statements ran, same JSON shape as `from_state` (`source=live`). |
-| audit_log | operator | STRING | `job_03c_freeze`, `job_03d_lease_ownership`, `job_04_convert`, `job_05b_unfreeze_verify`, `job_06_rollback`, `job_07_post_convert_cleanup`, `job_08_reshare`, `job_08b_enable_compat`, `job_08c_enable_optimization`, `job_11b_bulk_freeze`, `job_11_bulk_convert`, `job_11d_bulk_unfreeze` (via the fanned-out `03c`/`04`/`05b`); `migration.audit.build_audit_row` | NULLABLE | The human who launched the stage, as an email: the app/MCP-injected `operator` job param (`X-Forwarded-Email`, fallback `X-Forwarded-Preferred-Username`), else `current_user()` (CLI / fixture runs). Rows written before the email-first fix may hold the Apps display name instead. `job_11c_bulk_validate` also passes `operator` to its fanned-out `05_validate`, which prints it but appends no audit rows. |
+| audit_log | audit_id | STRING | All audit writers via `migration.audit.build_audit_row` / `append_audit_rows` | ALWAYS | UUID per append-only event row. |
+| audit_log | operation_id | STRING | `migration.lifecycle`, `migration.check_publication`, `migration.workload_recovery` and participating stages via `migration.audit.build_audit_row` | NULLABLE | Correlates claim request, refusal and stage evidence. For workloads match the freeze or restore owner and `detail.ledger_key` for each logical obligation. NULL for legacy/unlinked events. Not a Jobs run ID. |
+| audit_log | conversion_cycle_id | STRING | `04`, cycle-linked validation, rollback/recovery, cleanup and optimization writers via `migration.audit.build_audit_row` | NULLABLE | Links intent, outcome and subsequent evidence to one conversion of one table, independent of Jobs run and operation. Not populated on every event. Never infer a legacy cycle from the latest timestamp. |
+| audit_log | uc_table_id | STRING | `04` and cycle-linked writers via `migration.audit.build_audit_row` | NULLABLE | Unity Catalog `table_id` bound to the original EXTERNAL snapshot and checked against the live object. Not a Delta version, a name or a manifest column. Missing or changed identity cannot prove a cycle. |
+| audit_log | full_name | STRING | All audit writers via `migration.audit.build_audit_row` | ALWAYS | Table name, `catalog.schema` for schema-scoped freeze operations, or stage marker (`04_select_waves`, `11_select_batch`, `04_convert`) for a scope refusal without a table target. |
+| audit_log | action | STRING | Lifecycle, check and stage writers via `migration.audit.build_audit_row` / `append_audit_rows` | ALWAYS | `LIFECYCLE_CLAIM` is a request or refusal, not an effect. `VALIDATE` records both `03` and `05` evidence (see [Accepted checks](#accepted-checks)). Other values include convert, rollback, cleanup, freeze/unfreeze, stream stop/restart, reshare, and compat, plus `DEFER_ACTION` / `REOPEN_ACTION` (written by `08`/`08b` `finish_action=defer`/`reopen`, one row per affected action BEFORE its status flips; `detail` = `action_key: resolution`), `RETIRE_MAINTENANCE_JOB` (written by `08c`, one `SUCCESS` row per verified-retired job BEFORE its action closes `DONE`), `PATH_ACCESS_CLEAN` (written by the source scan, one `SUCCESS` row per `CLEAN` verdict BEFORE the path holds lift; `detail` names the located sources and `clean_at`), `PATH_REDIRECT_OPT_IN` / `PATH_REDIRECT_REVOKE` (written by the `job_00_profiler` `path_redirect_decision` task, one `SUCCESS` row per recorded decision BEFORE the manifest flips; accept `detail` = reason + fingerprint), and `PATH_REDIRECT_OPT_IN_LAPSED` (written by the profiler access pass BEFORE an `ACTIVE` opt-in flips to `LAPSED`; `detail` names the eligibility reasons or the changed consumer set). Also `GRANT_PRIVILEGE` (written by `job_03d_lease_ownership`: one `STARTED` row per table BEFORE any `GRANT` runs, then `SUCCESS` / `FAILED`, or `SKIPPED` on a dry-run; `detail` says `self-grant as metastore admin` when it applies) and `REVOKE_PRIVILEGE` (written by `job_07_post_convert_cleanup`: `STARTED` BEFORE each `REVOKE`, then `SUCCESS` / `FAILED`). `LEASE_OWNERSHIP` / `RESTORE_OWNERSHIP` are legacy (restore of a pre-authority lease). Also `INSTALL_GRANT` / `INSTALL_GRANT_SKIPPED` / `INSTALL_REVOKE` (written by the installer — the `install` notebook, `backend/scripts/install.py`, or the app's Settings → Permissions — through `migration.provision_io`: `STARTED` BEFORE each `GRANT` / `REVOKE`, then `SUCCESS` / `FAILED`; `INSTALL_GRANT_SKIPPED` = already held, nothing run. `full_name` is the securable (catalog, `catalog.schema` or table); `detail` JSON = `front_door`, `plan_id`, `set`, `grantee`, `privilege`, `securable_type`, `securable`, `added`, `prior_held`, plus `job_ids` on a jobs-permission line (`securable_type` `JOBS`). The app reads the newest `SUCCESS` jobs rows to decide the jobs line when it can't read the jobs' access lists: a `notebook` or `cli` grant or skip covering the current job ids, with no later revoke on any of them, counts as held; `app`-door rows never count, and the app writes no row for a jobs line it holds only on that record or because the jobs' identity created the jobs. The bootstrap and records-access grants run before the installer can write `audit_log`, so their rows are written right after, never skipped). |
+| audit_log | phase | STRING | All audit writers via `migration.audit.build_audit_row` | ALWAYS | Event phase (`STARTED`, `SUCCESS`, `FAILED`, `SKIPPED`), not action/runbook phase. |
+| audit_log | from_state | STRING | Lifecycle and check writers, `job_08c_enable_optimization`; `build_audit_row` | NULLABLE | Lifecycle origin, or `08c` JSON for prior layout (`cluster_by_auto`, `clustering_columns`, `partition_columns`, `source`) or table PO (`po_setting`, `po_enabled`, `source`). Only live before-images can support reversal. |
+| audit_log | to_state | STRING | Lifecycle and check writers, `job_08c_enable_optimization`; `migration.audit.build_audit_row` | NULLABLE | Intended/result state, not proof of publication. `08c` reversal requires verified live readback JSON (`verified=true`) paired with the same operation, cycle, UC identity and before-image. |
+| audit_log | operator | STRING | Participating stages via `migration.audit.build_audit_row`, including `job_11c_bulk_validate` via `05_validate` | NULLABLE | The app/MCP-injected `operator` job param (`X-Forwarded-Email`, fallback `X-Forwarded-Preferred-Username`) where supported, else `current_user()` when supplied. Rows written before the email-first fix may still hold the Apps display name. |
 | audit_log | runtime_version | STRING | `job_04_convert`, `job_06_rollback`; `build_audit_row` | NULLABLE | Runtime provenance for conversion/rollback paths. |
-| audit_log | sql_command | STRING | `job_04_convert`, `job_06_rollback`, `job_07_post_convert_cleanup`; `build_audit_row` | NULLABLE | Exact table SQL when applicable. |
-| audit_log | pre_convert_version | BIGINT | `job_04_convert`; `migration.convert.snapshot_pre_convert` | CONDITIONAL | Captured on conversion STARTED rows when history is readable. |
+| audit_log | sql_command | STRING | `job_04_convert`, `job_05_validate`, `job_06_rollback`, `job_07_post_convert_cleanup`; `build_audit_row` | NULLABLE | Exact table SQL when applicable. A statement on a `STARTED` row is intent, not proof of dispatch. |
+| audit_log | pre_convert_version | BIGINT | `job_04_convert`; `migration.convert.snapshot_pre_convert` | CONDITIONAL | Original Delta version. A proven cycle requires this and both size fields on `CONVERT/STARTED`, each a nonnegative integer. |
 | audit_log | pre_convert_num_files | BIGINT | `job_04_convert`; `snapshot_pre_convert` | NULLABLE | Convert boundary snapshot; source for later validation. |
-| audit_log | pre_convert_size_bytes | BIGINT | `job_04_convert`; `snapshot_pre_convert` | NULLABLE | Convert boundary snapshot; source for later validation. |
-| audit_log | error_class | STRING | `job_04_convert`, `job_06_rollback`, `job_07_post_convert_cleanup`; `migration.audit.build_audit_row` failure callers | NULLABLE | Machine-ish failure class where the caller supplies one; freeze/unfreeze/reshare/compat currently put failures in `error_message` without a class. |
-| audit_log | error_message | STRING | `job_03c_freeze`, `job_04_convert`, `job_05b_unfreeze_verify`, `job_06_rollback`, `job_07_post_convert_cleanup`, `job_08_reshare`, `job_08b_enable_compat`; `migration.audit.build_audit_row` | NULLABLE | Truncated to 4,000 characters by `build_audit_row`. |
-| audit_log | detail | STRING | `job_03c_freeze`, `job_04_convert`, `job_05b_unfreeze_verify`, `job_06_rollback`, `job_07_post_convert_cleanup`, `job_08_reshare`, `job_08b_enable_compat`; `migration.audit.build_audit_row` | NULLABLE | Free-form event context. |
-| audit_log | start_time | TIMESTAMP | `job_03c_freeze`, `job_04_convert`, `job_06_rollback`, `job_07_post_convert_cleanup`, `job_08_reshare`, `job_08b_enable_compat`; `migration.audit.build_audit_row` | NULLABLE | Operation start, not append time. |
-| audit_log | end_time | TIMESTAMP | `job_03c_freeze`, `job_04_convert`, `job_05b_unfreeze_verify`, `job_06_rollback`, `job_07_post_convert_cleanup`, `job_08_reshare`, `job_08b_enable_compat`; `migration.audit.build_audit_row` | NULLABLE | Operation completion/failure time. |
-| audit_log | created_at | TIMESTAMP | `job_03c_freeze`, `job_04_convert`, `job_05b_unfreeze_verify`, `job_06_rollback`, `job_07_post_convert_cleanup`, `job_08_reshare`, `job_08b_enable_compat`; `migration.audit.build_audit_row` | ALWAYS | Audit row creation timestamp when using production builders. |
-| audit_log | plan_run_id | STRING | `job_03c_freeze`, `job_04_convert`, `job_05b_unfreeze_verify`, `job_06_rollback`, `job_07_post_convert_cleanup`, `job_08_reshare`, `job_08b_enable_compat`; `migration.audit.build_audit_row` | NULLABLE | Null for events not tied to a plan generation. |
-| audit_log | wave_id | STRING | `job_03c_freeze`, `job_04_convert`, `job_05b_unfreeze_verify`, `job_06_rollback`, `job_07_post_convert_cleanup`, `job_08_reshare`, `job_08b_enable_compat`; `migration.audit.build_audit_row` | NULLABLE | Null for events not tied to a wave. |
+| audit_log | pre_convert_size_bytes | BIGINT | `job_04_convert`, `job_07_post_convert_cleanup` | NULLABLE | Original boundary snapshot, also copied to cleanup success for the reclaimed-space estimate. |
+| audit_log | error_class | STRING | `job_04_convert`, `job_05_validate` (optional refresh), `job_06_rollback`, `job_07_post_convert_cleanup`; `migration.audit.build_audit_row` failure callers | NULLABLE | Error class where the caller supplies one; freeze/unfreeze/reshare/compat currently put failures in `error_message` without a class. |
+| audit_log | error_message | STRING | `job_03c_freeze`, `job_04_convert`, `job_05_validate` (optional refresh), `job_05b_unfreeze_verify`, `job_06_rollback`, `job_07_post_convert_cleanup`, `job_08_reshare`, `job_08b_enable_compat`; `migration.audit.build_audit_row` | NULLABLE | Truncated to 4,000 characters by `build_audit_row`. |
+| audit_log | detail | STRING | All audit writers via `migration.audit.build_audit_row` | NULLABLE | Action-specific context. `VALIDATE` stores JSON with `stage` and `kind`; `LIFECYCLE_CLAIM` names the request or refusal reason. `CONVERT` after an activity check stores JSON `vacuum_window` and `message`. `NO_RECORDED_ACTIVITY` means a covered read returned no matching event; `client_logging` remains `UNVERIFIED` even on success. Earlier refusals and legacy events may be plain text. |
+| audit_log | start_time | TIMESTAMP | `job_03c_freeze`, `job_04_convert`, `job_05_validate` (optional refresh), `job_05b_unfreeze_verify`, `job_06_rollback`, `job_07_post_convert_cleanup`, `job_08_reshare`, `job_08b_enable_compat`; `migration.audit.build_audit_row` | NULLABLE | Operation start, not append time. |
+| audit_log | end_time | TIMESTAMP | `job_03c_freeze`, `job_04_convert`, `job_05_validate` (optional refresh), `job_05b_unfreeze_verify`, `job_06_rollback`, `job_07_post_convert_cleanup`, `job_08_reshare`, `job_08b_enable_compat`; `migration.audit.build_audit_row` | NULLABLE | Operation completion, refusal or failure time. |
+| audit_log | created_at | TIMESTAMP | All audit writers via `migration.audit.build_audit_row` | ALWAYS | Audit row creation timestamp, not proof of check acceptance. |
+| audit_log | plan_run_id | STRING | Plan-linked writers via `migration.audit.build_audit_row` | NULLABLE | Generation for this event. Validation cycle links, rollback and VACUUM use the conversion's historical plan, not today's `wave_plan`. |
+| audit_log | wave_id | STRING | Wave-linked writers via `migration.audit.build_audit_row` | NULLABLE | Wave within the event's generation. Match both IDs; wave names may be reused. |
 | audit_log | actual_cores | INT | `job_04_convert`; sizing capture | NULLABLE | Convert compute sizing when available. |
 | audit_log | recommended_cores | INT | `job_04_convert`; wave recommendation | NULLABLE | Planner recommendation copied to conversion audit. |
 | audit_log | cluster_size_status | STRING | `job_04_convert`; `migration.eligibility.cluster_size_status` | NULLABLE | Advisory sizing status; never a hard gate. |
 | audit_log | job_id | STRING | `job_03c_freeze`, `job_04_convert`, `job_05b_unfreeze_verify`, `job_06_rollback`, `job_07_post_convert_cleanup`, `job_08_reshare`, `job_08b_enable_compat`; `migration.audit.set_run_context` → `build_audit_row` (from `{{job.id}}`) | NULLABLE | Databricks job id that performed the action. NULL for events written off a job and for rows created before this column existed. |
-| audit_log | job_run_id | STRING | `job_03c_freeze`, `job_04_convert`, `job_05b_unfreeze_verify`, `job_06_rollback`, `job_07_post_convert_cleanup`, `job_08_reshare`, `job_08b_enable_compat`; `migration.audit.set_run_context` → `build_audit_row` (from `{{job.run_id}}`) | NULLABLE | Databricks job **run** id that performed the action; the app builds a `<host>/jobs/runs/<job_run_id>` deep link (`jobRunUrl`). NULL off-job / historic (honest empty, no fabricated link). `job_05_validate` still does not append audit rows, so VALIDATE has no run link. |
-| migration_next_actions | as_of | TIMESTAMP | `job_08_conductor`; `migration.conductor.build_next_action_row` / `append_next_action_row` | ALWAYS | Append-only snapshot timestamp; readers choose latest. |
+| audit_log | job_run_id | STRING | Stages supplying run context via `migration.audit.set_run_context` → `build_audit_row` (from `{{job.run_id}}`) | NULLABLE | Databricks job **run** id when available; the app builds a `<host>/jobs/runs/<job_run_id>` deep link (`jobRunUrl`). May be NULL on `VALIDATE`, off-job or historic rows. Never substitute `operation_id` for a run link. |
+| migration_next_actions | as_of | TIMESTAMP | `job_08_conductor`; `migration.conductor.build_next_action_row` / `append_next_action_row` | ALWAYS | Publication time. Reject ties and stale snapshots before using a decision. |
+| migration_next_actions | snapshot_id | STRING | `08_conductor` | ALWAYS | Shared publication ID, not a plan ID or Jobs run ID. Legacy NULL is unusable. |
+| migration_next_actions | scope_key | STRING | `08_conductor` | ALWAYS | Literal `*` for estate advice. |
+| migration_next_actions | disposition | STRING | `conductor.decision_fields` | ALWAYS | `NOT_ASSESSED`, `EMPTY`, `NEEDS_PLAN`, `ACTIVE`, `REVIEW`, `FINISHED` or `UNKNOWN`. |
+| migration_next_actions | evidence_complete | BOOLEAN | `08_conductor` | ALWAYS | False for unknown evidence. True does not imply eligibility or consent. |
+| migration_next_actions | remaining_reasons | STRING | `08_conductor` | ALWAYS | JSON array of independent reason codes, not a single blocker or a count. |
+| migration_next_actions | plan_finished | BOOLEAN | `08_conductor` | ALWAYS | Complete evidence and a nonempty set of exactly finished waves. Not estate completion. |
 | migration_next_actions | plan_run_id | STRING | `job_08_conductor`; conductor row builder | NULLABLE | Plan generation used for this recommendation; null when no plan exists. Consumers MUST match it to the singleton current `wave_plan.plan_run_id` before combining plan-scoped surfaces. |
 | migration_next_actions | estate_total_schemas | INT | `job_08_conductor`; `summarize_estate` | ALWAYS | Estate rollup at `as_of`. |
 | migration_next_actions | estate_pct_migrated | DOUBLE | `job_08_conductor`; `summarize_estate` | ALWAYS | Weighted table percentage, not mean schema percentage. |
 | migration_next_actions | estate_pct_validated | DOUBLE | `job_08_conductor`; `summarize_estate` | ALWAYS | Weighted table percentage. |
-| migration_next_actions | schemas_done | INT | `job_08_conductor`; `summarize_estate` | ALWAYS | Schemas with 100% validated/cleaned. |
+| migration_next_actions | schemas_done | INT | `job_08_conductor`; `summarize_estate` | ALWAYS | Exact completed schema count, never rounded percentage or proof that the estate is finished. |
 | migration_next_actions | schemas_in_progress | INT | `job_08_conductor`; `summarize_estate` | ALWAYS | Current snapshot count. |
 | migration_next_actions | schemas_blocked | INT | `job_08_conductor`; `summarize_estate` | ALWAYS | Schemas containing blocked planned tables. |
 | migration_next_actions | prev_summary | STRING | `job_08_conductor`; `build_activity_summary` | ALWAYS | Current-state census sourced from `migration_progress`: DISTINCT tables by their current state (converted / validated+cleaned / rolled_back), NOT cumulative audit events. Disjoint buckets, so a re-converted table is counted once. |
-| migration_next_actions | next_step_kind | STRING | `job_08_conductor`; `resolve_next_step` (wraps `classify_next_step`) | ALWAYS | Single recommended step token. Values: `replan`, `prep`, `convert`, `resume`, `validate`, `blocked`, `done`, `freeze`, `lease`, `unfreeze`, `reshare`, `compat`, `optimize`, `actions`. `conductor.resolve_next_step` routes a converted wave's finish steps (`unfreeze` → `reshare` → `compat` → `optimize`) before any not-yet-started wave; `next_wave_id` then names that converted wave. A `replan` row with no planned schema and no discovered table (`estate_total_schemas` and `estate_discovered_tables` both 0; `conductor.needs_profile`) means nothing is profiled yet: the kind stays `replan`, and its title, directive, command and alias name the profiler. |
+| migration_next_actions | next_step_kind | STRING | `job_08_conductor`; `resolve_next_step` | ALWAYS | Single step token. Values: `replan`, `prep`, `convert`, `resume`, `validate`, `blocked`, `done`, `freeze`, `lease`, `unfreeze`, `reshare`, `compat`, `optimize`, `actions`. `replan` names the profiler only for `NOT_ASSESSED`. `resume` is legacy, not an instruction to retry. Require the disposition, not the token alone. |
 | migration_next_actions | next_step_title | STRING | `job_08_conductor`; `_STEP_TITLES` | ALWAYS | Human title for the step token. `Run the profiler first` for a `replan` row with nothing profiled (`conductor.FIRST_PROFILE_TITLE`). |
 | migration_next_actions | next_wave_id | STRING | `job_08_conductor`; selected wave | NULLABLE | Null for estate-level/no-wave steps. |
 | migration_next_actions | next_group_key | STRING | `job_08_conductor`; `_group_key` | NULLABLE | Normally target `catalog.schema`. |
@@ -367,10 +468,10 @@ can never produce).
 | migration_next_actions | below_floor_consumers | INT | `job_08_conductor`; implications | ALWAYS | Count of selected members explicitly flagged true. |
 | migration_next_actions | ready_now_tables | INT | `job_08_conductor`; implications | ALWAYS | Advisory predicted-idle member count. |
 | migration_next_actions | min_slack_min | DOUBLE | `job_08_conductor`; implications | NULLABLE | Tightest predicted slack among ready members. |
-| migration_next_actions | resume_needed | BOOLEAN | `job_08_conductor`; selected-wave decoration | ALWAYS | True when selected wave has converting rows. |
+| migration_next_actions | resume_needed | BOOLEAN | `job_08_conductor`; selected-wave decoration | ALWAYS | True when the selected wave has converting rows. Advisory only: inspect interrupted work; no automatic takeover or replay. |
 | migration_next_actions | blockers_summary | STRING | `job_08_conductor`; `json.dumps(collect_blockers(...))` | ALWAYS | JSON array of wave summaries; not the manifest blocker-code CSV. |
 | migration_next_actions | next_next_preview | STRING | `job_08_conductor`; `_next_next_preview` | NULLABLE | Human preview; may be empty string. |
-| migration_next_actions | exact_command | STRING | `job_08_conductor`; `build_exact_command` | NULLABLE | Copy-oriented command text; can be empty for blocked/done. `databricks bundle run job_00_profiler -t <target>` for a `replan` row with nothing profiled. |
+| migration_next_actions | exact_command | STRING | `job_08_conductor`; `build_exact_command` | NULLABLE | Read, preparation or explicit preview only. Never a reviewed conversion, recovery command or human confirmation. |
 | migration_next_actions | directive | STRING | `job_08_conductor`; `build_directive` | ALWAYS | Human operator directive for this snapshot. For a `replan` row with nothing profiled: `No tables profiled yet. Run the profiler (job_00_profiler); plan the waves after it.` |
 | migration_next_actions | readiness_evaluated | BOOLEAN | `job_08_conductor`; `migration.conductor.readiness_evaluated_for_wave` (over `wave_gate_latest`) | ALWAYS | True iff a readiness-bearing gate (`CAMPAIGN_GO_NOGO`/`COMPACTION_COVERAGE`/`STREAM_STOP_COVERAGE`) has evaluated the selected `next_wave_id`. **Presentational only**: the app leads with "Run readiness check first" when `false`; it NEVER gates convert (`job_04_convert` is authoritative). `false` when no gate row exists OR `wave_gate_latest` was unreadable at conductor time (honest UNEVALUATED). Pre-column rows backfill NULL. The app treats only an explicit `false` as unevaluated. |
 | migration_next_actions | estate_total_tables | INT | `job_08_conductor`; `summarize_estate` | ALWAYS | Estate-wide TABLE count = SUM(`migration_progress.total_tables`) across schemas (planned estate = `wave_plan ⋈ table_manifest`). Precomputed so the app's Overview tiles + journey read the estate rollup directly with NO client-side math, the same pattern the AI/BI dashboard uses for `estate_pct_*`. |
@@ -379,12 +480,17 @@ can never produce).
 | migration_next_actions | estate_validated_tables | INT | `job_08_conductor`; `summarize_estate` | ALWAYS | SUM(VALIDATED+CLEANED), shares the `estate_pct_validated` numerator so the tile % and the journey "Validated" count never disagree. |
 | migration_next_actions | estate_remaining_tables | INT | `job_08_conductor`; `summarize_estate` | ALWAYS | SUM(`migration_progress.remaining_tables`), whole planned estate. **Distinct from `remaining_tables`** above, which is the next-step wave only. |
 | migration_next_actions | estate_blocked_tables | INT | `job_08_conductor`; `summarize_estate` | ALWAYS | SUM(`migration_progress.blocked`), BLOCKED planned tables across the estate (a TABLE count; `schemas_blocked` is the SCHEMA count). |
-| migration_next_actions | estate_discovered_tables | INT | `job_08_conductor`; `COUNT(table_manifest)` → `summarize_estate(discovered_tables=…)` | ALWAYS | Whole DISCOVERED estate = `COUNT(table_manifest)`, a **superset** of the planned estate (`estate_total_tables` = `wave_plan ⋈ manifest`). Lets the Overview show an honest "N planned of M discovered". **Falls back to `estate_total_tables`** (planned) when the manifest count is unavailable at conductor time (grants/runtime/not-yet-created), so it never reads as a misleading 0. |
-| migration_next_actions | estate_ineligible_tables | INT | `job_08_conductor`; `COUNT_IF(eligibility IN ('BLOCKED','NEEDS_REVIEW'))` → `summarize_estate(ineligible_tables=…)` | ALWAYS | Held-back estate: discovered tables kept OUT of the plan by eligibility (`BLOCKED`/`NEEDS_REVIEW`), the exact rows on the app's **Blocked & review** page. Reconciles the Overview gap so `estate_discovered_tables = estate_total_tables + estate_ineligible_tables` (e.g. "119 planned of 126 discovered … · 7 held back"). Manifest-sourced explicit count; **falls back to `max(0, discovered − planned)`** when the manifest is unavailable. Distinct from `estate_blocked_tables` (lifecycle-BLOCKED tables that DID enter the plan) and `schemas_blocked` (a SCHEMA count). |
+| migration_next_actions | estate_discovered_tables | INT | `recommendations.snapshot` | ALWAYS | Active manifest members including those outside the plan, excluding `DROPPED`. Do not use placeholder counts on `UNKNOWN`. |
+| migration_next_actions | estate_ineligible_tables | INT | `recommendations.snapshot` | ALWAYS | Outside-plan blocked or ineligible members. Distinct from planned blockers and eligible unplanned members; never infer from a rounded percentage or by subtraction. |
 | migration_next_actions | estate_open_pre_convert | INT | `job_08_conductor`; `SUM(wave_status.open_pre_convert)` → `summarize_estate(open_pre_convert=…)` | ALWAYS | Estate-wide PRE_CONVERT freeze/stop actions still OWED across the plan. Powers the Overview journey's **optional "Freezing" stage** count — the freeze/stop work remaining before convert, which ticks DOWN as those papercut actions close (`0` ⇒ the stage reads "optional"). Sourced from `wave_status` (not `migration_progress`, which has no action columns); **defaults to `0`** when nothing is owed or `wave_status` was unreadable at conductor time — never fabricated. |
 | migration_next_actions | focus_pins | STRING | `job_08_conductor`; `migration.focus.resolve_with_pins` → `pin_statuses_json` | NULLABLE | JSON array of the team's ordered active pins, each `{scope_key, rank, status, operator, reason, pinned_at}` with `status` ∈ `applied` / `waiting` (in-flight work or a higher pin goes first) / `in_flight` (the in-flight pick is this scope's own wave; `pin_applied_scope` stays NULL) / `skipped_blocked` / `skipped_held` (only streaming or rolled-back work left) / `needs_replan` / `not_in_plan` (orphaned) / `done` (auto-cleared this run). `NULL` on rows written before pins existed; `[]` when nothing is pinned. Recommendation order only — no gate reads it. |
 | migration_next_actions | pin_applied_scope | STRING | `job_08_conductor`; `migration.focus.resolve_with_pins` | NULLABLE | The pinned scope (`group_key`) that chose this recommendation; `NULL` when no pin applied (replan, a started wave, a converted wave's finish steps, or no actionable pin — precedence in `focus.resolve_with_pins`). |
-| migration_next_actions_by_scope | as_of | TIMESTAMP | `job_08_conductor`; `migration.focus.build_scoped_rows` / `append_scoped_rows` | ALWAYS | Append-only batch timestamp, equal to the same run's `migration_next_actions.as_of`; readers take the rows with the latest `as_of` (one batch). Batches older than 7 days are pruned best-effort (never the latest). |
+| migration_next_actions_by_scope | as_of | TIMESTAMP | `job_08_conductor`; `migration.focus.build_scoped_rows` / `append_scoped_rows` | ALWAYS | Match the current estate `as_of`, publication ID and plan together. Superseded batches older than seven days may be pruned; this policy never applies to operation receipts. |
+| migration_next_actions_by_scope | snapshot_id | STRING | `08_conductor` | ALWAYS | Exact estate publication ID. No independently latest scope fallback. |
+| migration_next_actions_by_scope | disposition | STRING | `focus.resolve_scoped_steps` | ALWAYS | Same domain as the estate, decided for this scope alone. |
+| migration_next_actions_by_scope | evidence_complete | BOOLEAN | `08_conductor` | ALWAYS | Require true on both the estate and matching scope before using advice. |
+| migration_next_actions_by_scope | remaining_reasons | STRING | `08_conductor` | ALWAYS | JSON array of this scope's independent remaining obligations. |
+| migration_next_actions_by_scope | plan_finished | BOOLEAN | `08_conductor` | ALWAYS | All this scope's planned waves finished; held and unplanned members remain separate. |
 | migration_next_actions_by_scope | plan_run_id | STRING | `job_08_conductor`; `migration.focus.build_scoped_rows` (conductor row builders) | NULLABLE | Same meaning as `migration_next_actions.plan_run_id`, computed for this scope by the unchanged `resolve_next_step` over the scope's own waves; commands are pinned to the wave (`build_exact_command(pin_wave=True)`). |
 | migration_next_actions_by_scope | estate_total_schemas | INT | `job_08_conductor`; `migration.focus.build_scoped_rows` (conductor row builders) | NULLABLE | Same meaning as `migration_next_actions.estate_total_schemas`, computed for this scope by the unchanged `resolve_next_step` over the scope's own waves; commands are pinned to the wave (`build_exact_command(pin_wave=True)`). In this table it is the SCOPE's own rollup (summed from the scope's `wave_status` rows), not the estate's. |
 | migration_next_actions_by_scope | estate_pct_migrated | DOUBLE | `job_08_conductor`; `migration.focus.build_scoped_rows` (conductor row builders) | NULLABLE | Same meaning as `migration_next_actions.estate_pct_migrated`, computed for this scope by the unchanged `resolve_next_step` over the scope's own waves; commands are pinned to the wave (`build_exact_command(pin_wave=True)`). In this table it is the SCOPE's own rollup (summed from the scope's `wave_status` rows), not the estate's. |
@@ -436,7 +542,7 @@ can never produce).
 | migration_next_actions_by_scope | scope_key | STRING | `job_08_conductor`; `migration.focus.build_scoped_rows` / `append_scoped_rows` | ALWAYS | The scope (`group_key`: a `catalog.schema`, or a catalog under `wave_grain=catalog`) this row recommends for. One row per scope per batch. |
 | migration_next_actions_by_scope | scope_status | STRING | `job_08_conductor`; `migration.focus.build_scoped_rows` / `append_scoped_rows` | ALWAYS | `ACTIVE` (a happy-path step is owed: `next_step_kind`), `DONE` (every wave `DONE`), `HELD_ELSEWHERE` (only streaming work left while streaming is excluded), `ROLLED_BACK` (a rolled-back wave needs a fresh readiness check), `NEEDS_REPLAN` (eligible tables not in the plan, or no wave yet), `BLOCKED`. A scope whose step reads `done` but still has streaming / rolled-back / unplanned work is never `DONE`. |
 | migration_next_actions_by_scope | wave_index | INT | `job_08_conductor`; `migration.focus.build_scoped_rows` / `append_scoped_rows` | NULLABLE | 1-based position of `next_wave_id` among the scope's happy-path waves (`wave_order`, streaming excluded unless opted in); `NULL` when no wave is selected. |
-| migration_next_actions_by_scope | wave_count | INT | `job_08_conductor`; `migration.focus.build_scoped_rows` / `append_scoped_rows` | ALWAYS | The scope's happy-path waves (streaming excluded unless opted in). |
+| migration_next_actions_by_scope | wave_count | INT | `job_08_conductor`; `migration.focus.build_scoped_rows` / `append_scoped_rows` | ALWAYS | Waves on the scope's path. Streaming opt-out does not remove validation, recovery or restart duties. |
 | migration_next_actions_by_scope | held_streaming_waves | INT | `job_08_conductor`; `migration.focus.build_scoped_rows` / `append_scoped_rows` | ALWAYS | The scope's not-done streaming waves when streaming is excluded (handled in the Streaming workstream). |
 | migration_next_actions_by_scope | rolled_back_waves | INT | `job_08_conductor`; `migration.focus.build_scoped_rows` / `append_scoped_rows` | ALWAYS | The scope's waves with a rolled-back member (`wave_status.rolled_back > 0`). |
 | migration_next_actions_by_scope | held_review_tables | INT | `job_08_conductor`; `migration.focus.build_scoped_rows` / `append_scoped_rows` | ALWAYS | Tables of the scope held out of the plan as `NEEDS_REVIEW` (e.g. path-based access). |
@@ -471,17 +577,17 @@ can never produce).
 | migration_actions | remediation_api | STRING | `job_00_profiler`, `job_03b_compaction_scan`; `migration.actions.merge_action_rows` | NULLABLE | Generator-owned API/CLI/manual instruction. |
 | migration_actions | owner | STRING | `job_00_profiler`, `job_03b_compaction_scan`; `migration.actions.merge_action_rows` | NULLABLE | Generator-owned attribution; distinct from operator-owned `assignee`. |
 | migration_actions | assignee | STRING | `job_00_profiler`, `job_03b_compaction_scan`; `migration.actions.assign_actions_from_owner_map` | NULLABLE | Operator-owned routing written in a separate pass and preserved by regeneration. |
-| migration_actions | status | STRING | `job_00_profiler`, `job_03b_compaction_scan` on insert/obsolete; `job_04_convert` on convert-success obsolete; `job_03c_freeze`, `job_05b_unfreeze_verify`, `job_08_reshare`, `job_08b_enable_compat`, `job_08c_enable_optimization` (`RETIRE_MAINTENANCE_JOB` → `DONE` on verified retirement); the installer's `revoke_convert` (notebook, CLI, or the app's **Hand back**: the installer hand-back `RESTORE_OWNERSHIP` → `DONE` after its `REVOKE` succeeds, `migration.provision.handback_done_sql`); `job_07_post_convert_cleanup` reopens that hand-back (`DONE`/`OBSOLETE` → `OPEN`, `handback_reopen_sql`) while its installer ledger row is `HANDBACK_READY`, so a schema granted again after a hand-back is offered again; `merge_action_rows`, `mark_obsolete`, `set_action_progress` | ALWAYS | Operator-owned lifecycle (`OPEN`, `IN_PROGRESS`, `DONE`, `OBSOLETE`, `DEFERRED`). `mark_obsolete` intentionally overrides ownership to retire cleared signals. **`DEFERRED`** is operator-set via `08_reshare` / `08b_enable_compat` `finish_action=defer` (with a non-blank `defer_reason`, `confirm_execute=true`; `resolution = deferred: <reason>`) and returned to `OPEN` by `finish_action=reopen`; only `actions.DEFERRABLE_KINDS` (`RESHARE_D2D`, `ENABLE_COMPAT`) may hold it (`actions.finish_transition`). It never holds a wave — every `wave_action_status` / `wave_status` `open_*` count reads only `OPEN`/`IN_PROGRESS`, and `wave_action_status.deferred_post_convert` counts it for display — while `migration_runbook` still lists it. Obsolete detection still retires it (`read_open_action_keys` / `mark_obsolete` cover `DEFERRED`), and a MATCHed regeneration (`merge_action_rows`) preserves it like any operator-owned status. **Orphaned-bracket self-heal:** a paired freeze/stop bracket (`FREEZE_COMPACTION`/`STOP_STREAM`/`STOP_WRITER_JOB` + partner) that was never executed (no `FROZEN` `freeze_ledger` target) on a table that has reached a migrated `state` is flipped to `OBSOLETE` — the PRE half via generator suppression + `obsolete_keys`, the never-run POST half via `actions.bracket_keys_to_obsolete` (keyed off `executor.frozen_target_ids`). Done at convert-success (`04`) and on every scan (`00`/`03b`), so a fully-converted wave leaves `AWAITING_ACTIONS`. A genuinely-frozen bracket is preserved (owned by `05b`); the convert permission pair (`LEASE_OWNERSHIP` / `RESTORE_OWNERSHIP`) is never touched. **Deleted-job bracket closure:** an executed `03c_freeze` (`confirm_execute=true`) flips both halves of a TABLE-scoped freeze/stop bracket whose `target_kind = JOB` target the Jobs API proves deleted (typed not-found only, `executor.probe_job_existence`; a permission/transient error keeps it `OPEN`) to `OBSOLETE` via `mark_obsolete` (`actions.deleted_job_bracket_keys`), after writing a `SKIP_DELETED_JOB` audit row; a genuinely-frozen bracket is left to `05b`. |
-| migration_actions | resolution | STRING | `job_03c_freeze`, `job_05b_unfreeze_verify`, `job_08_reshare`, `job_08b_enable_compat`; `migration.actions.set_action_progress` and `migration.verifier.resolve_action` | NULLABLE | Operator/executor-owned; never refreshed by generator MERGE. |
+| migration_actions | status | STRING | `job_00_profiler`, `job_03b_compaction_scan` on insert/obsolete; `job_04_convert` on convert-success obsolete; `job_03c_freeze`, `job_05b_unfreeze_verify`, `job_08_reshare`, `job_08b_enable_compat`, `job_08c_enable_optimization` (`RETIRE_MAINTENANCE_JOB` → `DONE` on verified retirement); `job_07_post_convert_cleanup` reopens ready installer hand-backs (`handback_reopen_sql`) and closes uniquely matched, in-scope revoked ones (`reconcile_handback_actions_sql`). The installer never writes actions. `merge_action_rows`, `mark_obsolete`, `set_action_progress` | ALWAYS | Operator-owned lifecycle (`OPEN`, `IN_PROGRESS`, `DONE`, `OBSOLETE`, `DEFERRED`). `mark_obsolete` intentionally overrides ownership to retire cleared signals. **`DEFERRED`** is operator-set via `08_reshare` / `08b_enable_compat` `finish_action=defer` (with a non-blank `defer_reason`, `confirm_execute=true`; `resolution = deferred: <reason>`) and returned to `OPEN` by `finish_action=reopen`; only `actions.DEFERRABLE_KINDS` (`RESHARE_D2D`, `ENABLE_COMPAT`) may hold it (`actions.finish_transition`). It never holds a wave — every `wave_action_status` / `wave_status` `open_*` count reads only `OPEN`/`IN_PROGRESS`, and `wave_action_status.deferred_post_convert` counts it for display — while `migration_runbook` still lists it. Obsolete detection still retires it (`read_open_action_keys` / `mark_obsolete` cover `DEFERRED`), and a MATCHed regeneration (`merge_action_rows`) preserves it like any operator-owned status. **Orphaned-bracket self-heal:** a paired freeze/stop bracket (`FREEZE_COMPACTION`/`STOP_STREAM`/`STOP_WRITER_JOB` + partner) that was never executed (no `FROZEN` `freeze_ledger` target) on a table that has reached a migrated `state` is flipped to `OBSOLETE` — the PRE half via generator suppression + `obsolete_keys`, the never-run POST half via `actions.bracket_keys_to_obsolete` (keyed off `executor.frozen_target_ids`). Done at convert-success (`04`) and on every scan (`00`/`03b`), so a fully-converted wave leaves `AWAITING_ACTIONS`. A genuinely-frozen bracket is preserved (owned by `05b`); the convert permission pair (`LEASE_OWNERSHIP` / `RESTORE_OWNERSHIP`) is never touched. **Deleted-job bracket closure:** an executed `03c_freeze` (`confirm_execute=true`) flips both halves of a TABLE-scoped freeze/stop bracket whose `target_kind = JOB` target the Jobs API proves deleted (typed not-found only, `executor.probe_job_existence`; a permission/transient error keeps it `OPEN`) to `OBSOLETE` via `mark_obsolete` (`actions.deleted_job_bracket_keys`), after writing a `SKIP_DELETED_JOB` audit row; a genuinely-frozen bracket is left to `05b`. |
+| migration_actions | resolution | STRING | `job_03c_freeze`, `job_05b_unfreeze_verify`, `job_07_post_convert_cleanup`, `job_08_reshare`, `job_08b_enable_compat`; `migration.actions.set_action_progress`, `migration.verifier.resolve_action`, `migration.provision.reconcile_handback_actions_sql` | NULLABLE | Operator/executor-owned; never refreshed by generator MERGE. |
 | migration_actions | evidence | STRING | `job_03c_freeze`, `job_05b_unfreeze_verify`, `job_08_reshare`, `job_08b_enable_compat`; `migration.actions.set_action_progress` | NULLABLE | Operator/executor-owned persisted proof or dry-run statement. |
 | migration_actions | confidence | STRING | `job_00_profiler`, `job_03b_compaction_scan`; action generator | NULLABLE | Generator-owned signal confidence. |
 | migration_actions | source | STRING | `job_00_profiler`, `job_03b_compaction_scan`; action generator; executor-emitted rows from `05b_unfreeze_verify` / `08c_enable_optimization` | NULLABLE | Producing stage label; not runbook `source_kind`. `RETIRE_MAINTENANCE_JOB` rows raised by `08c` carry `source = 08c_enable_optimization`. `e2e_m5_fixture` = labelled M5 live-proof fixture rows (dev-only writer: `backend/.e2e/e2e_journey.py`, via the `migration.journey_oracle` SQL builders). They are inserted OPEN post-convert `RESHARE_D2D` / `ENABLE_COMPAT` rows on a real converted table, retired to `OBSOLETE` after the proof. |
 | migration_actions | plan_run_id | STRING | `job_00_profiler`, `job_03b_compaction_scan`; `migration.actions.actions_from_manifest_row` from `wave_plan` lookup | NULLABLE | Generator-owned; actions generated before planning can remain unpinned until refreshed. |
 | migration_actions | wave_id | STRING | `job_00_profiler`, `job_03b_compaction_scan`; `migration.actions.actions_from_manifest_row` from `wave_plan` lookup | NULLABLE | Generator-owned wave pin when available. |
 | migration_actions | detected_at | TIMESTAMP | `job_00_profiler`, `job_03b_compaction_scan`; `migration.actions.actions_from_manifest_row` | ALWAYS | Generator-owned detection timestamp for production-generated rows. |
-| migration_actions | updated_at | TIMESTAMP | `job_00_profiler`, `job_03b_compaction_scan`, `job_03c_freeze`, `job_05b_unfreeze_verify`, `job_08_reshare`, `job_08b_enable_compat`; `merge_action_rows`, `mark_obsolete`, `assign_actions_from_owner_map`, `set_action_progress` | ALWAYS | Updated by both generator and operator paths; semantics depend on last writer. |
-| migration_actions | completed_at | TIMESTAMP | `job_03c_freeze`, `job_05b_unfreeze_verify`, `job_08_reshare`, `job_08b_enable_compat`; `migration.actions.set_action_progress` | NULLABLE | Operator-owned; set when status becomes done. |
-| migration_actions | completed_by | STRING | `job_03c_freeze`, `job_05b_unfreeze_verify`, `job_08_reshare`, `job_08b_enable_compat`; `migration.actions.set_action_progress`; the installer's hand-back (`handback_done_sql`) | NULLABLE | Operator-owned actor. |
+| migration_actions | updated_at | TIMESTAMP | `job_00_profiler`, `job_03b_compaction_scan`, `job_03c_freeze`, `job_05b_unfreeze_verify`, `job_07_post_convert_cleanup`, `job_08_reshare`, `job_08b_enable_compat`; `merge_action_rows`, `mark_obsolete`, `assign_actions_from_owner_map`, `set_action_progress`, `handback_reopen_sql`, `reconcile_handback_actions_sql` | ALWAYS | Updated by both generator and operator paths; semantics depend on last writer. |
+| migration_actions | completed_at | TIMESTAMP | `job_03c_freeze`, `job_05b_unfreeze_verify`, `job_07_post_convert_cleanup`, `job_08_reshare`, `job_08b_enable_compat`; `migration.actions.set_action_progress`, `reconcile_handback_actions_sql` | NULLABLE | Operator-owned; for installer hand-back this is the time `07` reconciled the action, not `ownership_ledger.revoked_at`. |
+| migration_actions | completed_by | STRING | `job_03c_freeze`, `job_05b_unfreeze_verify`, `job_07_post_convert_cleanup`, `job_08_reshare`, `job_08b_enable_compat`; `migration.actions.set_action_progress`, `reconcile_handback_actions_sql` | NULLABLE | Operator-owned actor. For installer hand-back, the `07` operator who reconciled the action, not necessarily the installer who revoked the grant. |
 | migration_actions | notes | STRING | `job_00_profiler`, `job_03b_compaction_scan`; `migration.actions.build_action_row` on insert; later manual/operator updates outside generator MERGE | NULLABLE | Although builders can seed notes, regeneration does not refresh them because notes are operator-owned. |
 | compaction_sources | full_name | STRING | `job_00_profiler`, `job_03b_compaction_scan`; `migration.compaction.compaction_source_rows` | ALWAYS | One row per attributed actor per table. |
 | compaction_sources | catalog | STRING | `job_00_profiler`, `job_03b_compaction_scan`; `migration.compaction.compaction_source_rows` | ALWAYS | Table catalog. |
@@ -499,16 +605,17 @@ can never produce).
 | compaction_sources | scanned_at | TIMESTAMP | `job_00_profiler`, `job_03b_compaction_scan`; `migration.compaction.compaction_source_rows` | ALWAYS | History scan time. |
 | compaction_sources | notes | STRING | `job_00_profiler`, `job_03b_compaction_scan`; `migration.compaction.compaction_source_rows` | NULLABLE | Table summary caveat copied to actor rows. |
 | compaction_sources | next_scheduled_run_at | TIMESTAMP | `job_00_profiler`; `migration.compaction.compaction_source_rows` | NULLABLE | Next scheduled fire for a `JOB` actor (profiler, best-effort via Jobs API); NULL for PO/manual/continuous/unreadable. Feeds `freeze_plan_by_scope.next_scheduled_run_at`. Auto-evolves (added via `ALTER TABLE ADD COLUMNS`); older rows backfill NULL. |
-| writer_sources | full_name | STRING | `job_00_profiler`; `migration.writers.writer_source_rows` | ALWAYS | One row per classified WRITE-lineage writer per table (mirrors `compaction_sources`). Written by `migration.writers` via `00_profiler` (created/auto-evolved by `ensure_writer_sources_table`). Population: delete-then-append per in-scope `full_name`, degrades honestly — a failed/empty WRITE-lineage read leaves prior rows untouched and stamps `writer_attribution_unavailable` rather than recording "no writers". A JOB lineage edge whose job the Jobs API proves deleted (typed not-found only, `executor.probe_job_existence` → `writers.exclude_deleted_job_writers`) is **not** written, so it raises no `STOP_WRITER_JOB` / `RESTART_WRITER_JOB` (an open pair goes `OBSOLETE` on regeneration) and the table's `writer_notes` gains `writer_job_deleted`; a permission/transient probe error keeps the row. Readers: the Milestone B writer-stop coverage gate and the Milestone D app cockpit. |
+| writer_sources | full_name | STRING | `job_00_profiler`; `migration.writers.writer_source_rows` | ALWAYS | One row per classified WRITE-lineage writer per table. A successful empty classification replaces prior detail and can publish `producer_writer=OK:…` with `writer_attribution_unavailable`. A failed read or partial classification preserves prior detail without certifying it. Only local Jobs writers can be excluded by a same-table maintenance ID or typed Jobs not-found (`writer_job_deleted`); permission or transient errors do not count. |
 | writer_sources | catalog | STRING | `job_00_profiler`; `migration.writers.writer_source_rows` | ALWAYS | Table catalog. |
 | writer_sources | schema | STRING | `job_00_profiler`; `migration.writers.writer_source_rows` | ALWAYS | Table schema. |
-| writer_sources | entity_type | STRING | `job_00_profiler`; `migration.writers.writer_source_rows` | NULLABLE | Raw lineage `entity_type` of the writing entity (`JOB`, `PIPELINE`, `NOTEBOOK`, `QUERY`, external, ...). |
+| writer_sources | entity_type | STRING | `job_00_profiler`; `migration.writers.writer_source_rows` | NULLABLE | Raw lineage `entity_type` except for the derived `SQL_STATEMENT` marker. This `USER`-class write requires direct access, a statement ID, a valid workspace, NULL entity type/ID/run ID and a present, complete entity metadata struct with all fields NULL. `entity_id` stays NULL. It is not proof of a human or an idle writer. Missing evidence cannot certify an unknown write. |
 | writer_sources | entity_id | STRING | `job_00_profiler`; `migration.writers.writer_source_rows` | NULLABLE | Lineage `entity_id` of the writer (e.g. job id); null when lineage omits it. |
 | writer_sources | writer_class | STRING | `job_00_profiler`; `migration.writers.classify_writers` | ALWAYS | Taxonomy class: `STREAMING`, `COMPACTION_PO`, `SCHEDULED_JOB`, `EVENT_JOB`, `NOTEBOOK`, `USER`, or `EXTERNAL`. Unplaceable rows are dropped (surfaced as a degrade note, not a row). |
 | writer_sources | confidence | STRING | `job_00_profiler`; `migration.writers.classify_writers` | ALWAYS | Attribution confidence (`high`/`medium`/`low`); a `JOB` is `low` until the Milestone C schedule pass (`migration.job_schedule`) resolves `trigger_type` from the Jobs API (when readable). |
 | writer_sources | scanned_at | TIMESTAMP | `job_00_profiler`; writer-attribution pass | ALWAYS | WRITE-lineage scan time for this row. |
 | writer_sources | notes | STRING | `job_00_profiler`; `migration.writers.writer_source_rows` | NULLABLE | Per-row caveat; null when the row is a clean classification. |
 | writer_sources | next_scheduled_run_at | TIMESTAMP | `job_00_profiler`; `migration.writers.writer_source_rows` | NULLABLE | Next scheduled fire for a `SCHEDULED_JOB` writer (best-effort via Jobs API); NULL for `EVENT_JOB`/ad-hoc/unresolved/continuous. Auto-evolves (added via `ALTER TABLE ADD COLUMNS`); older rows backfill NULL. Feeds `freeze_plan_by_scope.next_scheduled_run_at`. |
+| writer_sources | actor_workspace_id | STRING | `job_00_profiler`; `migration.writers.classify_writers` | NULLABLE | WRITE lineage `workspace_id`, not the discovering workspace. Required for attributed scheduled/event jobs. Legacy NULL is not local. |
 | freeze_ledger | ledger_key | STRING | `job_03c_freeze`; `migration.executor.ledger_key` / `merge_ledger_rows` | ALWAYS | Deterministic immutable operation identity. |
 | freeze_ledger | action_key | STRING | `job_03c_freeze`; `freeze_op_for_action` | ALWAYS | PRE_CONVERT action satisfied by this operation. |
 | freeze_ledger | action_id | STRING | `job_03c_freeze`; `freeze_op_for_action` | ALWAYS | Source action UUID; immutable. |
@@ -520,23 +627,40 @@ can never produce).
 | freeze_ledger | full_name | STRING | `job_03c_freeze`; `freeze_op_for_action` | NULLABLE | Null for schema-scoped PO operations. |
 | freeze_ledger | target_kind | STRING | `job_03c_freeze`; `freeze_op_for_action` | ALWAYS | `JOB`, `PIPELINE`, or `NONE`. |
 | freeze_ledger | target_id | STRING | `job_03c_freeze`; `freeze_op_for_action` | NULLABLE | Null for schema PO operation. |
-| freeze_ledger | prior_pause_status | STRING | `job_03c_freeze`; `read_job_pause_status` | NULLABLE | Captured for job pause/stream-stop operations; exact-restore input. |
-| freeze_ledger | prior_po_enabled | BOOLEAN | `job_03c_freeze`; schema PO probe | NULLABLE | Captured for PO disable; null means unknown and prevents blanket re-enable. |
-| freeze_ledger | prior_run_id | STRING | `job_03c_freeze`; `active_run_id` | NULLABLE | Active run evidence for job stop paths. |
-| freeze_ledger | trigger_type | STRING | `job_03c_freeze`; `migration.executor.pipeline_state` caller | NULLABLE | Misnomer: production stores the pipeline **state**, not a scheduled/continuous trigger type. |
+| freeze_ledger | prior_pause_status | STRING | `job_03c_freeze`; `migration.workload_platform.snapshot` | NULLABLE | `UNPAUSED` if any launch block was unpaused, `PAUSED` if all were paused, NULL for no blocks. Use `original_json` for individual settings. |
+| freeze_ledger | prior_po_enabled | BOOLEAN | `job_03c_freeze`; schema PO probe | NULLABLE | Effective schema PO; the original explicit or inherited setting is in the snapshot. Unknown PO cannot authorize a change. |
+| freeze_ledger | prior_run_id | STRING | `job_03c_freeze`; `migration.workload_platform.snapshot` | NULLABLE | Only populated for a single active run/update. NULL does not prove idleness; inspect the complete `active_run_ids` in `original_json`. |
+| freeze_ledger | trigger_type | STRING | `job_03c_freeze`; `migration.workload_platform.snapshot` | NULLABLE | Job launch blocks (`SCHEDULE`, `TRIGGER`, `CONTINUOUS`, combined with `+` where supported) or `UNSCHEDULED`; for pipelines, prior `IDLE` or `RUNNING` state. |
 | freeze_ledger | checkpoint_location | STRING | NOTHING | UNPOPULATED | Declared evidence-only field, but no production path passes a value to `build_ledger_row`; always null unless manually/test seeded. |
 | freeze_ledger | freeze_run_id | STRING | `job_03c_freeze`; `build_ledger_row` | ALWAYS | Freeze-stage run UUID. |
-| freeze_ledger | plan_run_id | STRING | `job_03c_freeze`; copied from action | NULLABLE | Null if source action lacked plan pin. |
-| freeze_ledger | wave_id | STRING | `job_03c_freeze`; copied from action | NULLABLE | Null if source action lacked wave pin. |
+| freeze_ledger | plan_run_id | STRING | `job_03c_freeze`; selected plan | NULLABLE | NULL for a schema-only selector. Preserve through restore. |
+| freeze_ledger | wave_id | STRING | `job_03c_freeze`; selected wave | NULLABLE | NULL for a schema-only selector. A schema-only freeze is not a current wave pin for conversion. |
 | freeze_ledger | dry_run | BOOLEAN | `job_03c_freeze`; `build_ledger_row` | ALWAYS | True means `PLANNED` preview and does not satisfy convert coverage. |
-| freeze_ledger | status | STRING | `job_03c_freeze` via `merge_ledger_rows`; `job_05b_unfreeze_verify` via `mark_unfrozen`; `job_06_rollback` via `mark_rolled_back` | ALWAYS | `PLANNED`, `FROZEN`, `UNFROZEN`, `FAILED`, or `ROLLED_BACK` (`job_06_rollback` stamps `ROLLED_BACK` via `mark_rolled_back` on a **verified** exact-restore — RB-M4; the row then drops out of the runbook/freeze work-queue and a later `05b` skips it). |
-| freeze_ledger | frozen_at | TIMESTAMP | `job_03c_freeze`; `build_ledger_row` | NULLABLE | Set only for applied `FROZEN` rows. |
-| freeze_ledger | frozen_by | STRING | `job_03c_freeze`; `build_ledger_row` | NULLABLE | Operator for applied freeze. |
-| freeze_ledger | unfrozen_at | TIMESTAMP | `job_05b_unfreeze_verify`; `migration.executor.mark_unfrozen` | NULLABLE | Set only after successful restore/no-op satisfaction. |
-| freeze_ledger | unfrozen_by | STRING | `job_05b_unfreeze_verify`; `mark_unfrozen` | NULLABLE | Restore operator. |
-| freeze_ledger | evidence | STRING | `job_03c_freeze`, `job_05b_unfreeze_verify`; ledger builder/update | NULLABLE | Exact dry-run freeze statement or platform evidence; restore can append evidence. |
+| freeze_ledger | status | STRING | `migration.executor` ledger writers | ALWAYS | `PLANNED`, `FREEZE_PENDING`, `FROZEN`, `RESTORE_PENDING`, `UNFROZEN`, `FAILED`, or `ROLLED_BACK`. Pending means inspect and verify, never replay. Only verified non-preview `FROZEN` rows can count for coverage. `ROLLED_BACK` denotes verified exact restoration; a later `05b` skips it. |
+| freeze_ledger | frozen_at | TIMESTAMP | `migration.workload_recovery` | NULLABLE | Freeze completion timestamp. Retained through restore; not a substitute for `verified_at`. |
+| freeze_ledger | frozen_by | STRING | `migration.workload_recovery` | NULLABLE | Operator at freeze verification. |
+| freeze_ledger | unfrozen_at | TIMESTAMP | `migration.workload_recovery` | NULLABLE | Completion time of a verified forward or exact restore, including verified no-op. |
+| freeze_ledger | unfrozen_by | STRING | `migration.workload_recovery` | NULLABLE | Operator at restore verification. |
+| freeze_ledger | evidence | STRING | `migration.workload_recovery` | NULLABLE | JSON for new rows: `ledger_key`, SDK `workspace_id`, `origin` decision/basis/digest, `freeze_job_run_id` and `statement`; restore adds policy, retirement decision, `restore_job_run_id`, boundary and per-table `conversion_cycles`, and updates the statement. Not a replay command. |
 | freeze_ledger | notes | STRING | `job_03c_freeze`; `build_ledger_row` | NULLABLE | Freeze error/caveat text. |
-| freeze_ledger | updated_at | TIMESTAMP | `job_03c_freeze`; `merge_ledger_rows`; `job_05b_unfreeze_verify` / `mark_unfrozen` | ALWAYS | Last ledger lifecycle write. Read by `job_05b_unfreeze_verify`, which restores **forward-only** from it (`prefer_po`; RB-M3 moved exact restore to rollback). `06_rollback` also reads `freeze_ledger` (`FROZEN|UNFROZEN`, non-dry-run) when `restore_prior_state=true` to restore the pre-migration steady state after `UNSET MANAGED` (exact restore; RB-M1). It reads prior-state to restore, then (RB-M4) stamps each **verified** row `ROLLED_BACK` via `mark_rolled_back` and obsoletes the paired freeze/unfreeze actions, so a rolled-back EXTERNAL table shows no stale freeze ops and a later `05b` skips it. |
+| freeze_ledger | updated_at | TIMESTAMP | `03c`, `05b`, `06`; `migration.executor` | ALWAYS | Last ledger write, not a lease expiry or verification time. `05b` restores forward (`prefer_po`); `06` alone restores exactly after verified rollback. |
+| freeze_ledger | resource_key | STRING | `migration.executor.publish_ledger_rows` | NULLABLE | Physical resource shared by logical obligations. Does not replace `ledger_key`. |
+| freeze_ledger | operation_id | STRING | `migration.executor.publish_ledger_rows` | NULLABLE | Original freeze owner for this cycle. Legacy NULL cannot establish coverage. |
+| freeze_ledger | original_json | STRING | `migration.executor.publish_ledger_rows` | NULLABLE | First real pre-effect snapshot shared across the resource. Previews and verification retries cannot replace it. |
+| freeze_ledger | verified_at | TIMESTAMP | `migration.executor.publish_ledger_rows` | NULLABLE | Freeze verification time, not the API acknowledgement. Never backfill from `frozen_at`. |
+| freeze_ledger | restore_operation_id | STRING | `migration.executor.publish_ledger_rows` | NULLABLE | Restore owner, distinct from the original freeze owner. |
+| freeze_ledger | restore_started_at | TIMESTAMP | `migration.executor.publish_ledger_rows` | NULLABLE | Restore intent time; not restart proof. |
+| freeze_ledger | restart_id | STRING | `migration.executor.publish_ledger_rows` | NULLABLE | Run or update identifier for correlation, insufficient by itself to prove a restart. |
+| freeze_ledger | restore_verified_at | TIMESTAMP | `migration.executor.publish_ledger_rows` | NULLABLE | Positive restore verification time. NULL while pending. |
+| migration_resource_claims | resource_key | STRING | `migration.resource_claims` | ALWAYS | JSON array of workspace, resource kind and ID, or PO, catalog and schema. The permanent `__REGISTRAR__` row serializes first registration. |
+| migration_resource_claims | operation_id | STRING | `ResourceStore` | NULLABLE | Freeze owner. NULL only on the registrar. No time-based expiry. |
+| migration_resource_claims | ledger_keys | ARRAY&lt;STRING&gt; | `ResourceStore` | ALWAYS | Sorted distinct logical obligations for this operation. Empty only on the registrar. |
+| migration_resource_claims | status | STRING | `ResourceStore` | ALWAYS | `REGISTRAR`, `FREEZE_PENDING`, `FROZEN`, `RESTORE_PENDING`, `UNFROZEN` or `ROLLED_BACK`. Never substitute for ledger or live evidence. |
+| migration_resource_claims | restore_operation_id | STRING | `ResourceStore` | NULLABLE | Owner of the restore, once claimed. |
+| migration_resource_claims | revision | BIGINT | `ResourceStore` | ALWAYS | Conditional-write generation. Concurrent writers must recheck ownership. |
+| migration_resource_claims | pins | ARRAY&lt;STRUCT&lt;token:STRING,write_id:STRING&gt;&gt; | `ResourceStore` | ALWAYS | Dependent operations holding a freeze. Nonempty pins prevent restore. |
+| migration_resource_claims | write_id | STRING | `ResourceStore` | NULLABLE | Unique write nonce checked on readback. NULL on the registrar. |
+| migration_resource_claims | restore_from | STRING | `ResourceStore` | NULLABLE | Restore origin: `FROZEN` or, for rollback following forward restoration, `UNFROZEN`. |
 | migration_scope | scope | STRING | the installer (`migration.provision.scope_merge_sql`) | ALWAYS | `catalog.schema` or `catalog.*`, lower-cased; the MERGE key. |
 | migration_scope | scope_kind | STRING | the installer | ALWAYS | `SCHEMA` or `CATALOG`. |
 | migration_scope | added_by | STRING | the installer | ALWAYS | Who first added the scope; kept on re-add. |
@@ -549,33 +673,33 @@ can never produce).
 | ownership_ledger | ledger_key | STRING | `job_03d_lease_ownership`; `migration.ownership.grant_ledger_key` / `merge_ownership_ledger_rows`; the installer (`migration.provision.ledger_key`) | ALWAYS | `GRANT\|<full_name>\|<securable_type> <securable_name>\|<privilege>\|<grantee>` (one row per table per privilege), legacy `OWNERSHIP\|<full_name>`, or `INSTALL\|<securable_type> <securable_name>\|<privilege>\|<grantee>` (the installer's schema/catalog convert rights; never revoked by `07`, handed back with `revoke_convert`); immutable identity (MERGE key). |
 | ownership_ledger | action_key | STRING | `job_03d_lease_ownership` | NULLABLE | The `LEASE_OWNERSHIP` action satisfied by this op. |
 | ownership_ledger | action_id | STRING | `job_03d_lease_ownership` | NULLABLE | Source action UUID; immutable. |
-| ownership_ledger | op_kind | STRING | `job_03d_lease_ownership` | ALWAYS | `GRANT` (Authorize), or `LEASE` (legacy ownership lease; the restore reuses the same row). |
+| ownership_ledger | op_kind | STRING | `job_03d_lease_ownership`; installer | ALWAYS | `GRANT` (Authorize or installer), or `LEASE` (legacy, manual review only). |
 | ownership_ledger | scope | STRING | `job_03d_lease_ownership`; the installer | ALWAYS | `TABLE`: the table the grant is for. `SCHEMA` / `CATALOG`: an installer `INSTALL\|…` row (`table_name` and `full_name` are `NULL`; `schema` is `NULL` for `CATALOG`). |
-| ownership_ledger | catalog | STRING | `job_03d_lease_ownership` | ALWAYS | Catalog scope. |
-| ownership_ledger | schema | STRING | `job_03d_lease_ownership` | ALWAYS | Schema scope. |
-| ownership_ledger | table_name | STRING | `job_03d_lease_ownership` | ALWAYS | Table name. |
-| ownership_ledger | full_name | STRING | `job_03d_lease_ownership` | ALWAYS | `catalog.schema.table`. |
-| ownership_ledger | prior_owner | STRING | legacy lease rows only | NULLABLE | Legacy exact-restore input; never overwritten once captured (IDENTITY column). `NULL` on `GRANT` rows. |
+| ownership_ledger | catalog | STRING | `job_03d_lease_ownership`; installer | ALWAYS | Catalog scope. |
+| ownership_ledger | schema | STRING | `job_03d_lease_ownership`; installer | NULLABLE | Schema name; NULL for installer catalog grants. |
+| ownership_ledger | table_name | STRING | `job_03d_lease_ownership` | NULLABLE | Table name; NULL on installer grants. |
+| ownership_ledger | full_name | STRING | `job_03d_lease_ownership` | NULLABLE | `catalog.schema.table`; NULL on installer grants. |
+| ownership_ledger | prior_owner | STRING | legacy lease rows only | NULLABLE | Historical evidence, not permission to transfer ownership. Legacy leases lack an immutable UC table ID. `NULL` on `GRANT` rows. |
 | ownership_ledger | new_owner | STRING | legacy lease rows only | NULLABLE | Legacy lease target group. `NULL` on `GRANT` rows. |
-| ownership_ledger | dry_run | BOOLEAN | `job_03d_lease_ownership` | ALWAYS | True = `PLANNED` preview (nothing run). A dry-run never overwrites a real `GRANTED` row. |
-| ownership_ledger | status | STRING | `job_03d_lease_ownership`; `job_07_post_convert_cleanup` (`mark_revoked` / legacy `mark_restored`; marks installer rows `HANDBACK_READY`); the installer (`revoke_convert` / `uninstall`) | ALWAYS | `PLANNED`, `GRANTED`, `REVOKED`, or `FAILED`; legacy `LEASED` / `RESTORED`. Installer rows: `GRANTED` → `HANDBACK_READY` (every table in the schema is `CLEANED` or `ROLLED_BACK`) → `REVOKED`. |
-| ownership_ledger | leased_at | TIMESTAMP | legacy lease rows only | NULLABLE | Legacy lease time. |
-| ownership_ledger | leased_by | STRING | `job_03d_lease_ownership` | NULLABLE | Operator who ran Authorize (or the legacy lease). |
-| ownership_ledger | restored_at | TIMESTAMP | `job_07_post_convert_cleanup` / `mark_restored` | NULLABLE | Legacy restore time. |
-| ownership_ledger | restored_by | STRING | `job_07_post_convert_cleanup` / `mark_revoked` / `mark_restored` | NULLABLE | Operator who revoked (or restored). |
+| ownership_ledger | dry_run | BOOLEAN | `job_03d_lease_ownership`; installer | ALWAYS | True = `PLANNED` preview (nothing run). A dry-run never overwrites a real `GRANTED` row. Installer rows are false. |
+| ownership_ledger | status | STRING | `job_03d_lease_ownership`; `job_07_post_convert_cleanup` (`mark_revoked`; marks installer rows `HANDBACK_READY`); the installer (`revoke_convert` / `uninstall`) | ALWAYS | `PLANNED`, `GRANTED`, `REVOKED`, or `FAILED`; historical `LEASED` / `RESTORED`. `07` leaves outstanding leases and their actions open, recording `RESTORE_OWNERSHIP/SKIPPED` on confirmed review. Installer `MANAGE`: `GRANTED` → `HANDBACK_READY` only for a complete, nonempty terminal scope inside the cleanup budget. Recheck before `REVOKED`; readiness is not authority. |
+| ownership_ledger | leased_at | TIMESTAMP | legacy lease rows; installer | NULLABLE | Legacy lease time or installer record time. |
+| ownership_ledger | leased_by | STRING | `job_03d_lease_ownership`; installer | NULLABLE | Authorize, installer or legacy lease operator. |
+| ownership_ledger | restored_at | TIMESTAMP | historical lease records only | NULLABLE | Legacy restore time. |
+| ownership_ledger | restored_by | STRING | `job_07_post_convert_cleanup` / `mark_revoked`; installer; historical lease records | NULLABLE | Operator who revoked (or historically restored). |
 | ownership_ledger | plan_run_id | STRING | `job_03d_lease_ownership` | NULLABLE | Copied from the source action pin. |
 | ownership_ledger | wave_id | STRING | `job_03d_lease_ownership` | NULLABLE | Copied from the source action pin. |
-| ownership_ledger | evidence | STRING | `job_03d_lease_ownership`; `job_07_post_convert_cleanup` | NULLABLE | The exact statement, plus on execute `ran` / `already held — not run` and `verified=<bool>`. |
-| ownership_ledger | notes | STRING | `job_03d_lease_ownership` | NULLABLE | Error text, or `prior state unreadable (…); not revoked at cleanup`. |
-| ownership_ledger | updated_at | TIMESTAMP | `job_03d_lease_ownership`; `job_07_post_convert_cleanup` | ALWAYS | Last lifecycle write. |
-| ownership_ledger | securable_type | STRING | `job_03d_lease_ownership` | NULLABLE | `GRANT` rows: `TABLE`, `SCHEMA` or `CATALOG`. |
-| ownership_ledger | securable_name | STRING | `job_03d_lease_ownership` | NULLABLE | `GRANT` rows: the securable the privilege is on. |
-| ownership_ledger | privilege | STRING | `job_03d_lease_ownership` | NULLABLE | `GRANT` rows: `USE CATALOG`, `USE SCHEMA`, `MANAGE`, `SELECT` or `MODIFY`. |
+| ownership_ledger | evidence | STRING | `job_03d_lease_ownership`; `job_07_post_convert_cleanup`; installer | NULLABLE | Authorize statement and execution/verification result; installer JSON records `front_door` and `plan_id`. |
+| ownership_ledger | notes | STRING | `job_03d_lease_ownership`; installer | NULLABLE | Error or prior-state warning, or installer hand-back guidance. |
+| ownership_ledger | updated_at | TIMESTAMP | `job_03d_lease_ownership`; `job_07_post_convert_cleanup`; installer | ALWAYS | Last lifecycle write. |
+| ownership_ledger | securable_type | STRING | `job_03d_lease_ownership`; installer | NULLABLE | `GRANT` rows: `TABLE`, `SCHEMA` or `CATALOG`. |
+| ownership_ledger | securable_name | STRING | `job_03d_lease_ownership`; installer | NULLABLE | `GRANT` rows: the securable the privilege is on. |
+| ownership_ledger | privilege | STRING | `job_03d_lease_ownership`; installer | NULLABLE | `GRANT` rows: `USE CATALOG`, `USE SCHEMA`, `MANAGE`, `SELECT` or `MODIFY`. |
 | ownership_ledger | grantee | STRING | `job_03d_lease_ownership`; the installer | NULLABLE | `GRANT` rows: the convert identity (the jobs' identity, or `grantee_group`, on installer rows). |
-| ownership_ledger | prior_held | BOOLEAN | `job_03d_lease_ownership` via `SHOW GRANTS` | NULLABLE | True = held directly before Authorize ran (the `GRANT` is skipped); `NULL` = that read failed. Never revoked. |
-| ownership_ledger | added | BOOLEAN | `job_03d_lease_ownership`; `migration.ownership.grant_outcome` | NULLABLE | True only when Authorize provably added the privilege (including a shared grant another table's row records it adding). The only rows `job_07_post_convert_cleanup` revokes (`ownership.revoke_plan`, once every table that recorded the grant is `CLEANED` / `ROLLED_BACK`). |
-| ownership_ledger | granted_at | TIMESTAMP | `job_03d_lease_ownership` | NULLABLE | When the `GRANT` ran; `NULL` when skipped as already held. |
-| ownership_ledger | revoked_at | TIMESTAMP | `job_07_post_convert_cleanup` / `mark_revoked` | NULLABLE | Set after a revoke verified with `SHOW GRANTS`. |
+| ownership_ledger | prior_held | BOOLEAN | `job_03d_lease_ownership`; installer | NULLABLE | True = held directly before the grant; `NULL` = unknown. Neither permits revocation. |
+| ownership_ledger | added | BOOLEAN | `job_03d_lease_ownership`; `migration.ownership.grant_outcome`; installer | NULLABLE | Proof the tool added the privilege. `07` revokes only real Authorize grants with `added=true`, `prior_held=false` and complete, unclaimed `CLEANED` / `ROLLED_BACK` dependencies in scope, including tables without their own grant row. Installer grants have a separate human hand-back. |
+| ownership_ledger | granted_at | TIMESTAMP | `job_03d_lease_ownership`; installer | NULLABLE | Authorize grant time (`NULL` if skipped). Installer record time even for an already-held grant; not proof of addition. |
+| ownership_ledger | revoked_at | TIMESTAMP | `job_07_post_convert_cleanup` / `mark_revoked`; installer | NULLABLE | Set after a verified Authorize revoke (`SHOW GRANTS`) or successful audited installer revoke. |
 | convert_authority | authority_key | STRING | `migration.authority.authority_key` / `merge_authority_rows` | ALWAYS | Deterministic `AUTHORITY\|<full_name>\|<actor>` (MERGE key). One row per table per identity; every writer upserts the latest verdict. |
 | convert_authority | full_name | STRING | `migration.authority.refresh_authority` (writers: `job_00_profiler`, `job_03_dry_run`, `job_08_conductor`, `job_11e_bulk_cockpit`) | ALWAYS | `catalog.schema.table`. |
 | convert_authority | catalog | STRING | `refresh_authority` | ALWAYS | Catalog part of `full_name`. |
@@ -600,25 +724,25 @@ can never produce).
 | convert_authority | wave_id | STRING | `refresh_authority` | NULLABLE | The wave the evaluating stage was pinned to, when it had one. |
 | convert_authority | job_run_id | STRING | `refresh_authority` | NULLABLE | Jobs run id of the writer, when known. |
 | convert_authority | evaluated_at | TIMESTAMP | `refresh_authority` | ALWAYS | When the facts were read. The convert gate re-reads live, so a stale row never converts a table. |
-| wave_gate_evaluation | evaluation_id | STRING | `job_04_select_waves`, `job_04_convert`, `job_08_campaign_gate`; `migration.gate_eval.build_gate_eval_row` / `try_append_gate_eval_rows` | ALWAYS | UUID per append-only gate evaluation. |
-| wave_gate_evaluation | evaluated_at | TIMESTAMP | `job_04_select_waves`, `job_04_convert`, `job_08_campaign_gate`; gate row builder | ALWAYS | Gate evaluation time. |
-| wave_gate_evaluation | gate_kind | STRING | `job_04_select_waves`, `job_04_convert`, `job_08_campaign_gate`; `migration.gate_eval.build_gate_eval_row` | ALWAYS | One of six declared gate kinds. The two freeze-bracket kinds (`COMPACTION_COVERAGE`, `STREAM_STOP_COVERAGE`) are **also** written advisorily by `job_03_dry_run` and `job_03c_freeze` (via `migration.coverage`, distinguished by `source`); the ownership-bracket kind (`OWNERSHIP_COVERAGE`, name kept) is the fail-closed convert permission gate written by `job_04_convert` (`authority.build_gate_row`: every table still to convert `AUTHORIZED` in `convert_authority`); the writer-stop kind `WRITER_STOP_COVERAGE` is the fail-closed writer-stop coverage gate from `writer_stop_coverage_gap`, written by `job_04_convert` and advisorily by `03_dry_run`/`03c_freeze`, surfaced via `wave_gate_latest` for the app Convert Gate + MCP `coverageOf`. `job_04_convert` remains the authoritative, fail-closed writer. All use the same pure gap functions + byte-identical reason formatters; advisory and authoritative rows agree by construction. |
-| wave_gate_evaluation | plan_run_id | STRING | `job_04_select_waves`, `job_04_convert`, `job_08_campaign_gate`; `migration.gate_eval.build_gate_eval_row` | NULLABLE | Null for selector/schema-level evaluations without a resolved plan. |
-| wave_gate_evaluation | wave_id | STRING | `job_04_select_waves`, `job_04_convert`, `job_08_campaign_gate`; `migration.gate_eval.build_gate_eval_row` | NULLABLE | Null for schema/selector-level verdicts. |
-| wave_gate_evaluation | group_key | STRING | `job_04_select_waves`, `job_04_convert`, `job_08_campaign_gate`; `migration.gate_eval.build_gate_eval_row` | NULLABLE | `catalog.schema` scope where applicable. |
+| wave_gate_evaluation | evaluation_id | STRING | All gate writers via `migration.gate_eval.build_gate_eval_row` / `try_append_gate_eval_rows` | ALWAYS | UUID per append-only gate evaluation. |
+| wave_gate_evaluation | evaluated_at | TIMESTAMP | All gate writers via `migration.gate_eval` | ALWAYS | Gate evaluation time. |
+| wave_gate_evaluation | gate_kind | STRING | `03_dry_run`, `03c_freeze`, `04_convert`, `04_select_waves`, `08_campaign_gate` | ALWAYS | `COMPACTION_COVERAGE`, `STREAM_STOP_COVERAGE`, `WRITER_STOP_COVERAGE` (previews and execution), `OWNERSHIP_COVERAGE` (live convert permission), `WAVE_TARGET_RESOLUTION` or `CAMPAIGN_GO_NOGO`. |
+| wave_gate_evaluation | plan_run_id | STRING | All gate writers via `migration.gate_eval` | NULLABLE | Null for selector/schema-level evaluations without a resolved plan. |
+| wave_gate_evaluation | wave_id | STRING | All gate writers via `migration.gate_eval` | NULLABLE | Null for schema/selector-level verdicts. |
+| wave_gate_evaluation | group_key | STRING | All gate writers via `migration.gate_eval` | NULLABLE | Plan grouping key where applicable. |
 | wave_gate_evaluation | catalog | STRING | `job_04_select_waves`, `job_04_convert`, `job_08_campaign_gate`; `migration.gate_eval.build_gate_eval_row` | NULLABLE | Scope provenance. |
 | wave_gate_evaluation | schema | STRING | `job_04_select_waves`, `job_04_convert`, `job_08_campaign_gate`; `migration.gate_eval.build_gate_eval_row` | NULLABLE | Scope provenance. |
-| wave_gate_evaluation | verdict | STRING | `job_04_select_waves`, `job_04_convert`, `job_08_campaign_gate`; `migration.gate_eval.build_gate_eval_row` and report formatters | ALWAYS | Short token (`GO`, `NO-GO`, `PASS`, `FAIL`, `RESOLVED`, `EMPTY`). |
-| wave_gate_evaluation | passed | BOOLEAN | `job_04_select_waves`, `job_04_convert`, `job_08_campaign_gate`; `migration.gate_eval.build_gate_eval_row` | ALWAYS | Machine boolean; use with verdict because some success tokens are not `PASS`. |
-| wave_gate_evaluation | reason | STRING | `job_04_select_waves`, `job_04_convert`, `job_08_campaign_gate`; `migration.gate_eval.compaction_gap_report`, `stream_gap_report`, `wave_target_report`, campaign caller | ALWAYS | Intended byte-identical printed reason. |
-| wave_gate_evaluation | item_count | INT | `job_04_select_waves`, `job_04_convert`, `job_08_campaign_gate`; `migration.gate_eval.build_gate_eval_row` | ALWAYS | Gap/resolved-wave count; campaign uses zero. |
-| wave_gate_evaluation | detail | STRING | `job_04_select_waves`, `job_04_convert`, `job_08_campaign_gate`; JSON serialization and `migration.gate_eval.build_gate_eval_row` | NULLABLE | Display-only JSON; typed counts remain separate. |
+| wave_gate_evaluation | verdict | STRING | All gate writers via `migration.gate_eval` | ALWAYS | Short token (`GO`, `NO-GO`, `PASS`, `FAIL`, `UNKNOWN`, `RESOLVED`, `EMPTY`). |
+| wave_gate_evaluation | passed | BOOLEAN | All gate writers via `migration.gate_eval` | ALWAYS | For coverage, true only on `PASS`. Both `FAIL` and `UNKNOWN` are false. |
+| wave_gate_evaluation | reason | STRING | All gate writers via `migration.gate_eval` | ALWAYS | Decision explanation, including known gaps, unavailable evidence or unattributed-stream cautions. |
+| wave_gate_evaluation | item_count | INT | All gate writers via `migration.gate_eval` | NULLABLE | Gap count when known, resolved-wave count for selectors, zero for campaign. NULL for `UNKNOWN` and for a known coverage gap with incomplete evidence. |
+| wave_gate_evaluation | detail | STRING | All gate writers via `migration.gate_eval` | NULLABLE | Display-only JSON. Known gaps can be listed even when the total is unavailable. `WAVE_TARGET_RESOLUTION` includes the selector and actionable wave targets with `plan_run_id`, `wave_id`, `scope_digest`; never use it as a review or run receipt. |
 | wave_gate_evaluation | selector | STRING | `job_04_select_waves`; wave-target evaluation | NULLABLE | Selector text only for relevant gate. |
 | wave_gate_evaluation | include_streaming | BOOLEAN | `job_04_select_waves`, `job_08_campaign_gate`; gate context | NULLABLE | Selector/campaign context. |
-| wave_gate_evaluation | source | STRING | `job_04_select_waves`, `job_04_convert`, `job_08_campaign_gate`, `job_03_dry_run`, `job_03c_freeze`; `migration.gate_eval.build_gate_eval_row` | ALWAYS | Producing stage label, the writer's own token: `04_select_waves`, `04_convert`, `08_campaign_gate`, and (for the two freeze-bracket coverage gates only) `03_dry_run` / `03c_freeze`. The app **must** show it: an advisory PASS is "held as of N ago, per 03c_freeze", never a bare "held". |
-| wave_gate_evaluation | operator | STRING | `job_04_select_waves`, `job_04_convert`, `job_11_bulk_convert` (via the fanned-out `04`), `job_08_campaign_gate`; `migration.gate_eval.build_gate_eval_row` | NULLABLE | Best-effort current user. |
-| wave_gate_evaluation | job_run_id | STRING | `job_04_select_waves`, `job_04_convert`, `job_08_campaign_gate`; `migration.gate_eval.build_gate_eval_row` | NULLABLE | Best-effort Jobs run provenance. |
-| wave_gate_evaluation | notes | STRING | `job_04_select_waves`, `job_04_convert`, `job_08_campaign_gate`; `migration.gate_eval.build_gate_eval_row` | NULLABLE | Free-form degraded-read or caller note. |
+| wave_gate_evaluation | source | STRING | All gate writers via `migration.gate_eval` | ALWAYS | `03_dry_run` / `03c_freeze` (previews), `04_convert` (execution, including bulk), `04_select_waves` or `08_campaign_gate:decide`. |
+| wave_gate_evaluation | operator | STRING | All gate writers via `migration.gate_eval` | NULLABLE | Operator attribution where supplied. |
+| wave_gate_evaluation | job_run_id | STRING | All gate writers via `migration.gate_eval` | NULLABLE | Best-effort Jobs run provenance. |
+| wave_gate_evaluation | notes | STRING | All gate writers via `migration.gate_eval` | NULLABLE | Degraded-read or caller note. A legacy degraded coverage `PASS` is not verified. |
 | migration_control_config | catalog | STRING | `job_00_profiler`; `migration.bootstrap.write_control_config` | ALWAYS | Effective control catalog stored in the single-row overwrite handshake. |
 | migration_control_config | schema | STRING | `job_00_profiler`; `write_control_config` | ALWAYS | Effective control schema. |
 | migration_control_config | warehouse_id | STRING | `job_00_profiler`; `write_control_config` | NULLABLE | Optional warehouse id supplied by widget/config. |
@@ -639,9 +763,9 @@ can never produce).
 | profiler_run_ledger | started_at | TIMESTAMP | `job_00_profiler`; run start | ALWAYS | Run start time. |
 | profiler_run_ledger | finished_at | TIMESTAMP | `job_00_profiler`; run end | ALWAYS | Run end time. |
 | profiler_run_ledger | notes | STRING | `job_00_profiler` | NULLABLE | Free-text coverage caveats (e.g. degraded reads). |
-| stage_run_ledger | ledger_id | STRING | `job_04_convert`, `job_10_campaign` (`08_campaign_gate:decide`); `migration.stage_ledger.build_stage_run_row` | ALWAYS | uuid4 hex; one row per stage job RUN. Append-only. Distinct from `audit_log` (per-table transitions): this records that a run LAUNCHED even when it did no work. |
+| stage_run_ledger | ledger_id | STRING | `job_04_convert`, `job_10_campaign` (`08_campaign_gate:decide`); `migration.stage_ledger.build_stage_run_row` | ALWAYS | uuid4 hex. Append-only, best effort. `04` writes per wave reaching the summary. A crash, early refusal or empty fan-out can leave no row; absence proves neither launch nor outcome. |
 | stage_run_ledger | stage | STRING | `job_04_convert`, `job_10_campaign`; `migration.stage_ledger` | ALWAYS | Which job produced the row: `CONVERT` \| `BULK_CONVERT` \| `CAMPAIGN`. |
-| stage_run_ledger | status | STRING | same | ALWAYS | Terminal status: `SUCCESS` \| `FAILED`. Convert = FAILED when any `SET MANAGED` failed (row is written BEFORE the fail-loud raise). |
+| stage_run_ledger | status | STRING | same | ALWAYS | Summary: `SUCCESS` \| `FAILED`. `04` reports FAILED for a required refusal or failed/unverified command, even when every target was skipped. Distinct from the Jobs run status. |
 | stage_run_ledger | job_id | STRING | `job_04_convert` (`job_id` widget) | NULLABLE | Databricks job id; null off-job (campaign row currently leaves this null, deep link uses `job_run_id`). |
 | stage_run_ledger | job_run_id | STRING | `job_04_convert` (`job_run_id` widget / context), `job_10_campaign` (`_job_run_id`) | NULLABLE | Databricks job **run** id; the app builds a `<host>/jobs/runs/<job_run_id>` deep link (`jobRunUrl`). Null off-job. |
 | stage_run_ledger | plan_run_id | STRING | `job_04_convert` (selector), `job_10_campaign` (`wave_status`) | NULLABLE | Plan generation this run targeted; null when unknown (e.g. campaign with no plan yet). |
@@ -649,11 +773,11 @@ can never produce).
 | stage_run_ledger | selector | STRING | `job_04_convert` (`wave_plan.group_key`), `job_10_campaign` (`target_schema`) | NULLABLE | Human-readable scope (`catalog.schema`); the seeder's scoped reset keys on this. |
 | stage_run_ledger | workspace_id | STRING | `migration.run_ledger.resolve_workspace_id` | NULLABLE | Workspace the run executed in; null when neither the bundle var nor a runtime probe resolves (serverless). |
 | stage_run_ledger | principal | STRING | `current_user()` | NULLABLE | The `run_as` identity; null when the probe fails. |
-| stage_run_ledger | tables_targeted | INT | `job_04_convert` (`len(targets)`) | ALWAYS | Tables selected for work this run (`ELIGIBLE` + `DRY_RUN_OK`/`CONVERTING` in the wave). 0 for prep-only campaign rows. |
+| stage_run_ledger | tables_targeted | INT | `job_04_convert` (`len(targets)`) | ALWAYS | Selected targets including pre-flight skips. Only eligible, unclaimed `DRY_RUN_OK` rows may start; a claim refusal can precede the ledger write. 0 for prep-only campaign rows. |
 | stage_run_ledger | tables_converted | INT | `job_04_convert` | ALWAYS | Tables that completed `SET MANAGED` this run. 0 for campaign (never converts). |
-| stage_run_ledger | tables_failed | INT | `job_04_convert` | ALWAYS | Tables whose `SET MANAGED` failed (→ BLOCKED) this run. |
-| stage_run_ledger | tables_skipped | INT | `job_04_convert` | ALWAYS | Tables that failed pre-flight re-assert (→ BLOCKED) this run. |
-| stage_run_ledger | tables_reconciled | INT | `job_04_convert` | ALWAYS | Tables already MANAGED out-of-band, advanced to CONVERTED without `SET MANAGED`. |
+| stage_run_ledger | tables_failed | INT | `job_04_convert` | ALWAYS | Failed or unverified `SET MANAGED` calls. These retain ownership in `CONVERTING` for inspection. |
+| stage_run_ledger | tables_skipped | INT | `job_04_convert` | ALWAYS | Tables refused at pre-flight or by a worker before dispatch (→ BLOCKED) this run. |
+| stage_run_ledger | tables_reconciled | INT | `job_04_convert` | ALWAYS | Historical count; new rows write zero. Finding an already-MANAGED target stops the wave without synthetic conversion success. |
 | stage_run_ledger | no_op | BOOLEAN | `migration.stage_ledger.derive_no_op` (convert) / explicit `False` (campaign) | ALWAYS | True when the run touched NOTHING (converted+failed+skipped+reconciled == 0), the idempotent re-run the audit feed omits. Campaign rows are explicitly `False` (they always do prep work). |
 | stage_run_ledger | started_at | TIMESTAMP | run start | ALWAYS | Run start time. |
 | stage_run_ledger | finished_at | TIMESTAMP | run end | ALWAYS | Run end time. |
@@ -677,6 +801,8 @@ can never produce).
 | streaming_plan | confidence | STRING | `job_00_profiler`; streaming planner | ALWAYS | Signal confidence. |
 | streaming_plan | updated_at | TIMESTAMP | `job_00_profiler`; streaming batch/late-lineage writers | ALWAYS | Relation refresh time. |
 | streaming_plan | next_scheduled_run_at | TIMESTAMP | `job_00_profiler`; streaming planner | NULLABLE | Scheduled fire for a triggered stream job; NULL for continuous/DLT. Stays NULL today — streams render "continuous" in `freeze_plan_by_scope` (always classified DOWNTIME_UNTIL_UNFREEZE regardless). Auto-evolves (added via `ALTER TABLE ADD COLUMNS`); older rows backfill NULL. |
+| streaming_plan | entity_type | STRING | `job_00_profiler`; `migration.streaming` | NULLABLE | Raw lineage namespace. A history operation or numeric ID alone cannot establish a JOB or pipeline. |
+| streaming_plan | actor_workspace_id | STRING | `job_00_profiler`; `migration.streaming` | NULLABLE | Lineage `workspace_id`, mandatory for attributed streams. NULL for legacy or unattributed evidence is not local. |
 | consumer_runtime_plan | full_name | STRING | `job_00_profiler`; consumer-runtime detail writer | ALWAYS | One row per resolved lineage/compute bridge. |
 | consumer_runtime_plan | role | STRING | `job_00_profiler`; consumer-runtime resolver SQL | ALWAYS | `WRITE` or `READ` relative to table. |
 | consumer_runtime_plan | entity_id | STRING | `job_00_profiler`; lineage resolver SQL | ALWAYS | JOB entity id for production rows. |
@@ -702,7 +828,7 @@ can never produce).
 | path_access_locations | matched_path | STRING | `job_01_source_scan`; `find_path_literals` / `attribute_to_table` | ALWAYS | Exact storage-path literal matched under table location. |
 | path_access_locations | confidence | STRING | `job_01_source_scan`; `attribute_to_table` | ALWAYS | Currently `high` for retained location-prefix matches. |
 | path_access_locations | updated_at | TIMESTAMP | `job_01_source_scan`; inline writer | ALWAYS | Full-rebuild scan timestamp. |
-| validation_results | full_name | STRING | `job_05_validate`; inline result writer using `migration.validate` status functions | ALWAYS | One row per validation check per processed table. |
+| validation_results | full_name | STRING | `job_05_validate`; `migration.check_publication` | ALWAYS | One cached row per validation check per processed table. |
 | validation_results | catalog | STRING | `job_05_validate`; validation writer | ALWAYS | Table catalog. |
 | validation_results | schema | STRING | `job_05_validate`; validation writer | ALWAYS | Table schema. |
 | validation_results | check_num | INT | `job_05_validate`; validation check assembly | ALWAYS | Stable display order within current job code. |
@@ -711,7 +837,7 @@ can never produce).
 | validation_results | detail | STRING | `job_05_validate`; status functions | ALWAYS | Human result detail. |
 | validation_results | overall_state | STRING | `job_05_validate`; `migration.validate.finalize_validation` | ALWAYS | Repeated table outcome (`VALIDATED` or `CONVERTED`) on each check row. |
 | validation_results | validated_at | TIMESTAMP | `job_05_validate`; validation writer | ALWAYS | Per-table check-batch timestamp. |
-| dry_run_results | full_name | STRING | `job_03_dry_run`; inline `all_check_rows` writer using `migration.eligibility` checks | ALWAYS | One row per dry-run check per processed table. |
+| dry_run_results | full_name | STRING | `job_03_dry_run`; `migration.check_publication` | ALWAYS | One cached row per dry-run check per processed table. |
 | dry_run_results | catalog | STRING | `job_03_dry_run`; inline writer | ALWAYS | Table catalog. |
 | dry_run_results | schema | STRING | `job_03_dry_run`; inline writer | ALWAYS | Table schema. |
 | dry_run_results | size_band | STRING | `job_03_dry_run`; copied from manifest | NULLABLE | Unknown size remains null. |
@@ -767,11 +893,11 @@ can never produce).
 | wave_status | open_retire | BIGINT | SQL view: `COALESCE(wave_action_status.open_retire, 0)` | ALWAYS | See `wave_action_status.open_retire`. |
 | wave_status | open_restore_ownership | BIGINT | SQL view: `COALESCE(wave_action_status.open_restore_ownership, 0)` | ALWAYS | See `wave_action_status.open_restore_ownership`. |
 | wave_status | open_post_convert_holding | BIGINT | SQL view: `COALESCE(wave_action_status.open_post_convert_holding, 0)` | ALWAYS | Drives the conductor's unfreeze / re-share / Compat routing (`conductor.post_convert_step`). A row missing this column falls back to `open_post_convert`. |
-| wave_status | deferred_post_convert | BIGINT | SQL view: `COALESCE(wave_action_status.deferred_post_convert, 0)` | ALWAYS | See `wave_action_status.deferred_post_convert`. **Display-only**: never read by the `wave_state` CASE or the conductor. |
+| wave_status | deferred_post_convert | BIGINT | SQL view: `COALESCE(wave_action_status.deferred_post_convert, 0)` | ALWAYS | Count of deferrals. Cross-check against valid deferred actions; not a `wave_state` hold or a waiver of restart work. |
 | wave_status | po_declined_tables | BIGINT | SQL view: `COUNT_IF(active AND table_manifest.optimize_po_declined = true)` | ALWAYS | Display-only ("optimized · PO declined on N"). Never read by the `wave_state` CASE or the conductor. |
 | wave_status | fully_migrated | BOOLEAN | SQL view: `total_tables > 0 AND total_tables = validated + cleaned + converted_external` | ALWAYS | Bulk readiness treats it as validated (`parallelism.batch_readiness`, `bulkBatches.pure.ts`), because a finished-but-not-yet-optimized wave reads `AWAITING_ACTIONS`. |
 | wave_status | optimize_pending | BOOLEAN | SQL view: `fully_migrated AND` at least one active (non-`DROPPED`) member has `table_manifest.optimize_run_at IS NULL` | ALWAYS | Drives `STEP_OPTIMIZE`. Cleared per table by `table_manifest.optimize_run_at`, so a re-plan (new `plan_run_id`) does not re-offer it. An executed `08c` (`confirm_execute=true`) clears this flag in either mode: a PO pass (`enable_po_on_convert=true`) stamps every in-scope converted table with no FAILED PO/auto-liquid op, and a declined run (`enable_po_on_convert=false`) stamps the not-yet-stamped ones and records `optimize_po_declined`. A dry-run stamps nothing, and a FAILED table keeps it true. `06_rollback` clears the stamp, so a rolled-back and re-converted table reads `optimize_pending` again. |
-| wave_status | open_lease | BIGINT | SQL view: `COALESCE(lease_status.open_lease, 0)` — `COUNT_IF` over members still to convert (active, not in a migrated state) whose latest `convert_authority` row (`ROW_NUMBER` by `evaluated_at DESC` per `full_name`) is missing or not `AUTHORIZED`. **The `08_conductor` and `11e` edges then make it identity-exact**: `authority.refresh_waves` re-reads the verdicts for the convert `run_as` (`authority.authority_for`: live when the job runs as that identity, else its stored rows) and overwrites `open_lease` per wave with `authority.apply_authority_to_waves`. | ALWAYS | Count of the wave's tables still to convert that the convert identity is not yet proven able to `SET MANAGED` — exactly what the `04_convert` gate blocks. Drives the conductor's optional `STEP_LEASE` (Authorize, `job_03d_lease_ownership`) before convert, and feeds the **bulk** rollup: `parallelism.batch_readiness` sums per-wave `open_lease` into `batch_readiness.open_lease` (every member) and `batch_readiness.open_lease_to_convert` (only members that still have tables to convert), and `open_lease_to_convert > 0` makes `parallelism.next_bulk_step` recommend the `bulk_lease` step (freeze → lease → convert (or resume) → validate → unfreeze → re-share → Compat → optimize). The app and MCP read the same `convert_authority` rows. Fail-closed: a missing verdict counts. If the identity or the plan members cannot be read, the edges keep the view value. Zero when every table still to convert is `AUTHORIZED`. Companion `lease_total` (tables still to convert) is stamped in memory for the directive but is not a view column. |
+| wave_status | open_lease | BIGINT | SQL view: `COALESCE(lease_status.open_lease, 0)`; latest `convert_authority` by `evaluated_at DESC` per `full_name`. | ALWAYS | Members still to convert with missing or non-`AUTHORIZED` verdicts. `08` and `11e` refresh for the convert identity (live as that identity, otherwise stored evidence). `11e` requires agreement with the subsequent `bulk_decisions` read. The decision may propose `03d` Authorize; `04` rechecks live. `lease_total` is an in-memory count, not a view column. |
 | wave_status | authority_unevaluated | BIGINT | SQL view: `COALESCE(lease_status.authority_unevaluated, 0)` — `COUNT_IF` over members still to convert with no `convert_authority` row at all | ALWAYS | Tables nobody has checked yet (counted in `open_lease`, fail-closed). Display-only: never in `wave_state`, never a gate. A profiler run, a dry run, or the conductor fills them in. |
 | wave_status | ready_now_count | BIGINT | SQL view: `COUNT_IF(table_manifest.convert_window_ready = true)` | ALWAYS | Advisory; null/false both do not count. |
 | wave_status | readers_undecided | BIGINT | SQL view: `COALESCE(reader_status.readers_undecided, 0)` — `COUNT_IF` over active, not-yet-migrated members whose inlined `compat.reader_readiness_sql` CASE reads `UNDECIDED` | ALWAYS | Pre-convert external-reader warning: tables with external readers (`needs_compatibility_mode`) and no recorded decision (no `ENABLE_COMPAT` action `DONE`, and no `DEFERRED` open-APIs resolution). A missing action counts. Advisory and display-only: never in `wave_state`, never a hold; the dry run (Check 15), `04_convert`, the cockpits, the conductor directive, the app and MCP render it through `compat.preconvert_reader_warning`. |
@@ -831,10 +957,10 @@ can never produce).
 | wave_action_status | open_compat | BIGINT | SQL view: open/in-progress and `action_kind='ENABLE_COMPAT'` | ALWAYS | Phase is not additionally constrained. |
 | wave_action_status | open_optimize | BIGINT | SQL view: open/in-progress and `action_kind IN ('ENABLE_PREDICTIVE_OPTIMIZATION','ENABLE_AUTO_LIQUID')` | ALWAYS | Display only. Never holds a wave or routes the conductor: a dry-run `08c` MERGEs these OPEN and manual auto-liquid rows stay OPEN. Optimize routes off `wave_status.optimize_pending`. |
 | wave_action_status | open_retire | BIGINT | SQL view: open/in-progress and `action_kind='RETIRE_MAINTENANCE_JOB'` | ALWAYS | Advisory recommendation (runbook, Actions page). Never holds a wave. Closed `DONE` by an executed `08c` once the Jobs API shows the job deleted, every schedule/trigger paused, or no schedule/trigger (`executor.read_job_retire_state`); a read that cannot tell leaves it OPEN. |
-| wave_action_status | open_restore_ownership | BIGINT | SQL view: open/in-progress and `action_kind='RESTORE_OWNERSHIP'` | ALWAYS | Closed by `07_cleanup` after the 14-day window; never holds a wave. |
+| wave_action_status | open_restore_ownership | BIGINT | SQL view: open/in-progress and `action_kind='RESTORE_OWNERSHIP'` | ALWAYS | `07` closes verified Authorize revokes and reconciles installer hand-backs in scope. Legacy leases stay open. Never holds a wave. |
 | wave_action_status | open_post_convert_holding | BIGINT | SQL view: open/in-progress `POST_CONVERT` actions whose kind is NOT in `actions.POST_CONVERT_DEFERRED_KINDS` | ALWAYS | The post-convert work that holds a converted wave in `AWAITING_ACTIONS` (restart/restore, re-share, Compat). `open_post_convert` keeps the lumped total. |
 | wave_action_status | deferred_post_convert | BIGINT | SQL view: `COUNT_IF(status = 'DEFERRED' AND phase = 'POST_CONVERT')` | ALWAYS | Finish actions an operator set aside via `08`/`08b` `finish_action=defer` (only `RESHARE_D2D` / `ENABLE_COMPAT` can be `DEFERRED`). **Display-only**: excluded from every `open_*` count, so it never holds a wave or affects `wave_state`. |
-| freeze_ledger_open | ledger_key | STRING | SQL view: `freeze_ledger.ledger_key` | ALWAYS | Rows with status `PLANNED`, `FROZEN`, or `FAILED`. |
+| freeze_ledger_open | ledger_key | STRING | SQL view: `freeze_ledger.ledger_key` | ALWAYS | Rows with status `PLANNED`, `FREEZE_PENDING`, `FROZEN`, `RESTORE_PENDING` or `FAILED`. |
 | freeze_ledger_open | action_key | STRING | SQL view: `freeze_ledger.action_key` | ALWAYS | Pass-through. |
 | freeze_ledger_open | op_kind | STRING | SQL view: `freeze_ledger.op_kind` | ALWAYS | Pass-through. |
 | freeze_ledger_open | scope | STRING | SQL view: `freeze_ledger.scope` | ALWAYS | Pass-through. |
@@ -847,19 +973,27 @@ can never produce).
 | freeze_ledger_open | prior_pause_status | STRING | SQL view: `freeze_ledger.prior_pause_status` | NULLABLE | Applicable to job operations. |
 | freeze_ledger_open | prior_po_enabled | BOOLEAN | SQL view: `freeze_ledger.prior_po_enabled` | NULLABLE | Applicable to PO operation. |
 | freeze_ledger_open | prior_run_id | STRING | SQL view: `freeze_ledger.prior_run_id` | NULLABLE | Active-run evidence. |
-| freeze_ledger_open | trigger_type | STRING | SQL view: `freeze_ledger.trigger_type` | NULLABLE | Carries the pipeline-state misnomer. |
+| freeze_ledger_open | trigger_type | STRING | SQL view: `freeze_ledger.trigger_type` | NULLABLE | Job launch type(s) or prior pipeline state. |
 | freeze_ledger_open | checkpoint_location | STRING | SQL view: `freeze_ledger.checkpoint_location` | UNPOPULATED | Base production column has no writer. |
 | freeze_ledger_open | freeze_run_id | STRING | SQL view: `freeze_ledger.freeze_run_id` | ALWAYS | Pass-through. |
 | freeze_ledger_open | plan_run_id | STRING | SQL view: `freeze_ledger.plan_run_id` | NULLABLE | Pass-through. |
 | freeze_ledger_open | wave_id | STRING | SQL view: `freeze_ledger.wave_id` | NULLABLE | Pass-through. |
 | freeze_ledger_open | dry_run | BOOLEAN | SQL view: `freeze_ledger.dry_run` | ALWAYS | Distinguishes preview from real freeze. |
-| freeze_ledger_open | status | STRING | SQL view: `freeze_ledger.status`; three-status filter | ALWAYS | Failed rows remain visible; unfrozen rows are omitted. |
+| freeze_ledger_open | status | STRING | SQL view: `freeze_ledger.status` | ALWAYS | Failed and pending obligations remain visible. Unfrozen and rolled-back rows are omitted. |
 | freeze_ledger_open | frozen_at | TIMESTAMP | SQL view: `freeze_ledger.frozen_at` | NULLABLE | Null for planned/failed rows. |
 | freeze_ledger_open | frozen_by | STRING | SQL view: `freeze_ledger.frozen_by` | NULLABLE | Null for planned/failed rows. |
 | freeze_ledger_open | evidence | STRING | SQL view: `freeze_ledger.evidence` | NULLABLE | Pass-through. |
 | freeze_ledger_open | notes | STRING | SQL view: `freeze_ledger.notes` | NULLABLE | Pass-through. |
 | freeze_ledger_open | updated_at | TIMESTAMP | SQL view: `freeze_ledger.updated_at` | ALWAYS | Pass-through. View omits action_id, unfrozen_at, and unfrozen_by. |
-| wave_gate_latest | evaluation_id | STRING | SQL view: `wave_gate_evaluation.evaluation_id`; selected by row number | ALWAYS | Latest row per `(plan_run_id,wave_id,gate_kind)`. |
+| freeze_ledger_open | resource_key | STRING | SQL view: `freeze_ledger.resource_key` | NULLABLE | Physical identity. |
+| freeze_ledger_open | operation_id | STRING | SQL view: `freeze_ledger.operation_id` | NULLABLE | Freeze owner. |
+| freeze_ledger_open | original_json | STRING | SQL view: `freeze_ledger.original_json` | NULLABLE | Original snapshot. |
+| freeze_ledger_open | verified_at | TIMESTAMP | SQL view: `freeze_ledger.verified_at` | NULLABLE | Freeze verification time. |
+| freeze_ledger_open | restore_operation_id | STRING | SQL view: `freeze_ledger.restore_operation_id` | NULLABLE | Restore owner. |
+| freeze_ledger_open | restore_started_at | TIMESTAMP | SQL view: `freeze_ledger.restore_started_at` | NULLABLE | Restore intent time. |
+| freeze_ledger_open | restart_id | STRING | SQL view: `freeze_ledger.restart_id` | NULLABLE | Restart correlation ID. |
+| freeze_ledger_open | restore_verified_at | TIMESTAMP | SQL view: `freeze_ledger.restore_verified_at` | NULLABLE | Restore verification time. |
+| wave_gate_latest | evaluation_id | STRING | SQL view: `wave_gate_evaluation.evaluation_id`; selected by row number | ALWAYS | Latest row per `(plan_run_id,wave_id,gate_kind,source)`, not per Jobs run. |
 | wave_gate_latest | evaluated_at | TIMESTAMP | SQL view: `wave_gate_evaluation.evaluated_at` | ALWAYS | Primary latest-order field. |
 | wave_gate_latest | gate_kind | STRING | SQL view: `wave_gate_evaluation.gate_kind` | ALWAYS | Partition key. |
 | wave_gate_latest | plan_run_id | STRING | SQL view: `wave_gate_evaluation.plan_run_id` | NULLABLE | Null values form a partition. |
@@ -870,17 +1004,17 @@ can never produce).
 | wave_gate_latest | verdict | STRING | SQL view: `wave_gate_evaluation.verdict` | ALWAYS | Pass-through from latest evaluation. |
 | wave_gate_latest | passed | BOOLEAN | SQL view: `wave_gate_evaluation.passed` | ALWAYS | Pass-through. |
 | wave_gate_latest | reason | STRING | SQL view: `wave_gate_evaluation.reason` | ALWAYS | Pass-through. |
-| wave_gate_latest | item_count | INT | SQL view: `wave_gate_evaluation.item_count` | ALWAYS | Pass-through. |
+| wave_gate_latest | item_count | INT | SQL view: `wave_gate_evaluation.item_count` | NULLABLE | Pass-through; never coalesce an unavailable count to zero. |
 | wave_gate_latest | detail | STRING | SQL view: `wave_gate_evaluation.detail` | NULLABLE | Pass-through JSON. |
 | wave_gate_latest | selector | STRING | SQL view: `wave_gate_evaluation.selector` | NULLABLE | Pass-through. |
 | wave_gate_latest | include_streaming | BOOLEAN | SQL view: `wave_gate_evaluation.include_streaming` | NULLABLE | Pass-through. |
-| wave_gate_latest | source | STRING | SQL view: `wave_gate_evaluation.source` | ALWAYS | Pass-through. |
+| wave_gate_latest | source | STRING | SQL view: `wave_gate_evaluation.source` | ALWAYS | Partition key. Preview and execution rows coexist. See [coverage verdicts](#coverage-verdicts). |
 | wave_gate_latest | operator | STRING | SQL view: `wave_gate_evaluation.operator` | NULLABLE | Pass-through. |
 | wave_gate_latest | job_run_id | STRING | SQL view: `wave_gate_evaluation.job_run_id` | NULLABLE | Pass-through. |
 | wave_gate_latest | notes | STRING | SQL view: `wave_gate_evaluation.notes`; `ROW_NUMBER` ordered by evaluated_at/evaluation_id | NULLABLE | Tie-breaker is descending evaluation UUID after timestamp. |
-| migration_runbook | phase | STRING | SQL view: action `phase`; literal `PRE_CONVERT` for ledger/blocker branches | ALWAYS | SQL view emits action, freeze, and blocker rows. |
+| migration_runbook | phase | STRING | SQL view: action `phase` or derived phase | ALWAYS | Freeze ledger: `POST_CONVERT` for verified `FROZEN` and `RESTORE_PENDING`; `PRE_CONVERT` for previews and other inspection work. |
 | migration_runbook | phase_rank | INT | SQL view: CASE mapping PRE=0, CONVERT=1, POST=2, else 9 | ALWAYS | Sort key. |
-| migration_runbook | blocking | BOOLEAN | SQL view: action `blocking`; literal true for freeze/blocker branches | ALWAYS | Freeze rows are always marked blocking in this view. |
+| migration_runbook | blocking | BOOLEAN | SQL view: action `blocking` or derived flag | ALWAYS | PRE_CONVERT freeze rows are blocking; POST_CONVERT rows are not. This display flag is not a coverage check. |
 | migration_runbook | scope | STRING | SQL view: action/ledger `scope`; literal `TABLE` for blockers | ALWAYS | Blockers are table-scoped. |
 | migration_runbook | catalog | STRING | SQL view: action/ledger/manifest `catalog` | ALWAYS | Source-specific pass-through. |
 | migration_runbook | schema | STRING | SQL view: action/ledger/manifest `schema` | ALWAYS | Source-specific pass-through. |
@@ -888,7 +1022,7 @@ can never produce).
 | migration_runbook | source_kind | STRING | SQL view: literals `ACTION`, `FREEZE_LEDGER`, `BLOCKER`, or `PATH_REDIRECT` (one non-blocking `POST_CONVERT` row, `item_kind=PATH_REDIRECT_OPT_IN`, status `ACTIVE`, per table with an `ACTIVE` opt-in: restart path-based streams after the conversion; `runbook.REDIRECT_ROWS_PREDICATE`) | ALWAYS | No `RESTORE` distinction in SQL view; pure export uses the same `FREEZE_LEDGER` label for restore. |
 | migration_runbook | item_kind | STRING | SQL view: action_kind, op_kind, or exploded blocker code | ALWAYS | Meaning depends on `source_kind`. |
 | migration_runbook | title | STRING | SQL view: action title; freeze CONCAT; blocker CONCAT | ALWAYS | Human label. A `DEFERRED` `ENABLE_COMPAT` action whose `resolution` is `deferred: Readers use UC open APIs; Compatibility Mode not needed` (`compat.open_apis_resolution_sql`, case- and whitespace-insensitive) shows `Not needed: readers use UC open APIs` (`compat.OPEN_APIS_NOT_NEEDED_TITLE`) instead of its stored title. |
-| migration_runbook | statement | STRING | SQL view: action remediation coalesce; freeze CASE; blocker remediation CASE | ALWAYS | Rows with null statement are filtered. SQL freeze CLI text is abbreviated. |
+| migration_runbook | statement | STRING | SQL view: action remediation coalesce; freeze CASE; blocker remediation CASE | ALWAYS | Freeze statements apply to previews only. Real obligations carry restore or inspection guidance, never permission to repeat a call. `LEGACY_FROZEN` and `UNKNOWN` are display labels, not stored ledger statuses. |
 | migration_runbook | status | STRING | SQL view: action/ledger status; literal `BLOCKED` for blockers | ALWAYS | Mixed status vocabularies by source. The action branch lists `actions.RUNBOOK_ACTION_STATUSES` (`OPEN`, `IN_PROGRESS`, `DEFERRED`), so a deferred re-share/Compat row still appears with `status = 'DEFERRED'`. The `09_cockpit` `export_runbook` and the e2e N3 parity check read the same statuses. |
 | migration_runbook | plan_run_id | STRING | SQL view: action/ledger plan_run_id; `CAST(NULL AS STRING)` for blockers | NULLABLE | **BLOCKER rows are hardcoded null**, even if the table is in a current wave. |
 | migration_runbook | wave_id | STRING | SQL view: action/ledger wave_id; `CAST(NULL AS STRING)` for blockers | NULLABLE | **BLOCKER rows are hardcoded null**, even if the table is in a current wave. |
@@ -936,10 +1070,156 @@ can never produce).
 | external_reader_readiness | action_status | STRING | SQL view: the action's `status` | NULLABLE | `OPEN` \| `IN_PROGRESS` \| `DONE` \| `DEFERRED`. |
 | external_reader_readiness | resolution | STRING | SQL view: the action's `resolution` | NULLABLE | The `08b` defer reason (`deferred: <reason>`) when set. |
 
+### Operation receipts
+
+`operation_receipts` is a Delta table created by bootstrap with `delta.appendOnly=true`
+and `delta.isolationLevel=Serializable`. **Retain alongside `audit_log`; no automatic
+deletion or expiry.** A deterministic insert-only MERGE followed by exact readback
+makes the same publication idempotent. A different fact for an existing ID is a
+conflict, never an update. Only the receipt write may be retried, not the operation.
+This history is separate from the mutable `validation_results` cache, best-effort
+`stage_run_ledger`, workload claims and Jobs state.
+
+| Object | Column | Type | Writer | Population | Meaning |
+|---|---|---|---|---|---|
+| operation_receipts | receipt_id | STRING | `operation_receipts` | ALWAYS | SHA-256 of attempt identity, stage, kind, child key, target key and check number in that order. |
+| operation_receipts | workspace_id | STRING | Jobs | ALWAYS | Workspace ID, not the actor's name. |
+| operation_receipts | job_id | STRING | Jobs | ALWAYS | Bound parent job ID. |
+| operation_receipts | job_run_id | STRING | Jobs | ALWAYS | Parent run, not the loop iteration. |
+| operation_receipts | repair_count | STRING | Jobs | ALWAYS | Repair number, including `0` for the original. |
+| operation_receipts | task_key | STRING | Jobs | ALWAYS | Selector or actual worker task name. |
+| operation_receipts | task_run_id | STRING | Jobs | ALWAYS | Actual task run, including individual iterations. |
+| operation_receipts | execution_count | STRING | Jobs | ALWAYS | Execution counter for the task attempt. |
+| operation_receipts | stage | STRING | bundle | ALWAYS | `convert`, `validate` or `unfreeze`, shared by single and bulk jobs. |
+| operation_receipts | receipt_kind | STRING | `operation_receipts` | ALWAYS | `EXPECTED`, `STARTED`, `RESULT`, `CHECK`, `VERIFICATION`, `COMPLETE`, `RUN`. |
+| operation_receipts | child_key | STRING | selector / worker | NULLABLE | NULL for `EXPECTED` and `RUN`; otherwise `single`, encoded wave or schema. |
+| operation_receipts | keys_json | STRING | selector / worker | NULLABLE | Sorted unique JSON child keys on `EXPECTED`, target keys on `STARTED`. `[]` is explicit. |
+| operation_receipts | target_key | STRING | worker | NULLABLE | Exact table name for convert/validate or logical freeze ledger key for unfreeze. |
+| operation_receipts | full_name | STRING | worker | NULLABLE | Target table; schema PO verification uses the schema, not a fabricated table. |
+| operation_receipts | operation_id | STRING | worker | NULLABLE | Table operation or original restore operation, which can predate this run. |
+| operation_receipts | conversion_cycle_id | STRING | worker | NULLABLE | Bound table cycle; no synthetic cycle for a multi-table schema or verified pre-conversion abort. |
+| operation_receipts | target_id | STRING | unfreeze worker | NULLABLE | Physical job or pipeline ID when applicable. |
+| operation_receipts | outcome | STRING | `operation_receipts` | NULLABLE | Target (`RESULT`), child (`COMPLETE`) or aggregate (`RUN`) verdict; empty `EXPECTED` carries `NO_OP`. |
+| operation_receipts | reason | STRING | worker | NULLABLE | Reason for the target outcome, not a Jobs result. |
+| operation_receipts | check_num | INT | validator / run publisher | NULLABLE | `CHECK`: number 1–8. `RUN`: count of all non-`RUN` body rows, not children or targets. |
+| operation_receipts | check_name | STRING | validator | NULLABLE | Stable validation check name corresponding to its number. |
+| operation_receipts | status | STRING | worker | NULLABLE | Check `PASS`, `FAIL`, `WARN`, `INFO`, or verified restore state `UNFROZEN`. |
+| operation_receipts | detail | STRING | worker | NULLABLE | Check detail or structured restore evidence including original owner, resource, cycle bindings and verification times. |
+| operation_receipts | evidence_digest | STRING | `operation_receipts` | NULLABLE | SHA-256 binding the result details, child result set or complete run body as appropriate. |
+| operation_receipts | recorded_at | TIMESTAMP | Delta | ALWAYS | Insert time, excluded from identity and digests. Never select the latest attempt by it. |
+
+The first four identity fields after `receipt_id` plus `stage` delimit a read.
+Include **all** task attempts. The selector writes one `EXPECTED` (at most 1,000
+children), even for zero selected waves. Child keys are compact JSON strings
+`["wave",plan_run_id,wave_id]` or, for `11c`, `["schema",catalog,schema]`.
+`05` and `05b` use `single` and the same task identity as their selector.
+
+Each actual attempt publishes `STARTED` before work, one `RESULT` per declared
+target and its evidence, then `COMPLETE`. Validation success requires all eight
+matching `CHECK` rows and no `FAIL`; a restart warning is not restore proof.
+An executed unfreeze success requires `VERIFICATION` from the stored, non-preview
+ledger, including the restart ID for a stream. A preview is `NO_OP`, never
+verification. `RESULT` binds its evidence sorted by receipt ID; `COMPLETE`
+binds `STARTED` followed by its sorted results. Digests use compact sorted-key
+JSON, ASCII escapes and SHA-256, not display timestamps.
+
+The run-level `RUN` receipt uses the **selector's seven identity fields and stage**,
+`child_key=NULL`, the aggregate `outcome`, body count in `check_num` and
+`evidence_digest` over `[outcome, body]`, where `body` is the array of all
+non-`RUN` rows sorted by `receipt_id`, including `EXPECTED`. Include nulls;
+omit `recorded_at` and reader metadata such as `receipt_count`. The worker
+observing complete evidence (or the empty selector)
+publishes this row. It is not a new child or a replacement for missing results.
+Only the backend can certify the aggregate. The [read-only final task](./jobs.md#operation-outcomes)
+does not publish it. Do not combine repairs, substitute a later cycle or recreate
+missing history from current state. Incomplete, capped, conflicting or mixed
+attempt evidence reads `UNKNOWN`, never permission to retry.
+
+### Bulk decisions
+
+Bootstrap must create the read-only `bulk_decisions` view **after `wave_status`**.
+Check that both views exist on upgrade. `11e` also reconciles the view;
+the presence of `wave_status` alone does not establish bulk readiness.
+`bulk_decisions.create_bulk_decisions_view_sql` computes membership, obligations
+and ranking across the generation before caller filters or limits. One row per
+grouped wave; batch fields repeat and must agree. Counts below are SQL counts;
+the adapter's integer parsing hints are not DDL casts.
+
+The evidence check is stage-specific. Before recommending conversion, check
+required producer receipts, paired writer/maintenance evidence and stream
+detail. Re-profile missing external-table evidence; review gaps on previously
+migrated or dropped members with the migration owner. Never copy receipts.
+For completion, a required Compatibility Mode decision needs current-cycle
+verification or an audit-backed deferral. A missing action is not a decision.
+Missing discovery or compatibility evidence must not hide actionable validation
+or restoration.
+
+| Object | Column | Type | Source | Population | Meaning |
+|---|---|---|---|---|---|
+| bulk_decisions | plan_run_id | STRING | groups | ALWAYS | Plan generation. |
+| bulk_decisions | batch_id | STRING | groups | ALWAYS | Batch within this generation. |
+| bulk_decisions | batch_order | INT | groups | ALWAYS | Planner position. |
+| bulk_decisions | parallel_degree | INT | groups | ALWAYS | Expected wave count in this batch. |
+| bulk_decisions | blocked_from_parallel | BOOLEAN | groups | ALWAYS | Isolated wave. |
+| bulk_decisions | conflict_reason | STRING | groups | NULLABLE | Reason for isolation. |
+| bulk_decisions | wave_id | STRING | groups | ALWAYS | Member wave pin. |
+| bulk_decisions | wave_order | INT | groups | ALWAYS | Global wave position. |
+| bulk_decisions | bucket | STRING | groups | ALWAYS | Common risk tier. |
+| bulk_decisions | group_key | STRING | groups | ALWAYS | Member catalog or schema scope. |
+| bulk_decisions | table_count | INT | groups | ALWAYS | Planned membership including dropped members. |
+| bulk_decisions | size_bytes | BIGINT | groups | ALWAYS | Planned wave bytes. |
+| bulk_decisions | est_copy_min | DOUBLE | groups | NULLABLE | Estimated copy minutes. |
+| bulk_decisions | max_downtime_min | DOUBLE | groups | NULLABLE | Maximum estimated downtime. |
+| bulk_decisions | recommended_warehouse | STRING | groups | NULLABLE | Sizing advice. |
+| bulk_decisions | wave_state | STRING | `wave_status` | NULLABLE | Cross-checked member state. |
+| bulk_decisions | fully_migrated | BOOLEAN | `wave_status` | NULLABLE | All active members data-complete. |
+| bulk_decisions | open_blocking | BIGINT | `wave_status` | NULLABLE | Open blocking actions. |
+| bulk_decisions | open_pre_convert | BIGINT | `wave_status` | NULLABLE | Open preparation actions. |
+| bulk_decisions | open_pre_convert_auto | BIGINT | `wave_status` | NULLABLE | Automated freeze obligations. |
+| bulk_decisions | open_pre_convert_manual | BIGINT | `wave_status` | NULLABLE | Manual preparation obligations. |
+| bulk_decisions | open_pre_convert_lease_unverified | BIGINT | `wave_status` | NULLABLE | Unverified Authorize grants. |
+| bulk_decisions | open_post_convert | BIGINT | `wave_status` | NULLABLE | All open follow-up actions. |
+| bulk_decisions | open_lease | BIGINT | `wave_status` | NULLABLE | Missing or unproven authority. |
+| bulk_decisions | total_tables | BIGINT | `wave_status` | NULLABLE | Active members excluding drops. |
+| bulk_decisions | dry_run_ok | BIGINT | `wave_status` | NULLABLE | Ready data count. |
+| bulk_decisions | converting | BIGINT | `wave_status` | NULLABLE | Interrupted or in-flight conversions. |
+| bulk_decisions | converted | BIGINT | `wave_status` | NULLABLE | Awaiting data validation. |
+| bulk_decisions | validated | BIGINT | `wave_status` | NULLABLE | Validated data. |
+| bulk_decisions | cleaned | BIGINT | `wave_status` | NULLABLE | Cleaned members. |
+| bulk_decisions | converted_external | BIGINT | `wave_status` | NULLABLE | Reconciled managed members. |
+| bulk_decisions | rolled_back | BIGINT | `wave_status` | NULLABLE | Members requiring reassessment. |
+| bulk_decisions | open_post_convert_holding | BIGINT | `wave_status` | NULLABLE | Mandatory post-convert actions. |
+| bulk_decisions | open_reshare | BIGINT | `wave_status` | NULLABLE | Outstanding shares. |
+| bulk_decisions | open_compat | BIGINT | `wave_status` | NULLABLE | Outstanding external reader decisions. |
+| bulk_decisions | readers_undecided | BIGINT | `wave_status` | NULLABLE | Advisory undecided readers. |
+| bulk_decisions | readers_fgac_required | BIGINT | `wave_status` | NULLABLE | Advisory fine-grained access requirements. |
+| bulk_decisions | optimize_pending | BOOLEAN | `wave_status` | NULLABLE | Optimization decision outstanding. |
+| bulk_decisions | wave_writer_verdict | STRING | `wave_status` | NULLABLE | Ordering hint, not a gate. |
+| bulk_decisions | wave_next_scheduled_write_at | TIMESTAMP | `wave_status` | NULLABLE | Earliest known next write. |
+| bulk_decisions | convert_ready | BOOLEAN | view | NULLABLE | Wave state is `READY`, not launch approval. |
+| bulk_decisions | blocked | BIGINT | `wave_status` | NULLABLE | Blocked members. |
+| bulk_decisions | dropped | BIGINT | `wave_status` | NULLABLE | Dropped members. |
+| bulk_decisions | deferred_post_convert | BIGINT | `wave_status` | NULLABLE | Valid nonholding deferrals. |
+| bulk_decisions | plan_wave_count | BIGINT | view | ALWAYS | Whole-plan wave denominator. |
+| bulk_decisions | group_count | BIGINT | view | ALWAYS | Whole joined row count before caller filtering. |
+| bulk_decisions | batch_decision_version | STRING | view | ALWAYS | `bulk-v1`. Unsupported versions are unknown. |
+| bulk_decisions | batch_as_of | TIMESTAMP | view | ALWAYS | Common observation time, not a persisted publication ID. |
+| bulk_decisions | batch_disposition | STRING | view | ALWAYS | `ACTIVE`, `REVIEW`, `FINISHED` or `UNKNOWN`. |
+| bulk_decisions | batch_rollup | STRING | view | ALWAYS | `READY`, `IN_PROGRESS`, `AWAITING_ACTIONS`, `BLOCKED`, `ROLLED_BACK` or `DONE`. |
+| bulk_decisions | batch_next_step | STRING | view | NULLABLE | Backend `bulk_*` step; NULL means no proposed step. |
+| bulk_decisions | batch_remaining_reasons | STRING | view | ALWAYS | Explanatory text, not the estate JSON reason array. |
+| bulk_decisions | batch_evidence_complete | BOOLEAN | view | ALWAYS | Valid generation and sufficient workload, producer and reader evidence for this step. Not authorization to execute. |
+| bulk_decisions | batch_plan_finished | BOOLEAN | view | ALWAYS | This batch alone is `FINISHED`. |
+| bulk_decisions | batch_open_freeze | BIGINT | view | ALWAYS | Verified outstanding freeze obligations. |
+| bulk_decisions | batch_explicit_start | BOOLEAN | view | ALWAYS | Isolated streaming start requires explicit selection. |
+| bulk_decisions | batch_started | BOOLEAN | view | NULLABLE | Batch has converted or finished members. |
+| bulk_decisions | batch_all_validated | BOOLEAN | view | ALWAYS | Complete membership and all active data finished; restoration can remain. |
+| bulk_decisions | batch_recommended | BOOLEAN | view | ALWAYS | Backend winner; at most one batch, not necessarily one row. |
+
 ### `freeze_plan_by_scope` view
 
 **Purpose.** A per-entity planned-freeze list scoped by `catalog`/`schema`: one row per freezable
-entity (a compaction actor, WRITE-role stream, or attributed writer) that a convert would need to
+entity (a compaction actor, READ/WRITE stream, or attributed writer) that a convert would need to
 freeze, each carrying a `safety_class` that answers "how disruptive is freezing this?". It is the
 single legible source for the app's freeze cards, the AI/BI dashboard, and MCP — none re-derive the
 classification.
@@ -948,21 +1228,23 @@ classification.
 - `compaction_sources` (rows where `operation_class` is `COMPACTION` or `VACUUM` (NULL reads as
   `COMPACTION`), one row per actor per table) — compaction actors (`PO`,
   `COMPACTION_JOB`, or `MANUAL_COMPACTION`/`UNKNOWN_COMPACTION`).
-- WRITE-role `streaming_plan` rows joined to `table_manifest` for catalog/schema — streams and
+- READ- and WRITE-role `streaming_plan` rows joined to `table_manifest` for catalog/schema — streams and
   pipelines (`STREAM`/`PIPELINE`).
-- `writer_sources` (WRITE-lineage writer jobs) scoped by its own `catalog`/`schema`, excluding
-  pipeline-origin rows (covered by `streaming_plan`) and compaction or VACUUM JOB actors (covered
-  by `compaction_sources`).
+- `writer_sources` scoped by its own `catalog`/`schema`. Suppress a duplicate WRITE stream
+  only when table, ID, workspace and namespace match. The producer owns maintenance
+  exclusions; the view cannot infer a maintenance workspace.
 
 It `LEFT JOIN`s `action_queue_open` (open PRE_CONVERT `FREEZE_COMPACTION`/`STOP_STREAM`/`STOP_WRITER_JOB`
-rows) to derive `has_open_freeze_action`.
+rows) by action and target kind, ID and exact table or PO schema to derive
+`has_open_freeze_action`. A planned action is not proof of origin or suspension.
 
 **`safety_class` mirrors `freeze_downtime.classify_freeze_entity`** — the CASE arms use the same
 `SAFETY_*` literals as the pure classifier (asserted equal by `test_freeze_views`): compaction PO →
 `WONT_RUN`, compaction JOB → `SAFE_WINDOW`, manual/notebook/user compaction → `MANUAL`, unknown →
-`UNKNOWN`, any WRITE-role stream → `DOWNTIME_UNTIL_UNFREEZE` (downtime-until-unfreeze regardless of
+`UNKNOWN`, any READ/WRITE stream → `DOWNTIME_UNTIL_UNFREEZE` (downtime-until-unfreeze regardless of
 schedule), writer `EVENT_JOB` → `DOWNTIME_UNTIL_UNFREEZE`, writer `SCHEDULED_JOB` → `SAFE_WINDOW`,
-and ad-hoc writer (`NOTEBOOK`/`USER`/`EXTERNAL`) → `MANUAL`.
+and ad-hoc writer (`NOTEBOOK`/`USER`/`EXTERNAL`) → `MANUAL`. A missing operation
+overrides any non-manual class to `UNKNOWN`.
 
 **Writer** = `bootstrap.ensure_control_plane` (creates/refreshes the view via
 `freeze_views.create_freeze_plan_by_scope_view_sql`); the conductor's `reconcile_read_views`
@@ -978,14 +1260,150 @@ also recreates it best-effort on every run, so the app's stale-view "Refresh now
 | freeze_plan_by_scope.entity_kind | STRING | ALWAYS | `PO` \| `COMPACTION_JOB` \| `MANUAL_COMPACTION` \| `UNKNOWN_COMPACTION` \| `STREAM` \| `PIPELINE` \| `WRITER_JOB` \| `ADHOC_WRITER`. |
 | freeze_plan_by_scope.entity_id | STRING | NULLABLE | `compaction_sources.actor_id` / `streaming_plan.job_or_pipeline_id` / `writer_sources.entity_id`; null for unattributed/manual actors. |
 | freeze_plan_by_scope.entity_name | STRING | NULLABLE | Best-effort actor label (`compaction_sources.actor_name`, one `max()` per actor across its classes) / `job_or_pipeline_id`; writer rows use `entity_id` as the best-effort label. |
-| freeze_plan_by_scope.op_kind | STRING | NULLABLE | Freeze op: `DISABLE_PO` \| `PAUSE_JOB` \| `STOP_PIPELINE` \| `STOP_STREAM_JOB` \| `PAUSE_WRITER_JOB`; NULL for manual/unknown compaction and ad-hoc writers. |
+| freeze_plan_by_scope.op_kind | STRING | NULLABLE | Candidate only: `DISABLE_PO` \| `PAUSE_JOB` \| `STOP_PIPELINE` \| `STOP_STREAM_JOB` \| `PAUSE_WRITER_JOB`. NULL for manual, missing ID, or stream/writer with missing origin or incompatible namespace. A non-NULL op does not establish locality. |
 | freeze_plan_by_scope.next_scheduled_run_at | TIMESTAMP | NULLABLE | From `compaction_sources.next_scheduled_run_at` for JOB actors and `writer_sources.next_scheduled_run_at` for `SCHEDULED_JOB` writers; NULL for PO/manual/ad-hoc and streams. |
 | freeze_plan_by_scope.safety_class | STRING | ALWAYS | `DOWNTIME_UNTIL_UNFREEZE` \| `SAFE_WINDOW` \| `WONT_RUN` \| `MANUAL` \| `UNKNOWN` — mirrors `freeze_downtime.classify_freeze_entity`. |
 | freeze_plan_by_scope.is_recurring | BOOLEAN | NULLABLE | `compaction_sources.is_recurring`; NULL for streams and writers. |
 | freeze_plan_by_scope.operation_classes | STRING | NULLABLE | Compaction-arm rows only: comma-joined, sorted maintenance classes the actor runs on this table — `COMPACTION`, `VACUUM`, or `COMPACTION,VACUUM`. NULL for stream and writer rows. |
-| freeze_plan_by_scope.has_open_freeze_action | BOOLEAN | ALWAYS | True when an open PRE_CONVERT freeze/stop action already covers this `full_name`. |
+| freeze_plan_by_scope.has_open_freeze_action | BOOLEAN | ALWAYS | True for an open PRE_CONVERT bracket matching this entity and table, or this schema for PO. |
 
 ## Behavioral traps and vocabulary
+
+### Lifecycle writes
+
+The discovery MERGE only inserts missing keys. Existing-row assessments, reconciliation,
+scans, path decisions, planning and optimization stamps use the same conditional writes
+as stages `03`–`07` that move lifecycle state. A claim requires the selected state,
+revision and NULL owner; further updates require that attempt's ID and expected state
+and revision. A stale snapshot remains stale even if the state has returned to its
+original value. The profiler never reconciles an owner or a `CONVERTING`/`ROLLING_BACK`
+row. See [lifecycle exclusion](./jobs.md#lifecycle-exclusion) for upgrade and recovery.
+
+### Conversion proof and deadlines
+
+`migration.cycles.proven_cycle` starts with the manifest's `full_name` and
+`conversion_cycle_id`, across **all** plans. Require exactly two `CONVERT` events:
+
+- `STARTED` (`DRY_RUN_OK` → `CONVERTING`) with the original version, file count and bytes.
+- `SUCCESS` (`CONVERTING` → `CONVERTED`) with the same nonblank `operation_id`,
+  `uc_table_id`, `plan_run_id`, `wave_id`, `runtime_version` and `sql_command`.
+  Require intent start ≤ command start ≤ success end. Any other cycle's success
+  with unknown end or end at/after this intent invalidates the proof.
+
+Each receipt needs a nonblank, globally unique `audit_id`, even across tables and
+actions. Require exact name spelling, canonical conversion SQL for this table and
+no error on success. `04` checks the same UC ID before and after the original snapshot,
+before dispatch and on MANAGED verification. The Delta version must match across
+`DESCRIBE DETAIL` and at dispatch. `04` and `06` read back persisted receipts before
+acting and publishing. Each `06` check reads claims and conflicting outcomes from
+the same audit snapshot. A reused name, a `RECONCILE` observation, a new plan
+or a legacy success without these fields cannot create or renew a deadline.
+`05` links checks through `VALIDATE/STARTED` (`detail.kind=conversion_cycle`,
+`detail.conversion_operation_id`) and the validation operation. Restore intent uses
+`freeze_ledger.evidence` → `conversion_cycles`, keyed by table with cycle, UC and
+conversion operation IDs; it does not add ledger columns. Match the original freeze
+and restore times, plan, table/wave or PO schema. A prior cycle's restart is not proof.
+
+`migration.recovery.age_permissions` compares elapsed UTC microseconds. The
+accelerator permits rollback **before** intent start + 336 hours, cleanup **after**
+success end + 336 hours. Neither at either boundary or between them (`HOLD`).
+Invalid, reversed or future bounds yield `UNVERIFIABLE`, not a date. This is a
+conservative policy for the 14-day window, not a platform guarantee about equality.
+Age never grants permission. See [historical review](../integration/control-tables.md#recovery-reads)
+for the derived fields and digest.
+
+### Discovery receipts
+
+On upgrade, newly added columns are nullable and existing rows are not backfilled with
+proof. Re-profile before conversion; neither old scan timestamps nor existing detail
+rows establish a successful publication. Even an empty pre-v2 stream or writer receipt
+is invalid: the old writer filter could have dropped a foreign job with a matching ID.
+`migration.producer_evidence` requires exactly one matching row per expected table and
+rejects an active `profile:` claim. Access and action receipts are `OK:<id>` (discovery
+run or profile operation). The other successful formats, in digest field order, are:
+
+- `OK:<id>:stream:v2:<detail_digest>` — `full_name`, `type`, `job_or_pipeline_id`, `role`, `entity_type`, `actor_workspace_id`.
+- `OK:<id>:writer:v2:<detail_digest>:<exclusion_digest>` — `full_name`, `writer_class`, `entity_id`, `entity_type`, `actor_workspace_id`.
+- `OK:<id>:compaction:<detail_digest>:<exclusion_digest>` — `full_name`, `actor_kind`, `actor_id`, `catalog`, `schema`.
+
+The ID is 32 lowercase hex digits, optionally prefixed by `profile:`. Each detail
+digest is SHA-256 over the kind and sorted serialized identities, including duplicates
+and explicit nulls. Use the producer's canonical encoding. An empty result must
+match a published empty set. Missing, substituted or duplicated rows cannot certify
+coverage or clear an obligation. Compaction and writer receipts end with a second
+digest over sorted maintenance job IDs for that table. These exclusion digests must
+match; the operations need not be the same. A changed exclusion set after `03b`
+needs a new WRITE classification by `00`.
+
+Detail replacement marks evidence pending before writing. A failed or disabled source
+can leave old rows intact but cannot certify them. Action proof requires successful
+access, stream, compaction and writer inputs and is published last, even for zero
+actions. Incomplete inputs cannot retire prior obligations. Turning off a convert
+coverage check does not turn off these queue prerequisites.
+
+### Workload identity and recovery
+
+The existing `action_key` and `ledger_key` remain logical keys. `resource_key` is a
+compact JSON array of strings: `[workspace,"JOB",id]` across all job roles,
+`[workspace,"PIPELINE",id]` for pipelines, or `["PO",catalog,schema]` across the
+control estate. Workspace means the SDK client's workspace. Stream/writer lineage
+must agree with it. History job IDs require the [03c origin decision](./jobs.md#maintenance-workspace-confirmation);
+neither a matching ID nor the catalog owner proves locality.
+
+`PLANNED` is preview only. For execution the worker conditionally acquires one
+`migration_resource_claims` row with the complete sorted `ledger_keys`, publishes
+`FREEZE_PENDING` with the same `operation_id` and immutable `original_json` on every
+obligation, then audits intent before dispatch. The snapshot includes a unique
+`snapshot_id`, digest, target and roles, plus launch blocks and all active run IDs,
+pipeline revision/state and update IDs, or schema ID and configured/effective PO.
+The `STARTED` audit links the original Jobs `job_id` and `job_run_id` (required
+for workload execution even though the columns are nullable). `03c` also writes
+`REOPEN_ACTION` before reactivating a completed bracket after verified release.
+Only verified suspension yields `FROZEN`. Each converter pins that owner with a
+distinct token and write nonce. Restore cannot start until all pins are gone.
+
+`RESTORE_PENDING` has a distinct owner and fixed restart boundary. Verification
+publishes `UNFROZEN` (`05b`) or `ROLLED_BACK` (`06`); only exact rollback can reopen
+`UNFROZEN` for restoration. Ledger, actions, audit and claim are separate writes:
+even a terminal ledger row can have pending claim closeout. Include both pending
+states and legacy `FAILED` or unverified rows in inspection. Neither elapsed time
+nor re-profiling clears them. Never infer the original configuration, stamp proof
+from old timestamps, clear a pin, or replay an uncertain effect.
+
+### Coverage verdicts
+
+For compaction, stream and writer coverage, `03_dry_run`, `03c_freeze` and `04_convert`
+apply the same rule to their own observations. A known gap means `FAIL` even with
+partial evidence. Otherwise missing or malformed source, ledger or producer evidence
+means `UNKNOWN`. Only complete evidence with no gaps gives `PASS`, limited to the
+discovered set. It does not prove inactivity. Only `04` enforces the enabled gates.
+
+The app's [query](../../../app/config/queries/wave_gate_latest.sql) narrows the per-source
+view to one current plan and its wave membership. For each of these three gates it
+prefers `04_convert`, otherwise the newest preview, **before** validating the result.
+Invalid selections never expose an older pass. MCP preflight checks the exact plan
+and wave again. See [reader selection](../integration/control-tables.md#wave_gate_latest-view).
+
+### Accepted checks
+
+`migration.check_publication` uses the following order for `03` and `05`:
+
+1. Append immutable `audit_log` rows with `action=VALIDATE`. JSON `detail.stage` is
+   `dry_run` or `validate`. `kind=check` (`STARTED`) contains the full check row;
+   read its `status`, not the phase. `kind=verdict` gives the table decision in
+   `to_state` (`SUCCESS` for `DRY_RUN_OK`/`VALIDATED`, `FAILED` for `BLOCKED`/`CONVERTED`).
+   `kind=refresh_uniform` records the optional metadata refresh separately, not a check
+   or verdict. `05`'s `kind=conversion_cycle` links the operation to its source
+   snapshot; require the current cycle before attributing an older accepted result.
+   A refresh failure can precede any accepted checks.
+2. Compare and set the manifest verdict, stage fields and `dry_run_operation_id` or
+   `validation_operation_id` together, retaining the owner. Match `full_name` and this
+   **non-null pointer** to `audit_log.full_name` and `audit_log.operation_id` for that
+   stage. An unaccepted attempt can have a verdict; never select by latest timestamp.
+3. Project `dry_run_results` or `validation_results` by one scoped `MERGE` on
+   `(full_name, check_num)`, removing obsolete checks only for the claimed tables.
+   Release after projection. These unchanged-schema caches can lag acceptance on
+   interruption; a legacy cache with a NULL pointer cannot establish acceptance.
 
 ### Blocker CSV ownership
 
@@ -1032,14 +1450,24 @@ Writers must preserve codes they do not own.
   resolved federation signal, clears them on the next clean run. The ownership codes are
   **evidence-based**: Check 13 only fails a blank-provenance row under genuine federation
   (>1 distinct workspace has written the control plane); a single-workspace estate owns its
-  unattributed rows. It **predicts** the `job_04_convert` ownership guard, so a table that would
-  block at convert now blocks at dry-run instead of showing green then failing mid-convert.
-- Convert-time reassertion can append `unexpected_table_type`,
-  `recent_compaction_activity`, and `recent_write_activity`, plus the overlapping
-  runtime/detail/path/column-mapping/location codes above.
-- A failed conversion appends its classified `error_class` string (for example
-  `VERIFICATION_FAILED`, Databricks error classes, or `UNKNOWN`); rollback appends
-  `rollback_failed`. These are historical failure markers, not dry-run-owned codes.
+  unattributed rows. Check 13 predicts the ownership guard, but `04` independently
+  requires readable workspace evidence from both the manifest and profiler ledger.
+- Convert-time pre-checks replace only `convert.CONVERT_EVIDENCE_BLOCKERS`, preserving
+  other stages' tokens. Positive hazards (`recent_compaction_activity`,
+  `recent_vacuum_activity`, `recent_write_activity`) are distinct from
+  `compaction_history_unavailable`, `vacuum_history_unavailable` and
+  `write_history_unavailable`. `vacuum_window_unconfirmed` and
+  `maintenance_suspension_unverified` denote independent consent and suspension
+  failures. The normal pre-claim refusal for absent confirmation records
+  `VACUUM_WINDOW` on the audit only. `unexpected_table_type` differs from
+  `table_type_unavailable`. Other reasons include `uniform_evidence_unavailable`,
+  `access_evidence_unavailable`, `conversion_evidence_unavailable`,
+  `convert_authority_denied`, `convert_authority_unknown`, `already_managed_at_dispatch`,
+  `uniform_changed_at_dispatch` and the overlapping runtime/detail/path/location codes
+  above. A `CONVERT/SKIPPED` following `STARTED` records that the worker refused
+  the command before dispatch. It is not evidence of a table mutation. Failed or unverified
+  conversion and rollback calls record errors in the audit, not new `BLOCKED` verdicts.
+  Older failure markers may still be present.
 - `migration_runbook` explodes every non-empty CSV token. It has curated remediation
   text for every code in `runbook._BLOCKER_REMEDIATION` (the dry-run/location/ownership
   codes above plus the `path_based_access_blocks_managed` and
@@ -1048,25 +1476,24 @@ Writers must preserve codes they do not own.
 
 ### Creation and population boundaries
 
-- `bootstrap.ensure_control_plane` eagerly creates the first 18 Delta tables through
-  `migration_control_config` (including `wave_parallel_groups`, `validation_results`,
-  `profiler_run_ledger`, `stage_run_ledger`, `coverage_matrix`, `ownership_ledger`, and
-  `convert_authority`) and
-  every control view (including `external_reader_readiness`). It does
-  **not** create `streaming_plan`, `consumer_runtime_plan`, `path_access_locations`, or
-  `dry_run_results`.
-- `streaming_plan` is created by `job_00_profiler`. `consumer_runtime_plan` is created
+- `bootstrap.ensure_control_plane` eagerly creates core control tables (including
+  `wave_parallel_groups`, `validation_results`, `profiler_run_ledger`, `stage_run_ledger`,
+  `coverage_matrix`, `ownership_ledger`, `convert_authority` and `migration_control_config`)
+  and control views (including `external_reader_readiness`). It ensures `streaming_plan`,
+  `compaction_sources` and `writer_sources` even before discovery. Their existence
+  does not prove that a scan ran.
+- `consumer_runtime_plan` is created
   only when `scan_consumer_runtime=true`.
-- `path_access_locations` is lazily created and fully rebuilt by `job_01_source_scan`;
+- `path_access_locations` is lazily created and replaced for scanned names by `job_01_source_scan`;
   a bootstrap-only deployment legitimately lacks it.
 - `wave_parallel_groups` is created **empty** on deploy (so App/dashboard reads never fail)
   and is fully rewritten by `job_02_wave_planner` after each `wave_plan` write.
 - `dry_run_results` is lazily created by `job_03_dry_run`. `validation_results` is created
   **empty** by bootstrap (so its row-level-concurrency `ALTER` is valid on a fresh deploy)
   and populated by `job_05_validate`.
-- `wave_gate_evaluation` is eagerly created but remains empty until one of
-  `job_04_select_waves`, `job_04_convert`, or `job_08_campaign_gate` actually evaluates
-  a gate. Failed telemetry writes are intentionally swallowed and do not alter control flow.
+- `wave_gate_evaluation` is eagerly created. `03_dry_run` and `03c_freeze` can append
+  previews before `04_select_waves`, `04_convert` or `08_campaign_gate` runs.
+  Failed telemetry writes do not alter gate decisions.
 - `migration_metrics` is a Unity Catalog **metric view** (`WITH METRICS LANGUAGE YAML`, source
   `table_manifest`) created **only by `job_99_setup`** (Genie provisioning), not by
   `bootstrap.ensure_control_plane` — metric views need DBR 16.4+/17.2+ or serverless, and the
@@ -1139,10 +1566,8 @@ Writers must preserve codes they do not own.
   `executor.restore_statement`. Treat them as related but not byte-identical surfaces.
 - In SQL runbook BLOCKER rows, `plan_run_id` and `wave_id` are explicitly hardcoded
   null. The pure blocker builder can pass through those fields if its input supplies them.
-- `audit.ACTION_VALIDATE` exists, but `job_05_validate` currently reads conversion
-  audit rows and writes `validation_results`/manifest state without appending VALIDATE
-  audit events. Consequently audit-derived validation activity summaries can report
-  zero even when validation results and manifest states are current.
+- An `action=VALIDATE` count includes dry runs, individual checks and optional refresh
+  events. Use [accepted checks](#accepted-checks) for the per-table verdict.
 
 ## Automation and CI
 
@@ -1155,9 +1580,8 @@ workspace. A concrete implementation should:
    `COMMS_FEED_COLUMNS`, `AUDIT_COLUMNS`, `NEXT_ACTIONS_COLUMNS`, `ACTION_COLUMNS`,
    `COMPACTION_SOURCES_COLUMNS`, `LEDGER_COLUMNS`, `GATE_EVAL_COLUMNS`,
    `CONTROL_CONFIG_COLUMNS`, `STREAMING_PLAN_COLUMNS`, `CONSUMER_RUNTIME_COLUMNS`,
-   `PATH_ACCESS_LOCATIONS_COLUMNS`, and `VALIDATION_COLUMNS`. Parse
-   `notebooks/03_dry_run.py` with Python `ast` (or move its inline schema to a source
-   constant later) to obtain `dry_run_results` without executing notebook code.
+   `PATH_ACCESS_LOCATIONS_COLUMNS`, and `VALIDATION_COLUMNS`. Read
+   `migration.check_publication.DRY_RUN_SCHEMA` for `dry_run_results`.
 2. Generate view columns and expressions from the returned SQL of
    `progress.create_*_view_sql`, `actions.create_*_view_sql`,
    `executor.create_freeze_ledger_open_view_sql`,

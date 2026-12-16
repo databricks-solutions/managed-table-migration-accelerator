@@ -15,12 +15,16 @@ import {
   SelectValue,
 } from '@databricks/appkit-ui/react';
 import { ArrowLeft, ExternalLink, FileText } from 'lucide-react';
+import { useIssueOrigin } from '../../hooks/useIssueOrigin';
+import { issueHref } from '../../lib/issueOrigin.pure';
 import { useMigrationQuery, type Workstream } from '../../hooks/useMigrationQuery';
-import { actionsForWorkstream, isAdvisoryWorkstream } from './workstreamActions.pure';
+import { actionsForWorkstream, evidenceKeys, isAdvisoryWorkstream, isWorkloadAction } from './workstreamActions.pure';
+import { ActionGuidance, EvidenceTable, IssueGuide, IssueName, IssueScope } from './IssueEvidence';
+import { ISSUE_COPY } from './issueCopy';
 import { StreamingCockpit } from './StreamingCockpit';
 import { WriterJobsCockpit } from './WriterJobsCockpit';
 import { DataSurface } from '../../components/DataSurface';
-import { PagedTable, type Column } from '../../components/PagedTable';
+import type { Column } from '../../components/PagedTable';
 import { JobTriggerDialog } from '../../components/JobTriggerDialog';
 import { ActionNotesDialog } from '../../components/ActionNotesDialog';
 import { RederiveAction } from '../../components/RederiveAction';
@@ -82,7 +86,7 @@ const VALID = new Set<string>(Object.keys(WORKSTREAM_COPY));
  * The ONE source-scan trigger config, shared by the top Source scan card and the in-place
  * "Re-run scan" on the Path-access locations card, so the two entry points can never drift.
  * run_profiler=false + run_source_scan=true runs the scan ONLY against the existing manifest;
- * scan_mode=broad walks the workspace. Reads only — changes no tables. (This is also the exact
+ * scan_mode=broad walks the workspace. Updates migration records, not source tables. (This is also the exact
  * shape that requires job_00_profiler's source_scan task to run when profiler is Excluded —
  * see backend/resources/job_00_profiler.yml run_if=NONE_FAILED.)
  */
@@ -94,16 +98,15 @@ const PATH_ACCESS_SCAN_PARAMS = {
 
 /**
  * Workstream detail — the evidence for one remediation track and the actions that clear it.
- * The source scan (job_01) is surfaced ONLY on the path-based-access workstream: job_01 writes
- * only `path_access_locations`, so it produces no evidence for any other track (streaming +
- * consumer-runtime evidence come from the profiler, job_00 — the "Re-profile a schema" trigger
- * in EvidenceCard, present on every page). The scan is workspace-wide: it takes no catalog
- * scope (T4). Its tier-2 output (path_access_locations: file + line + matched path) is rendered
+ * The workspace-wide source scan (job_01) is surfaced ONLY on the path-based-access workstream.
+ * Its tier-2 output (path_access_locations: file + line + matched path) is rendered
  * beneath the scan on the path-access page by PathAccessLocationsCard. Open actions are editable
  * only in notes/assignee; status is engine-owned and read-only.
  */
 export function WorkstreamDetailPage() {
   const params = useParams();
+  const origin = useIssueOrigin();
+  const all = issueHref('/workstreams', origin);
   const raw = params.workstream ?? '';
 
   if (!VALID.has(raw)) {
@@ -114,7 +117,7 @@ export function WorkstreamDetailPage() {
           subtitle={
             <>
               {fillCopy(SECTION_COPY.workstreams.unknown.subtitle, { name: raw })}{' '}
-              <Link to="/workstreams" className="font-medium text-[var(--brand)]">
+              <Link to={all} className="font-medium text-[var(--brand)]">
                 Back to workstreams
               </Link>
             </>
@@ -130,7 +133,7 @@ export function WorkstreamDetailPage() {
   return (
     <div className="flex flex-col gap-6">
       <Link
-        to="/workstreams"
+        to={all}
         className="flex w-fit items-center gap-1.5 text-sm text-muted-foreground hover:text-foreground"
       >
         <ArrowLeft className="size-4" aria-hidden />
@@ -140,6 +143,7 @@ export function WorkstreamDetailPage() {
       <Card className="border-0 bg-[var(--surface-deep)] text-[var(--fg-on-dark)]">
         <SectionHeader copy={meta} onDark />
       </Card>
+      <IssueGuide workstream={workstream} />
 
       <Primer
         id="workstream-detail"
@@ -151,7 +155,11 @@ export function WorkstreamDetailPage() {
       </Primer>
 
       {workstream === 'streaming' ? (
-        <StreamingCockpit />
+        <>
+          <StreamingCockpit />
+          {/* A flagged table can be outside the current plan. It cannot select a wave. */}
+          <EvidenceCard workstream="streaming" />
+        </>
       ) : workstream === 'writer_jobs' ? (
         <WriterJobsCockpit />
       ) : workstream === 'path_access' ? (
@@ -165,10 +173,8 @@ export function WorkstreamDetailPage() {
       ) : (
         <EvidenceCard workstream={workstream} />
       )}
-      {/* The writer-jobs cockpit is self-contained (its freeze action lives inside it, and the
-          only writer engine action — FREEZE_COMPACTION/PAUSE_WRITER_JOB — is an orphan kind
-          surfaced on /freeze). A generic advisory footer here would misstate that, so skip it. */}
-      {workstream === 'writer_jobs' ? null : <OpenActionsCard workstream={workstream} />}
+      {/* No owned action kind does not make a hold advisory. External writers can still block. */}
+      {!isAdvisoryWorkstream(workstream) && <OpenActionsCard workstream={workstream} />}
     </div>
   );
 }
@@ -199,19 +205,21 @@ function PathAccessSection() {
   const flaggedQ = useMigrationQuery('table_manifest_flagged', { workstream: 'path_access' });
   const locQ = useMigrationQuery('path_access_locations', {});
   // An active opt-in releases the table, so it is listed (to offer Revoke) but not counted as held.
-  const flagged = flaggedQ.data ?? [];
-  const held = flagged.filter((r) => pathVerifyStatus(r).key !== 'opted_in');
-  const progress = derivePathAccessProgress(held, locQ.data ?? []);
+  const flagged = !flaggedQ.loading && flaggedQ.error === null ? flaggedQ.data ?? [] : [];
+  const loaded = Array.isArray(flaggedQ.data) && !flaggedQ.loading && flaggedQ.error === null
+    && Array.isArray(locQ.data) && !locQ.loading && locQ.error === null;
+  const held = flagged.filter((r) => r.full_name?.trim() && !['opted_in', 'clean'].includes(pathVerifyStatus(r).key));
+  const progress = loaded ? derivePathAccessProgress(held, locQ.data ?? []) : null;
   const breakdown = derivePathVerifyBreakdown(flagged);
   const parts = VERIFY_ORDER.filter((k) => breakdown[k] > 0);
 
   return (
     <>
       <PathAccessSteps />
-      {progress.flaggedCount > 0 || breakdown.opted_in > 0 ? (
+      {progress && (progress.flaggedCount > 0 || breakdown.opted_in > 0) ? (
         <p className="text-sm text-muted-foreground">
           <span className="font-semibold tabular-nums text-foreground">{progress.flaggedCount}</span>{' '}
-          held ·{' '}
+          with path signals to review ·{' '}
           <span className="font-semibold tabular-nums text-foreground">{progress.locatedCount}</span>{' '}
           with located usages
           {parts.map((k) => (
@@ -224,7 +232,7 @@ function PathAccessSection() {
         </p>
       ) : null}
       <SourceScanCard />
-      <PathAccessLocationsCard flaggedCount={progress.flaggedCount} />
+      <PathAccessLocationsCard flaggedCount={progress?.flaggedCount ?? null} />
       <PathRedirectOptIn rows={flagged} />
       <EvidenceCard workstream="path_access" />
     </>
@@ -233,8 +241,7 @@ function PathAccessSection() {
 
 /**
  * SourceScanCard — the tier-2 source scan (job_01). Path-access only: it rebuilds
- * `path_access_locations` (the exact file+line where a table is used by path) and writes
- * nothing else, so it is rendered only on the path-based-access workstream.
+ * `path_access_locations` and records the scan verdict on the manifest.
  */
 function SourceScanCard() {
   return (
@@ -263,7 +270,7 @@ function SourceScanCard() {
  * query is estate-wide (path_access_locations only ever holds path-accessed tables, so every
  * row is on-topic); empty means "not scanned yet or nothing attributed" — never "safe".
  */
-function PathAccessLocationsCard({ flaggedCount }: { flaggedCount: number }) {
+function PathAccessLocationsCard({ flaggedCount }: { flaggedCount: number | null }) {
   const q = useMigrationQuery('path_access_locations', {});
   type Row = NonNullable<typeof q.data>[number];
 
@@ -281,7 +288,7 @@ function PathAccessLocationsCard({ flaggedCount }: { flaggedCount: number }) {
       header: 'Table',
       render: (r) => (
         <span className="block max-w-[220px] truncate font-mono text-[12px]" title={r.full_name}>
-          {r.full_name}
+          <IssueName name={r.full_name} />
         </span>
       ),
       copyValue: (r) => r.full_name,
@@ -420,7 +427,7 @@ function PathAccessLocationsCard({ flaggedCount }: { flaggedCount: number }) {
   const renderCard = (r: Row) => (
     <div className="flex flex-col gap-3 rounded-lg border border-border p-3">
       <div className="flex items-start justify-between gap-2">
-        <span className="break-all font-mono text-[12px] text-foreground">{r.full_name}</span>
+        <span className="break-all font-mono text-[12px] text-foreground"><IssueName name={r.full_name} /></span>
         {r.confidence ? <Badge variant="secondary">{r.confidence}</Badge> : null}
       </div>
       <div className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-sm">
@@ -471,16 +478,16 @@ function PathAccessLocationsCard({ flaggedCount }: { flaggedCount: number }) {
           result={q}
           emptyTitle="No path-access locations yet"
           emptyDescription={
-            flaggedCount > 0
-              ? `${flaggedCount} table${flaggedCount === 1 ? '' : 's'} are flagged below but haven’t been located yet — run the source scan to pinpoint the file and line.`
-              : 'Run the source scan above. If it has already run and this is empty, no path literals were attributed to a flagged table.'
+            flaggedCount !== null && flaggedCount > 0
+              ? `Flagged tables: ${flaggedCount}. Scan accessible code for path references and check any gaps with the owners.`
+              : 'Check the scope and source scan results. Missing locations do not rule out path access.'
           }
         >
           {(rows) => (
-            <PagedTable
+            <EvidenceTable
               rows={rows}
               columns={columns}
-              getRowKey={(r) => `${r.full_name}|${r.source_path}|${r.line_number}|${r.matched_path}`}
+              getRowKey={(r, i) => JSON.stringify([r.full_name, r.entity_id, r.source_path, r.cell_index, r.line_number, r.matched_path, i])}
               caption={`${rows.length} location${rows.length === 1 ? '' : 's'} across the estate`}
               renderExpanded={renderExpanded}
               renderCard={renderCard}
@@ -505,24 +512,29 @@ function PathAccessLocationsCard({ flaggedCount }: { flaggedCount: number }) {
 function CompatModeSection() {
   const flaggedQ = useMigrationQuery('table_manifest_flagged', { workstream: 'compat_mode' });
   const actionsQ = useMigrationQuery('action_queue_open', {});
-  const pending = actionsForWorkstream(actionsQ.data ?? [], 'compat_mode');
-  const progress = deriveCompatProgress(flaggedQ.data ?? [], pending);
+  const flagged = !flaggedQ.loading && flaggedQ.error === null ? flaggedQ.data : null;
+  const actions = !actionsQ.loading && actionsQ.error === null ? actionsQ.data : null;
+  const pending = actionsForWorkstream(actions ?? [], 'compat_mode');
+  const progress = flagged && actions ? deriveCompatProgress(flagged, pending) : null;
 
   return (
     <>
       <CompatModeSteps />
-      {progress.flaggedCount > 0 ? (
+      {!progress && <p role="status">{flaggedQ.loading || actionsQ.loading
+        ? 'Checking external readers and decisions…'
+        : 'Cannot verify the number of open decisions. Check the assessment and action list.'}</p>}
+      {progress && progress.flaggedCount > 0 ? (
         <p className="text-sm text-muted-foreground">
           <span className="font-semibold tabular-nums text-foreground">{progress.flaggedCount}</span>{' '}
           with external readers ·{' '}
           <span className="font-semibold tabular-nums text-foreground">{progress.pendingCount}</span>{' '}
-          still to decide
+          with open decisions. Check deferred decisions separately.
         </p>
       ) : null}
       <CompatEvidenceCard />
       <CompatFgacCard />
       {pending.length > 0 ? <CompatOpenApisCard pending={pending} /> : null}
-      {progress.flaggedCount > 0 ? <CompatEnableCard rows={flaggedQ.data ?? []} /> : null}
+      {flagged?.length ? <CompatEnableCard rows={flagged} /> : null}
     </>
   );
 }
@@ -530,7 +542,7 @@ function CompatModeSection() {
 /**
  * MaintenanceSection — the POST_CONVERT maintenance CUJ. Surfaces the three self-maintenance
  * recommendations (turn on automatic liquid clustering, retire redundant OPTIMIZE/VACUUM, and —
- * only where it reads off — Predictive Optimization, which is on after the convert) with a progress line, then defers to the shared OpenActionsCard (rendered by
+ * only where it reads off — Predictive Optimization) with a progress line, then defers to the shared OpenActionsCard (rendered by
  * the parent) for the exact per-table statements. No longer read-only-only: it now offers a
  * dry-run-first gated trigger (MaintenanceEnableCard) via the `enable_optimization` alias — the
  * slot freed from get_started (M5) bound to job_08c — while still deferring the per-table
@@ -538,7 +550,8 @@ function CompatModeSection() {
  */
 function MaintenanceSection() {
   const actionsQ = useMigrationQuery('action_queue_open', {});
-  const pending = actionsForWorkstream(actionsQ.data ?? [], 'maintenance');
+  const actions = !actionsQ.loading && actionsQ.error === null ? actionsQ.data : null;
+  const pending = actionsForWorkstream(actions ?? [], 'maintenance');
   const summary = summarizeMaintenance(pending);
 
   return (
@@ -548,20 +561,20 @@ function MaintenanceSection() {
         <ol className="flex flex-col gap-2 text-sm text-muted-foreground">
           <li>
             <span className="font-medium text-foreground">Turn on automatic liquid clustering</span>{' '}
-            — <code>CLUSTER BY AUTO</code> on eligible converted tables. A ZORDERed table keeps its ZORDER
-            columns as the starting keys, and manual keys switch to AUTO. A partitioned table stays
-            manual. Metadata-only, and a rollback restores the layout it had.
+            — <code>CLUSTER BY AUTO</code> on eligible converted tables. Existing manual keys or usable
+            ZORDER columns can provide starting keys. Review partitioned tables manually.
+            Rollback may require manual layout recovery.
           </li>
           <li>
             <span className="font-medium text-foreground">Retire redundant OPTIMIZE or VACUUM</span>{' '}
-            — a scheduled OPTIMIZE or VACUUM job the convert left paused. Predictive Optimization runs
-            both, so it now covers the job. It stays paused, never deleted, and the recommendation
-            names the job.
+            — check that Predictive Optimization maintains every table the job serves and that all have
+            migrated. Only dedicated maintenance jobs qualify. Never retire a shared writer or stream.
+            Never run VACUUM during the rollback window.
           </li>
           <li>
-            <span className="font-medium text-foreground">Predictive Optimization, only where it is off</span> —
-            it turns on by itself after the convert unless someone turned it off. Opt-in below. The
-            exact <code>ALTER … ENABLE PREDICTIVE OPTIMIZATION</code> statement is shown.
+            <span className="font-medium text-foreground">Review Predictive Optimization</span> —
+            check its effective setting. If it is off, decide whether to enable it for automated
+            OPTIMIZE and VACUUM.
           </li>
         </ol>
         {summary.total > 0 ? (
@@ -574,10 +587,11 @@ function MaintenanceSection() {
             <span className="tabular-nums">{summary.enablePo}</span> Predictive Optimization
           </p>
         ) : null}
-        {summary.total > 0 ? <MaintenanceEnableCard rows={pending} /> : (
+        {!actions ? <p role="status">{actionsQ.loading ? 'Checking recommendations…' : ISSUE_COPY.unavailable}</p>
+          : summary.total > 0 ? <MaintenanceEnableCard rows={pending} /> : (
           <p className="rounded-md border border-border bg-background p-3 text-xs text-muted-foreground">
-            No pending maintenance recommendations. When a converted table can turn on liquid clustering, or has
-            Predictive Optimization off, its exact statements appear here with a gated trigger.
+            No maintenance recommendations shown. Check the action queue and current settings
+            before assuming maintenance is covered.
           </p>
         )}
       </CardContent>
@@ -613,6 +627,7 @@ function MaintenanceEnableCard({ rows }: { rows: Array<{ catalog?: string | null
 
   return (
     <div className="flex flex-col gap-3 rounded-md border border-border bg-background p-3">
+      {targetSchema && <p className="text-sm">Converted tables across <code>{targetSchema}</code>, including those beyond the recommendations.</p>}
       {scope.schemas.length > 1 ? (
         <label className="flex flex-col gap-1 text-xs text-muted-foreground">
           Schema to run (one per run)
@@ -630,11 +645,12 @@ function MaintenanceEnableCard({ rows }: { rows: Array<{ catalog?: string | null
       ) : null}
       <label className="flex items-center gap-2 text-xs text-muted-foreground">
         <input type="checkbox" checked={enablePo} onChange={(e) => setEnablePo(e.target.checked)} />
-        Also turn on Predictive Optimization where it reads off (it is on after the convert unless someone turned it off)
+        Also enable Predictive Optimization where it is off
       </label>
       <label className="flex items-center gap-2 text-xs text-muted-foreground">
         <input type="checkbox" checked={execute} onChange={(e) => setExecute(e.target.checked)} />
-        Execute (uncheck for a dry-run that only prints/persists the exact statements)
+        Execute for converted tables in this schema, including eligible tables beyond the recommendations.
+        This requests automatic clustering where eligible. Uncheck to record a plan without changing those tables.
       </label>
       <JobTriggerDialog
         alias="enable_optimization"
@@ -705,6 +721,11 @@ function CompatOpenApisCard({
           </span>
           <CopyableName value={grant} className="font-mono text-[12px]" />
         </div>
+        <p className="text-xs text-muted-foreground">
+          Confirm that readers of every listed table in the selected schema use the open APIs.
+          Recording this decision covers {keys.length} open items in <code>{targetSchema || 'the selected schema'}</code>.
+          It does not change how readers connect.
+        </p>
         <JobTriggerDialog
           alias="enable_compat"
           {...dialogProps(DIALOG_COPY.markOpenApis, { n: keys.length, scope: targetSchema || 'this schema' })}
@@ -752,7 +773,7 @@ function CompatEnableCard({
 
   const disabledReason = shared
     ? scopedRows.length > 1
-      ? `One shared location can’t be distinct across the ${scopedRows.length} tables in this schema — uncheck “Use one location for all” and give each table its own empty path.`
+      ? `Uncheck the single-table option and give each of the ${scopedRows.length} tables its own empty path.`
       : 'Enter a concrete empty external-location path (abfss://…, s3://…, gs://…, or /Volumes/…). Placeholders are rejected.'
     : plan.duplicates.length > 0
       ? 'Each table needs its own empty location — remove the duplicate paths.'
@@ -770,6 +791,7 @@ function CompatEnableCard({
         copy={shared ? SECTION_COPY.workstreams.compatEnableSingle : SECTION_COPY.workstreams.compatEnable}
       />
       <CardContent className="flex flex-col gap-3">
+        <p className="text-sm">Review eligible managed tables across <code>{targetSchema}</code>. A highlight does not limit this run.</p>
         {schemas.length > 1 ? (
           <div className="flex flex-col gap-1">
             <Label htmlFor="compat-schema" className="text-[11px] text-muted-foreground">
@@ -788,20 +810,20 @@ function CompatEnableCard({
               </SelectContent>
             </Select>
             <p className="text-[11px] text-muted-foreground">
-              Compatibility Mode turns on for one schema per run. Pick a schema.
+              Select one schema. Review eligible managed tables before enabling Compatibility Mode.
             </p>
           </div>
         ) : null}
 
         <label className="flex items-center gap-2 text-[12px] text-muted-foreground">
           <Checkbox checked={shared} onCheckedChange={(v) => setShared(v === true)} />
-          Use one location for all tables in this schema
+          Use a single path (only for one table in scope)
         </label>
 
         {shared ? (
           <div className="flex flex-col gap-1">
             <Label htmlFor="compat-location-shared" className="text-[11px] text-muted-foreground">
-              Empty external-location path (applied to every table)
+              Empty external-location path for this table
             </Label>
             <Input
               id="compat-location-shared"
@@ -824,7 +846,7 @@ function CompatEnableCard({
                     id={`compat-loc-${r.full_name}-label`}
                     className="select-text font-mono text-[11px] text-muted-foreground"
                   >
-                    {r.full_name}
+                    <IssueName name={r.full_name} />
                   </Label>
                   <Input
                     id={`compat-loc-${r.full_name}`}
@@ -879,7 +901,7 @@ function CompatEvidenceCard() {
   type Row = NonNullable<typeof q.data>[number];
 
   const columns: Column<Row>[] = [
-    { key: 'full_name', header: 'Table', className: 'font-mono text-[12px]', render: (r) => r.full_name, copyValue: (r) => r.full_name },
+    { key: 'full_name', header: 'Table', className: 'font-mono text-[12px]', render: (r) => <IssueName name={r.full_name} />, copyValue: (r) => r.full_name },
     { key: 'size_band', header: 'Size', render: (r) => <Badge variant="secondary">{r.size_band}</Badge> },
     {
       key: 'confidence',
@@ -910,7 +932,7 @@ function CompatEvidenceCard() {
       {r.compat_mode_sql ? (
         <div className="flex flex-col gap-1">
           <span className="text-xs font-medium uppercase tracking-wide text-muted-foreground">
-            Enable statement (run after convert, with an empty external location path)
+            Fallback for eligible managed tables only (after conversion, with a distinct empty external location)
           </span>
           <pre className="overflow-x-auto rounded-md border border-border bg-background p-2 font-mono text-[11px] text-foreground">
             {r.compat_mode_sql}
@@ -923,7 +945,7 @@ function CompatEvidenceCard() {
   const renderCard = (r: Row) => (
     <div className="flex flex-col gap-3 rounded-lg border border-border p-3">
       <div className="flex items-start justify-between gap-2">
-        <span className="break-all font-mono text-[12px] text-foreground">{r.full_name}</span>
+        <span className="break-all font-mono text-[12px] text-foreground"><IssueName name={r.full_name} /></span>
         {r.access_confidence ? <Badge variant="outline">{r.access_confidence}</Badge> : null}
       </div>
       <div className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-sm">
@@ -955,15 +977,15 @@ function CompatEvidenceCard() {
       <CardContent>
         <DataSurface
           result={q}
-          emptyTitle="No tables need compat"
-          emptyDescription="No tables have external readers flagged — or the estate hasn’t been scanned yet."
+          emptyTitle="No external reader signals listed"
+          emptyDescription="Check coverage with reader teams before the window. The scan may miss external tools."
         >
           {(rows) => (
-            <PagedTable
+            <EvidenceTable
               rows={rows}
               columns={columns}
-              getRowKey={(r) => r.full_name}
-              caption={`${rows.length} table${rows.length === 1 ? '' : 's'} need compat`}
+              getRowKey={(r, i) => JSON.stringify([r.full_name, r.updated_at, i])}
+              caption="Reader signals"
               renderExpanded={renderExpanded}
               renderCard={renderCard}
             />
@@ -983,7 +1005,9 @@ function CompatEvidenceCard() {
  */
 function CompatFgacCard() {
   const q = useMigrationQuery('table_manifest_flagged', { workstream: 'compat_fgac' });
-  const rows = q.data ?? [];
+  if (q.loading) return <p role="status">Checking row filters and column masks…</p>;
+  if (q.error !== null || !q.data) return <p role="status">Row filters and column masks: {ISSUE_COPY.unavailable}</p>;
+  const rows = q.data;
   if (rows.length === 0) return null;
   return (
     <Card>
@@ -993,7 +1017,7 @@ function CompatFgacCard() {
           {rows.map((r) => (
             <li key={r.full_name} className="flex flex-col gap-1 rounded-lg border border-border p-3">
               <div className="flex items-start justify-between gap-2">
-                <span className="break-all font-mono text-[12px] text-foreground">{r.full_name}</span>
+                <span className="break-all font-mono text-[12px] text-foreground"><IssueName name={r.full_name} /></span>
                 <Badge variant="outline">{r.state || '—'}</Badge>
               </div>
               <span className="text-xs font-medium uppercase tracking-wide text-muted-foreground">
@@ -1023,18 +1047,26 @@ function EvidenceCard({ workstream }: { workstream: Workstream }) {
   type Row = NonNullable<typeof q.data>[number];
 
   const columns: Column<Row>[] = [
-    { key: 'full_name', header: 'Table', className: 'font-mono text-[12px]', render: (r) => r.full_name, copyValue: (r) => r.full_name },
+    { key: 'full_name', header: 'Table', className: 'font-mono text-[12px]', render: (r) => <IssueName name={r.full_name} />, copyValue: (r) => r.full_name },
     { key: 'size_band', header: colHeader('Size', FIELD_HINTS.sizeBand), render: (r) => <Badge variant="secondary">{r.size_band}</Badge> },
     { key: 'eligibility', header: colHeader('Eligibility', FIELD_HINTS.eligibility), render: (r) => <Badge variant="outline">{r.eligibility}</Badge> },
     { key: 'state', header: colHeader('State', FIELD_HINTS.tableState), className: 'text-sm text-muted-foreground', render: (r) => r.state },
     {
       key: 'evidence',
       header: colHeader('Evidence', FIELD_HINTS.flaggedEvidence),
-      render: (r) => (
-        <span className="text-xs text-muted-foreground">
-          {r.access_notes || r.consumer_runtime_notes || r.blockers || '—'}
-        </span>
-      ),
+      render: (r) => {
+        const notes = [
+          workstream === 'path_access' && r.path_access_scan_notes,
+          workstream === 'path_access' && r.path_access_entities,
+          workstream === 'below_floor' && r.min_consumer_dbr && `Minimum runtime: ${r.min_consumer_dbr}`,
+          workstream === 'below_floor' && r.consumer_runtime_notes,
+          r.access_notes, r.blockers,
+        ].filter(Boolean);
+        return <div className="max-w-sm whitespace-normal text-xs [overflow-wrap:anywhere]">
+          <p>{notes.join(' · ') || ISSUE_COPY.missing}</p>
+          <p className="text-muted-foreground">Updated: {fmtTs(r.updated_at)}</p>
+        </div>;
+      },
     },
   ];
   if (workstream === 'path_access') {
@@ -1060,8 +1092,8 @@ function EvidenceCard({ workstream }: { workstream: Workstream }) {
       <SectionHeader
         copy={SECTION_COPY.workstreams.evidence}
         actions={
-          // Scoped re-profile — distinct from the source scan, which re-reads workspace code.
-          <RederiveAction
+          // Streaming flags are for inspection only. Existing schema reassessments stay separate.
+          workstream !== 'streaming' && <RederiveAction
             alias="profiler"
             copy={ACTION_COPY.reprofileSchema}
             scopeEditor={{ defaultCatalog: scope.catalog, defaultSchema: scope.schema, requireScope: true }}
@@ -1071,15 +1103,15 @@ function EvidenceCard({ workstream }: { workstream: Workstream }) {
       <CardContent>
         <DataSurface
           result={q}
-          emptyTitle="Nothing flagged"
-          emptyDescription="No tables are flagged for this workstream — or the estate hasn’t been scanned yet."
+          emptyTitle="No flagged tables listed"
+          emptyDescription="Check assessment coverage and consult workload owners. The scan can miss dependencies."
         >
           {(rows) => (
-            <PagedTable
+            <EvidenceTable
               rows={rows}
               columns={columns}
-              getRowKey={(r) => r.full_name}
-              caption={`${rows.length} table${rows.length === 1 ? '' : 's'} flagged`}
+              getRowKey={(r, i) => JSON.stringify([r.full_name, r.updated_at, i])}
+              caption="Flagged records"
             />
           )}
         </DataSurface>
@@ -1109,11 +1141,20 @@ function OwnershipEvidenceCard() {
     wave_id: sql.string(''),
     blocked_only: sql.string('true'),
   });
-  const split = splitPermissions(q.data ?? []);
+  const loaded = !q.loading && q.error === null && Array.isArray(q.data);
+  const split = splitPermissions(loaded ? q.data ?? [] : []);
   type Row = PermissionRow;
 
   const columns: Column<Row>[] = [
-    { key: 'full_name', header: 'Table', className: 'font-mono text-[12px]', render: (r) => r.full_name, copyValue: (r) => r.full_name },
+    { key: 'full_name', header: 'Table', className: 'font-mono text-[12px]', render: (r) => <IssueName name={r.full_name} />, copyValue: (r) => r.full_name },
+    {
+      key: 'actor',
+      header: 'Convert identity',
+      render: (r) => <div className="flex flex-col gap-1 text-xs">
+        {r.actor ? <CopyableName value={r.actor} /> : 'Identity not recorded'}
+        <span>Checked: {r.evaluatedAt || 'Unknown'}</span>
+      </div>,
+    },
     {
       key: 'status',
       header: 'Status',
@@ -1126,7 +1167,10 @@ function OwnershipEvidenceCard() {
     {
       key: 'reason',
       header: 'Why',
-      render: (r) => <span className="text-xs text-muted-foreground">{r.reason || 'Not checked yet. Run the profiler or the dry run for this schema.'}</span>,
+      render: (r) => <div className="max-w-sm whitespace-normal text-xs [overflow-wrap:anywhere]">
+        {r.reason || 'No reason recorded. Review the permission check with the owner.'}
+        {r.missing.length > 0 && <p>Missing: {r.missing.join(', ')}</p>}
+      </div>,
     },
     {
       key: 'asks',
@@ -1134,8 +1178,10 @@ function OwnershipEvidenceCard() {
       render: (r) =>
         r.asks.length ? (
           <ul className="space-y-1 text-xs">
-            {r.asks.map((a) => (
-              <li key={a}>{a}</li>
+            {evidenceKeys(r.asks).map(({ key, value: a }) => (
+              <li key={key} className="max-w-sm whitespace-pre-wrap [overflow-wrap:anywhere]">
+                {a ? <CopyableName value={a} className="text-xs" /> : 'No request recorded'}
+              </li>
             ))}
           </ul>
         ) : (
@@ -1155,15 +1201,15 @@ function OwnershipEvidenceCard() {
   const targetSchema = scope.catalog && scope.schema ? `${scope.catalog}.${scope.schema}` : '';
   const leaseDisabledReason =
     split.rows.length === 0
-      ? 'Every table still to convert is authorized.'
-      : 'The tables span more than one schema. Authorize each wave from its convert dialog.';
+      ? 'No permission issues listed. Check the latest review before conversion.'
+      : 'This action requires one schema. Review the group and its permissions on Migration.';
 
   return (
     <Card>
       <SectionHeader
         copy={SECTION_COPY.workstreams.ownershipEvidence}
         subtitle={
-          q.data == null
+          !loaded
             ? PERMISSION_STATE_COPY.countsPending
             : fillCopy(SECTION_COPY.workstreams.ownershipEvidence.subtitle, {
                 self: split.selfGrantable,
@@ -1173,6 +1219,7 @@ function OwnershipEvidenceCard() {
         }
         actions={
           <div className="flex flex-wrap items-center gap-2">
+            {targetSchema && <span className="text-sm">Schema: <code>{targetSchema}</code></span>}
             <JobTriggerDialog
               alias="lease_ownership"
               {...dialogProps(DIALOG_COPY.leasePlan, { scope: targetSchema || 'this schema' })}
@@ -1189,7 +1236,7 @@ function OwnershipEvidenceCard() {
               triggerDisabled={!targetSchema || split.selfGrantable === 0}
               disabledReason={
                 targetSchema && split.selfGrantable === 0
-                  ? 'Authorize cannot grant any of these. Send the grant script to the people named.'
+                  ? 'No self-grant is listed. Check unknown permissions and forward the displayed request unchanged.'
                   : leaseDisabledReason
               }
               params={{ target_schema: targetSchema, confirm_execute: true }}
@@ -1200,15 +1247,15 @@ function OwnershipEvidenceCard() {
       <CardContent>
         <DataSurface
           result={q}
-          emptyTitle="Nothing waits on a permission"
-          emptyDescription="The convert identity is authorized for every table still to convert, or no table is left to convert."
+          emptyTitle="No permission issues listed"
+          emptyDescription="Check the latest review for the selected tables. The job verifies permissions again before conversion."
         >
           {() => (
-            <PagedTable
+            <EvidenceTable
               rows={split.rows}
               columns={columns}
               getRowKey={(r) => r.full_name}
-              caption={`${split.rows.length} table${split.rows.length === 1 ? '' : 's'} the convert identity cannot convert yet`}
+              caption="Authorization not established"
             />
           )}
         </DataSurface>
@@ -1227,13 +1274,11 @@ function fmtTs(ts: string | null | undefined): string {
  * OpenActionsCard — the open action queue, SCOPED to the actions that clear THIS workstream
  * (`workstreamActions.pure`), not the whole queue. `action_queue_open` stays plan-unscoped and
  * cache-shared across pages; the workstream filter is applied client-side off `action_kind`.
- * Advisory tracks (e.g. external_writer) own no engine action kind, so they show a
- * dedicated advisory empty state instead of the generic "nothing queued".
+ * Tracks with no owned action kind don't render this card.
  */
 function OpenActionsCard({ workstream }: { workstream: Workstream }) {
   const q = useMigrationQuery('action_queue_open', {});
   type Row = NonNullable<typeof q.data>[number];
-  const advisory = isAdvisoryWorkstream(workstream);
 
   const columns: Column<Row>[] = [
     {
@@ -1252,16 +1297,14 @@ function OpenActionsCard({ workstream }: { workstream: Workstream }) {
               />
             ) : null}
           </span>
-          {r.full_name ? (
-            <span
-              className="truncate font-mono text-[10px] text-muted-foreground"
-              title={r.full_name}
-            >
-              {r.full_name}
-            </span>
-          ) : null}
+          <span className="break-all font-mono text-xs"><IssueScope row={r} /></span>
         </div>
       ),
+    },
+    {
+      key: 'evidence',
+      header: 'Evidence and next check',
+      render: (r) => <ActionGuidance row={r} />,
     },
     {
       key: 'status',
@@ -1281,16 +1324,16 @@ function OpenActionsCard({ workstream }: { workstream: Workstream }) {
         <div className="flex max-w-[220px] flex-col gap-0.5 text-sm">
           {r.assignee ? (
             <span className="truncate" title={r.assignee}>
-              {r.assignee}
+              Assignee: {r.assignee}
             </span>
           ) : (
             <span className="text-muted-foreground">Unassigned</span>
           )}
           {r.owner ? (
             <span className="truncate text-xs text-muted-foreground" title={r.owner}>
-              {r.owner}
+              Owner: {r.owner}
             </span>
-          ) : null}
+          ) : <span className="text-xs text-muted-foreground">Owner not recorded</span>}
         </div>
       ),
     },
@@ -1307,6 +1350,18 @@ function OpenActionsCard({ workstream }: { workstream: Workstream }) {
       ),
     },
   ];
+
+  // The queue can retain raw pause commands even when the runbook requires inspection.
+  const remediation = (r: Row) => isWorkloadAction(r.action_kind) ? null : (
+    <>
+      {r.remediation_sql && <Field label="Remediation SQL" value={
+        <CopyableName value={r.remediation_sql} className="whitespace-pre-wrap font-mono text-xs" />
+      } />}
+      {r.remediation_api && <Field label="Remediation (API)" value={
+        <CopyableName value={r.remediation_api} className="whitespace-pre-wrap font-mono text-xs" />
+      } />}
+    </>
+  );
 
   const renderExpanded = (r: Row) => (
     <div className="flex flex-col gap-3 py-1 text-sm">
@@ -1327,34 +1382,7 @@ function OpenActionsCard({ workstream }: { workstream: Workstream }) {
           {r.notes || <span className="text-muted-foreground">No notes yet.</span>}
         </p>
       </div>
-      {r.detail ? (
-        <div className="flex flex-col gap-1">
-          <span className="text-xs font-medium uppercase tracking-wide text-muted-foreground">
-            Detail
-          </span>
-          <p className="whitespace-pre-wrap text-foreground">{r.detail}</p>
-        </div>
-      ) : null}
-      {r.remediation_sql ? (
-        <div className="flex flex-col gap-1">
-          <span className="text-xs font-medium uppercase tracking-wide text-muted-foreground">
-            Remediation SQL
-          </span>
-          <pre className="overflow-x-auto rounded-md border border-border bg-background p-2 font-mono text-[11px] text-foreground">
-            {r.remediation_sql}
-          </pre>
-        </div>
-      ) : null}
-      {r.remediation_api ? (
-        <div className="flex flex-col gap-1">
-          <span className="text-xs font-medium uppercase tracking-wide text-muted-foreground">
-            Remediation (API)
-          </span>
-          <pre className="overflow-x-auto rounded-md border border-border bg-background p-2 font-mono text-[11px] text-foreground">
-            {r.remediation_api}
-          </pre>
-        </div>
-      ) : null}
+      {remediation(r)}
     </div>
   );
 
@@ -1368,17 +1396,15 @@ function OpenActionsCard({ workstream }: { workstream: Workstream }) {
               <FileText className="size-3.5 shrink-0 text-muted-foreground" aria-label="Has notes" />
             ) : null}
           </span>
-          {r.full_name ? (
-            <span className="break-all font-mono text-[10px] text-muted-foreground">
-              {r.full_name}
-            </span>
-          ) : null}
+          <span className="break-all font-mono text-xs"><IssueScope row={r} /></span>
         </div>
         <div className="flex shrink-0 items-center gap-1">
           <Badge variant={r.blocking ? 'destructive' : 'outline'}>{r.status}</Badge>
           {r.blocking ? <Badge variant="secondary">blocking</Badge> : null}
         </div>
       </div>
+      <ActionGuidance row={r} />
+      {remediation(r)}
       <div className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-sm">
         <span className="text-muted-foreground">Assignee</span>
         <span>{r.assignee || <span className="text-muted-foreground">Unassigned</span>}</span>
@@ -1404,36 +1430,30 @@ function OpenActionsCard({ workstream }: { workstream: Workstream }) {
 
   return (
     <Card>
-      <SectionHeader
-        copy={advisory ? SECTION_COPY.workstreams.openActionsAdvisory : SECTION_COPY.workstreams.openActions}
-      />
+      <SectionHeader copy={SECTION_COPY.workstreams.openActions} />
       <CardContent>
         <DataSurface
           result={q}
-          emptyTitle="No open actions"
-          emptyDescription="Nothing is queued right now."
+          emptyTitle="No open actions listed"
+          emptyDescription="Check workload status and any deferred decisions separately."
         >
           {(rows) => {
             const scoped = actionsForWorkstream(rows, workstream);
             if (scoped.length === 0) {
               return (
                 <div className="flex flex-col items-center gap-1 py-8 text-center">
-                  <p className="text-sm font-medium text-foreground">
-                    {advisory ? 'No engine actions for this track' : 'No open actions'}
-                  </p>
+                  <p className="text-sm font-medium text-foreground">No open actions listed</p>
                   <p className="max-w-md text-xs text-muted-foreground">
-                    {advisory
-                      ? 'This workstream is advisory — remediate the flagged tables above by hand; the engine queues nothing to run.'
-                      : 'Nothing is queued for this workstream right now.'}
+                    Check workload status and any deferred decisions separately.
                   </p>
                 </div>
               );
             }
             return (
-              <PagedTable
+              <EvidenceTable
                 rows={scoped}
                 columns={columns}
-                getRowKey={(r) => r.action_key}
+                getRowKey={(r, i) => r.action_key || JSON.stringify([r.action_kind, r.full_name, r.target_id, i])}
                 caption={`${scoped.length} open action${scoped.length === 1 ? '' : 's'}`}
                 renderExpanded={renderExpanded}
                 renderCard={renderCard}

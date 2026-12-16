@@ -6,6 +6,7 @@
  *
  * No React/AppKit/network/clock — plain data in, plain data out.
  */
+import { z } from 'zod';
 import { preconvertReaderWarning } from '../../lib/compatOpenApis.pure';
 import {
   convertPrechecks,
@@ -15,7 +16,6 @@ import {
 } from '../../lib/convertPrechecks.pure';
 
 type Cell = string | number | boolean | null | undefined;
-const num = (v: Cell): number => Number(v ?? 0) || 0;
 
 export interface BulkPreflightMember {
   wave_id: string;
@@ -24,17 +24,12 @@ export interface BulkPreflightMember {
   converting?: Cell;
 }
 
-/**
- * The members a bulk convert acts on, capped at `cap` (bulk_max_parallel). A resume converts only
- * members with DRY_RUN_OK/CONVERTING tables (D4), so only those are checked. Members beyond the
- * cap come back as `unchecked` — named, never silently dropped.
- */
+/** This cap applies only to optional advisory reads, never to the batch review. */
 export function bulkPreflightTargets<T extends BulkPreflightMember>(
   members: readonly T[],
-  resume: boolean,
   cap: number,
 ): { checked: T[]; unchecked: T[] } {
-  const acting = resume ? members.filter((m) => num(m.dry_run_ok) + num(m.converting) > 0) : [...members];
+  const acting = members.filter((m) => (m.converting === 0 || m.converting === '0') && Number(m.dry_run_ok) > 0);
   const n = Math.max(0, Math.trunc(cap));
   return { checked: acting.slice(0, n), unchecked: acting.slice(n) };
 }
@@ -45,6 +40,30 @@ export interface MemberPreflight {
   data: PreflightLike | null;
   error: string | null;
   loading: boolean;
+}
+
+const coverage = z.enum(['VERIFIED', 'UNVERIFIED', 'NOT_REQUIRED']).nullable();
+const count = z.int().nonnegative();
+const preview = z.object({
+  target: z.string(), resolved_as: z.literal('wave'), plan_run_id: z.string(), wave_id: z.string(),
+  verdict: z.string(), blockers: z.array(z.object({ full_name: z.string(), blocker_code: z.string() })),
+  impacts: z.object({
+    authority: z.object({
+      actor: z.string().min(1), total: z.int().positive(), not_authorized: count,
+      unevaluated: count, unverified: count, text: z.string().optional(),
+    }).refine((a) => a.unevaluated <= a.not_authorized && a.not_authorized <= a.total),
+    freeze: z.object({ coverage: z.object({ compaction: coverage, stream: coverage, writer: coverage }) }),
+    external_readers: z.object({ undecided: z.array(z.string()), fgac_required: z.array(z.string()) }),
+  }),
+});
+
+/** A reused wave ordinal can name different work after a replan. */
+export function checkedWavePreview(plan: string, m: Omit<MemberPreflight, 'data'> & { data: unknown }): MemberPreflight {
+  const result = preview.safeParse(m.data);
+  if (m.loading || m.error !== null) return { ...m, data: null };
+  if (!result.success || result.data.plan_run_id !== plan || result.data.wave_id !== m.wave_id
+    || result.data.target !== `wave:${m.wave_id}`) return { ...m, data: null, error: 'Incomplete or stale preview.' };
+  return { ...m, data: result.data };
 }
 
 export interface BulkPrecheckRow {
@@ -101,9 +120,10 @@ export function rollupBulkPrechecks(members: readonly MemberPreflight[]): BulkPr
       if (c.status === 'blocked') {
         blocked.push(pm.label);
         blockedDetail ??= `${pm.label}: ${c.detail}`;
-      } else if (c.status === 'unknown') {
+      } else if (c.status === 'unknown' || c.id === 'location') {
+        // A missing blocker in this advisory response is not positive proof of a storage root.
         unknown.push(pm.label);
-        unknownDetail ??= `${pm.label}: ${c.detail}`;
+        unknownDetail ??= `${pm.label}: ${template.detail}`;
       } else {
         passed.push(pm.label);
       }

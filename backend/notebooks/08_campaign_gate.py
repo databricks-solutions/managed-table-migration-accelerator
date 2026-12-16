@@ -8,10 +8,8 @@
 # MAGIC - `mode=resolve` — split `target_schema` (`catalog.schema`) into `catalog_filter` /
 # MAGIC   `schema_filter` and publish them as task values so the downstream dry-run task is
 # MAGIC   scoped to exactly that schema.
-# MAGIC - `mode=decide` — read `wave_status` for `target_schema`, call
-# MAGIC   `conductor.schema_go_decision`, print GO / NO-GO + the exact convert command, and
-# MAGIC   publish `schema_go` (`true`/`false`). The campaign STOPS here — the operator runs
-# MAGIC   the convert deliberately.
+# MAGIC - `mode=decide` — check current evidence and publish `schema_go` (`true`/`false`).
+# MAGIC   GO means ready for individual review. The campaign stops here.
 
 # COMMAND ----------
 
@@ -25,14 +23,13 @@ dbutils.widgets.text("manifest_catalog", "main", "Manifest catalog")
 dbutils.widgets.text("manifest_schema", "migration", "Manifest schema")
 dbutils.widgets.text("target_schema", "", "Exact catalog.schema")
 dbutils.widgets.dropdown("include_streaming", "false", ["true", "false"], "Include streaming waves")
-dbutils.widgets.text("confirm_compaction_paused", "false", "Echoed into the printed convert command")
+dbutils.widgets.text("confirm_compaction_paused", "false", "Deprecated; ignored by this preparation job")
 
 MODE = dbutils.widgets.get("mode").strip()
 MANIFEST_CATALOG = dbutils.widgets.get("manifest_catalog").strip()
 MANIFEST_SCHEMA = dbutils.widgets.get("manifest_schema").strip()
 TARGET_SCHEMA = dbutils.widgets.get("target_schema").strip()
 INCLUDE_STREAMING = dbutils.widgets.get("include_streaming").strip().lower() == "true"
-CONFIRM_COMPACTION_PAUSED = dbutils.widgets.get("confirm_compaction_paused").strip().lower() == "true"
 
 # COMMAND ----------
 
@@ -71,12 +68,11 @@ from datetime import datetime, timezone
 
 from migration import conductor as cd
 from migration import gate_eval as ge
-from migration import lineage as ln
 from migration import progress as pg
 from migration import run_ledger as rl
 from migration import stage_ledger as sl
 
-if "." not in TARGET_SCHEMA:
+if TARGET_SCHEMA.count(".") != 1 or not all(part.strip() for part in TARGET_SCHEMA.split(".")):
     raise ValueError(f"target_schema must be 'catalog.schema', got {TARGET_SCHEMA!r}")
 CATALOG, SCHEMA = TARGET_SCHEMA.split(".", 1)
 
@@ -126,43 +122,24 @@ if MODE == "resolve":
 # COMMAND ----------
 
 if MODE == "decide":
-    wave_status_fqn = pg.wave_status_view_fqn(MANIFEST_CATALOG, MANIFEST_SCHEMA)
-    wave_plan_fqn = ln.wave_plan_fqn(MANIFEST_CATALOG, MANIFEST_SCHEMA)
-
-    rows = [r.asDict(recursive=True) for r in spark.table(wave_status_fqn).collect()]
-    group_key_by_wave = {
-        r["wave_id"]: r["group_key"]
-        for r in spark.sql(f"SELECT DISTINCT wave_id, group_key FROM {wave_plan_fqn}").collect()
-    }
-    for r in rows:
-        r["group_key"] = group_key_by_wave.get(r.get("wave_id"))
-
-    decision = cd.schema_go_decision(rows, TARGET_SCHEMA, include_streaming=INCLUDE_STREAMING)
-    command = cd.build_exact_command({
-        "kind": cd.STEP_CONVERT,
-        "target_schema": TARGET_SCHEMA,
-        "bundle_target": os.environ.get("BUNDLE_TARGET", "dev"),
-    })
+    snapshot = pg.read_recommendation_snapshot(spark, MANIFEST_CATALOG, MANIFEST_SCHEMA)
+    if not snapshot["estate"]["evidence_complete"]:
+        decision = {"go": False, "reason": "Incomplete or stale evidence. Refresh before review."}
+    elif snapshot["extras"].get(TARGET_SCHEMA, {}).get("recovery"):
+        decision = {"go": False, "reason": "Review outstanding recovery work first."}
+    else:
+        decision = cd.schema_go_decision(snapshot["waves"], TARGET_SCHEMA, include_streaming=INCLUDE_STREAMING)
 
     print("=" * 78)
     print(f"GATE DECISION for {TARGET_SCHEMA}: {'GO' if decision['go'] else 'NO-GO'}")
     print(f"Reason: {decision['reason']}")
-    if decision["go"]:
-        print("This gated campaign STOPS here (no convert). Run the deliberate convert step:")
-        print(f"  {command}")
-        if not CONFIRM_COMPACTION_PAUSED:
-            print("  NOTE: pass confirm_compaction_paused=true only after pausing OPTIMIZE/compaction.")
-    else:
-        print("Fix the reason above (blockers / dry-run) before converting this schema.")
+    print("Preparation stops here. GO is for individual wave review only; it never authorizes conversion.")
     print("=" * 78)
 
     # Persist the GO/NO-GO evaluation (append-only) so a read-only UI can show it without
     # recomputing conductor.schema_go_decision. verdict + reason are byte-identical to the
     # printed decision. Schema-level verdict -> wave_id is NULL. Failure-isolated.
-    _plan_run_id = next(
-        (r.get("plan_run_id") for r in rows
-         if r.get("group_key") == TARGET_SCHEMA and r.get("plan_run_id")), None
-    )
+    _plan_run_id = snapshot["plan_run_id"]
     try:
         ge.ensure_gate_eval_table(spark, MANIFEST_CATALOG, MANIFEST_SCHEMA)
     except Exception as _ge_ex:  # noqa: BLE001
@@ -174,8 +151,7 @@ if MODE == "decide":
         plan_run_id=_plan_run_id, wave_id=None, group_key=TARGET_SCHEMA,
         catalog=CATALOG, schema=SCHEMA, include_streaming=INCLUDE_STREAMING,
         detail=json.dumps({"go": bool(decision["go"]), "reason": decision["reason"],
-                           "target_schema": TARGET_SCHEMA, "include_streaming": INCLUDE_STREAMING,
-                           "command": command}),
+                           "target_schema": TARGET_SCHEMA, "include_streaming": INCLUDE_STREAMING}),
         source="08_campaign_gate:decide", operator=_operator(), job_run_id=_job_run_id(),
     )])
 

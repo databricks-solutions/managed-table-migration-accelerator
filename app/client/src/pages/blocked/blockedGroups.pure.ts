@@ -5,9 +5,10 @@
  * is dropped, re-derived or re-classified beyond the eligibility the engine wrote.
  */
 import { BLOCKER_COPY } from '../../lib/sectionCopy';
+import { blockerCode, heldTableCount } from './attention.pure';
 
 export interface BlockedRowLike {
-  full_name: string;
+  full_name: string | null;
   eligibility: string | null;
   blockers: string | null;
   blocker_code: string | null;
@@ -37,35 +38,29 @@ export interface BlockedSection<R> {
 
 const AUTO_OPEN_MAX_TABLES = 3;
 
-/** The row's blocker code: the runbook's, else the first token of the manifest's `blockers`. */
-function codeOf(r: BlockedRowLike): string {
-  const code = (r.blocker_code ?? '').trim();
-  if (code) return code;
-  const first = (r.blockers ?? '').split(/[,;\s]+/).find((t) => t.trim() !== '');
-  return first ?? 'unknown';
-}
-
 /** Blocked first, then Needs review; each grouped by blocker code, largest group first. */
 export function blockedSections<R extends BlockedRowLike>(rows: readonly R[]): BlockedSection<R>[] {
   return (['BLOCKED', 'NEEDS_REVIEW'] as const).map((eligibility) => {
     const mine = rows.filter((r) => (r.eligibility === 'BLOCKED' ? 'BLOCKED' : 'NEEDS_REVIEW') === eligibility);
     const byCode = new Map<string, R[]>();
     for (const r of mine) {
-      const code = codeOf(r);
-      byCode.set(code, [...(byCode.get(code) ?? []), r]);
+      const code = blockerCode(r);
+      const existing = byCode.get(code);
+      if (existing) existing.push(r);
+      else byCode.set(code, [r]);
     }
     const groups = [...byCode.entries()]
       .map(([code, groupRows]) => ({
         code,
         title: BLOCKER_COPY[code]?.title ?? code,
         fix: BLOCKER_COPY[code]?.fix ?? null,
-        tables: new Set(groupRows.map((r) => r.full_name)).size,
+        tables: heldTableCount(groupRows),
         rows: groupRows,
         autoOpen: false,
       }))
       .sort((a, b) => b.tables - a.tables || a.code.localeCompare(b.code));
     for (const g of groups) g.autoOpen = groups.length === 1 || g.tables <= AUTO_OPEN_MAX_TABLES;
-    return { eligibility, tables: new Set(mine.map((r) => r.full_name)).size, groups };
+    return { eligibility, tables: heldTableCount(mine), groups };
   });
 }
 

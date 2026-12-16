@@ -79,7 +79,7 @@ function scopeLabelOf(scope: string | null | undefined): string | null {
 
 function sourceLabelOf(root: string | null, count: number): string {
   if (count <= 0 || (root === null && count === 0)) {
-    return 'unknown — no external path recorded';
+    return 'unknown — source root unavailable';
   }
   if (root !== null) return root;
   return `${count} source locations`;
@@ -90,13 +90,13 @@ function copyFor(status: ManagedStatus, sourceRoot: string | null, count: number
   switch (status) {
     case 'CONFIGURED':
       // The managed root itself is shown in the panel; the copy states the movement.
-      return `Convert copies your data from ${from} to the managed root below. Original files stay in place; nothing is deleted now.`;
+      return `Conversion copies data from ${from} into managed storage. The managed root is not the exact table path. Keep the original files for rollback.`;
     case 'NOT_EVALUATED':
-      return 'The dry-run resolves the managed destination for this scope — run it to see where convert will move the data.';
+      return 'Use a dry run to check the managed root for this scope.';
     case 'NOT_CONFIGURED':
       return 'No managed location is configured for this scope — convert is blocked until one is set (schema, catalog, or metastore).';
     case 'UNRESOLVED':
-      return 'The managed location could not be resolved — convert fails closed until it can. Re-run the dry-run after fixing access.';
+      return 'Conversion fails closed when the managed location cannot be verified. Inspect the lookup error and check readiness again.';
   }
 }
 

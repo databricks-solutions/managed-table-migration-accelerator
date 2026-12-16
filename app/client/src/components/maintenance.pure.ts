@@ -2,7 +2,7 @@
  * Pure logic for the Maintenance surface (post-convert cleanup + rollback). Node-testable,
  * no React: row→option mapping for the searchable pickers and the rollback scope XOR.
  */
-import { parseTimestampMs, formatAgo } from '../lib/relativeTime';
+import { utcTime } from '../pages/convert/recoveryReview.pure';
 
 export type BadgeTone = 'ready' | 'waiting' | 'expiring' | 'muted';
 
@@ -10,77 +10,62 @@ export type BadgeTone = 'ready' | 'waiting' | 'expiring' | 'muted';
  *  verbatim as the job's `full_name` parameter. */
 export interface TableOption {
   full_name: string;
-  /** One-line context under the name (state/size + converted-ago). */
+  /** One-line context under the name (state/size + operation-specific deadline). */
   secondary: string;
   /** Extra search tokens (catalog, schema, table_name, …) matched by the combobox. */
   keywords: string[];
   badge?: { label: string; tone: BadgeTone };
 }
 
-/** Minimal row shapes (only the fields used) — decoupled from the generated query types so
- *  the mappers stay trivially testable, mirroring the replan.pure convention. */
-export interface CleanupRow {
+interface PickerRow {
   full_name: string;
   catalog: string;
   schema: string;
   table_name: string;
-  size_band: string;
-  po_enabled: boolean;
-  converted_at: string | null;
-  days_since_convert: number;
+  deadline_at: string | null;
+  disposition: string | null;
 }
 
-export interface RollbackRow {
-  full_name: string;
-  catalog: string;
-  schema: string;
-  table_name: string;
+export interface CleanupRow extends PickerRow {
+  size_band?: string | null;
+  po_enabled: boolean | null;
+}
+
+export interface RollbackRow extends PickerRow {
   state: string;
-  converted_at: string | null;
-  days_since_convert: number;
-  within_window: boolean;
-  days_left: number;
+  within_window: boolean | null;
 }
 
-function convertedAgo(converted_at: string | null, nowMs: number): string {
-  const ms = parseTimestampMs(converted_at);
-  return ms == null ? 'convert date unknown' : `converted ${formatAgo(ms, nowMs)}`;
+/** Format the warehouse timestamp at full precision. Neither picker computes a window. */
+export function pickerUtc(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  return utcTime(value)?.replace('T', ' ').replace('Z', ' UTC') ?? null;
 }
 
-/**
- * A cleanup candidate. Every row is already past the 14-day window (the query hard-filters),
- * so a non-PO table is "ready" to VACUUM. PO-managed tables are auto-cleaned by Predictive
- * Optimization and job_07 skips them, so they render muted ("VACUUM skipped") — visible, not
- * hidden; selecting one is a safe no-op.
- */
-export function cleanupOption(row: CleanupRow, nowMs: number): TableOption {
-  const ago = convertedAgo(row.converted_at, nowMs);
+const unavailable = { label: 'Check unavailable', tone: 'muted' } as const;
+const review = { label: 'Review', tone: 'waiting' } as const;
+
+export function cleanupOption(row: CleanupRow, _nowMs?: number): TableOption {
+  const deadline = pickerUtc(row.deadline_at);
   return {
     full_name: row.full_name,
-    secondary: row.po_enabled
-      ? `${row.size_band} · ${ago} · PO auto-cleaned`
-      : `${row.size_band} · ${ago}`,
+    secondary: [row.size_band, deadline ? `Cleanup after ${deadline}` : 'Cleanup deadline unknown'].filter(Boolean).join(' · '),
     keywords: [row.catalog, row.schema, row.table_name].filter(Boolean),
-    badge: row.po_enabled
-      ? { label: 'VACUUM skipped', tone: 'muted' }
-      : { label: 'ready', tone: 'ready' },
+    badge: deadline && row.disposition === 'ELIGIBLE' && row.po_enabled === false ? review
+      : row.disposition === 'SKIP_PO' && row.po_enabled === true ? { label: 'No VACUUM', tone: 'muted' }
+      : unavailable,
   };
 }
 
-/**
- * A rollback candidate. Within the window it shows days-left ("expiring"); past it, the row
- * stays visible but muted ("window closed") so the operator sees WHY it can't be picked
- * (job_06 re-checks the 14-day age at mutation time regardless).
- */
-export function rollbackOption(row: RollbackRow, nowMs: number): TableOption {
-  const ago = convertedAgo(row.converted_at, nowMs);
+export function rollbackOption(row: RollbackRow, _nowMs?: number): TableOption {
+  const deadline = pickerUtc(row.deadline_at);
   return {
     full_name: row.full_name,
-    secondary: `${row.state} · ${ago}`,
+    secondary: `${row.state} · ${deadline ? `Rollback before ${deadline}` : 'Rollback deadline unknown'}`,
     keywords: [row.catalog, row.schema, row.table_name, row.state].filter(Boolean),
-    badge: row.within_window
-      ? { label: `${row.days_left}d left`, tone: 'expiring' }
-      : { label: 'window closed', tone: 'muted' },
+    badge: deadline && row.disposition === 'ELIGIBLE' && row.within_window === true ? review
+      : deadline && row.disposition === 'EXPIRED' && row.within_window === false ? { label: 'Window closed', tone: 'muted' }
+      : unavailable,
   };
 }
 

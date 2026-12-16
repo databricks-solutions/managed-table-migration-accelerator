@@ -36,8 +36,16 @@ repo. It has 11 pages, ordered by the migration lifecycle:
 | Consumers & Runtime | Who reads and writes each table and on which runtime. |
 | Storage & Region | Storage locations and regions. |
 | Coverage & Estate | Signal coverage across the estate (`coverage_report`, `coverage_matrix`). |
-| Next action | The conductor's current recommendation. |
+| Next action | The latest checked estate disposition and remaining reasons, or `UNKNOWN`. |
 | Freeze & actions | The freeze ledger and the open freeze and restore actions. |
+
+For a next step, check the [conductor snapshot](./10-cockpit-and-conductor.md#read-the-conductor-disposition).
+The dashboard checks the newest publication against the current plan, wave
+membership and inventory. A stale or missing result, including a failed read,
+means `UNKNOWN`: refresh `08` and recheck. Never use an older command. The
+wave display flags interrupted or claimed work for review. Neither a wave
+marked `DONE` nor a rounded 100% proves completion. For an exact operation,
+[verify the run](./08-conversion-and-validation.md#verify-a-run) separately.
 
 Table names are fully qualified through `${var.dataset_catalog}.${var.dataset_schema}`, which the
 bundle substitutes into the inlined JSON, so nothing hardcodes a catalog or schema. (The JSON is
@@ -74,7 +82,12 @@ logged and never fails the setup job.
 - **Sources** span the operator surface: `table_manifest`, `wave_plan`, `migration_progress`,
   `wave_status`, `audit_log`, and the action, runbook, freeze and next-step views
   (`action_queue_open`, `migration_runbook`, `freeze_ledger_open`, `migration_next_actions`,
+  `migration_next_actions_by_scope`,
   `action_summary`), with `join_specs` and `sql_snippets` to steer SQL generation.
+- **Ask for evidence.** Request the scope, `snapshot_id`, `as_of`, `plan_run_id`,
+  `disposition` and all `remaining_reasons`. A schema must match the estate
+  publication. `plan_finished` alone cannot tell you whether held tables remain.
+  Only `FINISHED` proves completion for that scope.
 - **Strict `serialized_space` shape (v2).** `join_specs[].left` / `right` are objects
   (`{identifier, alias}`), each `sql` array is
   `[condition, "--rt=FROM_RELATIONSHIP_TYPE_<CARDINALITY>--"]`, and `data_sources.tables` must be

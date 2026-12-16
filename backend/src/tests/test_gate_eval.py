@@ -7,6 +7,7 @@ FAILURE-ISOLATION guarantee: a broken telemetry write must never mask a gate's r
 """
 
 import os
+import sqlite3
 import sys
 
 import pytest
@@ -37,6 +38,13 @@ def test_build_row_generates_stable_id_and_coerces_types():
     assert row["evaluation_id"]  # auto-generated UUID
     assert row["passed"] is True  # bool coercion
     assert row["item_count"] == 0  # None -> 0
+
+
+def test_unavailable_coverage_has_no_gap_count():
+    row = ge.build_gate_eval_row(
+        gate_kind=ge.GATE_COMPACTION_COVERAGE, evaluated_at=None, verdict="UNKNOWN",
+        passed=False, reason="unavailable", item_count=None)
+    assert row["item_count"] is None
 
 
 def test_build_row_preserves_supplied_evaluation_id():
@@ -144,12 +152,30 @@ def test_latest_view_sql_dedups_per_key():
     assert "main.migration.wave_gate_latest" in sql
     assert "main.migration.wave_gate_evaluation" in sql
     assert "ROW_NUMBER() OVER" in sql
-    assert "PARTITION BY plan_run_id, wave_id, gate_kind" in sql
+    assert "PARTITION BY plan_run_id, wave_id, gate_kind, source" in sql
     assert "ORDER BY evaluated_at DESC, evaluation_id DESC" in sql
     assert "WHERE _rn = 1" in sql
     # Never SELECT * — every declared column is projected explicitly.
     for col in ge.GATE_EVAL_COLUMN_NAMES:
         assert col in sql
+
+
+def test_advisory_refresh_does_not_hide_authoritative_failure():
+    # Execute the actual projection/window against a tiny in-memory table (no Spark).
+    sql = ge.create_gate_eval_latest_view_sql("main", "migration")
+    query = sql.split(" AS\n", 1)[1].replace("main.migration.wave_gate_evaluation", "evaluations")
+    with sqlite3.connect(":memory:") as db:
+        db.row_factory = sqlite3.Row
+        db.execute(f"CREATE TABLE evaluations ({', '.join(ge.GATE_EVAL_COLUMN_NAMES)})")
+        db.executemany(
+            "INSERT INTO evaluations (plan_run_id, wave_id, gate_kind, evaluated_at, source, verdict) "
+            "VALUES ('p', 'w', 'COMPACTION_COVERAGE', ?, ?, ?)",
+            [(1, "04_convert", "FAIL"), (2, "03c_freeze", "FAIL"),
+             (3, "03_dry_run", "UNKNOWN"), (4, "03c_freeze", "PASS")])
+        result = db.execute(query)
+        assert tuple(c[0] for c in result.description) == ge.GATE_EVAL_COLUMN_NAMES
+        assert {(r["source"], r["verdict"]) for r in result} == {
+            ("04_convert", "FAIL"), ("03_dry_run", "UNKNOWN"), ("03c_freeze", "PASS")}
 
 
 def test_create_table_sql_is_plain_delta_unpartitioned():

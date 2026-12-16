@@ -28,18 +28,18 @@ There is one engine and three front doors onto it.
 - **Notebooks and jobs are the engine.** Every stage is a Databricks Workflow job wrapping a
   notebook under `backend/notebooks/`. A **human** triggers conversions from these jobs. The
   engine holds all the logic and enforces every safety gate at mutation time.
-- **The app is a read/reflect and trigger-one-job UI.** The `app/` Databricks App reads the
-  same control Delta tables and triggers the same jobs. Its guiding sentence is "the app
-  reflects; the job enforces": it surfaces state and launches one job per click, and the
-  job re-checks every gate independently.
+- **The app shows progress and launches supported jobs.** The `app/` Databricks App reads
+  the same control Delta tables. The [current dialogs](./12-using-the-app.md) cannot
+  submit the approvals for conversion, rollback or cleanup.
 - **Genie Code drives the same app in plain language.** The app is also an MCP server
   (`POST /mcp`), so Genie Code, the Databricks assistant, can read status and launch stages
   through governed tools. Every tool that changes something needs `confirm=true`, and the job
   still enforces every gate. See [Genie Code MCP](./15-genie-code-mcp.md).
 
 > **You build the tooling; a human runs the conversion.** There is no unattended convert
-> path. Stage `04_convert` requires an explicit selector and a confirmation flag, and the
-> gated campaign job (`job_10_campaign`) deliberately stops short of converting.
+> path. Stage `04_convert` requires an explicit scope and separate confirmations for
+> paused compaction and the VACUUM window. The gated campaign job
+> (`job_10_campaign`) deliberately stops short of converting.
 
 ## Golden safety rules
 
@@ -51,7 +51,10 @@ integration:
 - **Never hard-delete data. Never run `VACUUM` inside the 14-day rollback window.**
 - **Never put credentials, tokens, or secrets in code**: read them from Databricks secret
   scopes.
-- **Everything must be idempotent and re-runnable**: `SET MANAGED` resumes if interrupted.
+- **Keep operations idempotent and inspect interruptions before resuming.**
+  Although `SET MANAGED` supports resumption, a new job does not automatically
+  adopt an outstanding claim.
+  Use the [single-table recovery procedure](./09-rollback-and-cleanup.md#recover-an-interrupted-operation).
 
 ## Non-negotiable `SET MANAGED` facts
 
@@ -75,7 +78,9 @@ Databricks doc is
 5. **After conversion, restart streaming jobs** (read or write) that touch the table.
 6. **Predictive Optimization auto-deletes old external-location data ~14 days after
    conversion.** If PO is disabled, schedule `VACUUM` after 14 days. **Rollback is only
-   possible within those 14 days.**
+   possible within those 14 days.** The accelerator applies [strict UTC bounds](./09-rollback-and-cleanup.md#which-window-is-open)
+   to the proven conversion cycle. Neither command runs at either cutoff. VACUUM
+   needs its own approval, independent of permission handback.
 7. **Compatibility Mode** is a **separate, post-conversion** feature: it applies to MANAGED
    tables after conversion and is read-only for external (non-Databricks) clients. EXTERNAL
    tables do not support it.

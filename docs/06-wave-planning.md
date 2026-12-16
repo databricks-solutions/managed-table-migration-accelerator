@@ -4,8 +4,8 @@ The wave planner (`backend/notebooks/02_wave_planner.py`, job `job_02_wave_plann
 `backend/src/migration/lineage.py`) sequences all eligible tables into ordered, capped
 **waves** and writes `wave_plan` + `comms_feed`. It reads downstream consumers from
 `system.access.table_lineage` (90 days) to score each table's `blast_radius`, and exports both
-tables as CSV to a UC Volume (`export_volume` widget) for the comms workstream. Convert and
-rollback pin to an exact `(plan_run_id, wave_id)`, so the plan is the unit of execution. This page explains bucketing,
+tables as CSV to a UC Volume (`export_volume` widget) for the comms workstream. A wave ID
+identifies a wave only within its `plan_run_id`. This page explains bucketing,
 the crucial distinction between assignment precedence and execution order, and how one schema
 fans out into several waves.
 
@@ -83,10 +83,12 @@ re-checked at convert time, where undersized compute warns but never blocks.
 
 The conductor writes one recommendation per scope (`group_key`) each run, so a schema the planner
 split into several waves is walked one wave at a time with the same precedence the estate uses
-(started wave first, then a converted wave's finish steps). Each convert / freeze covers exactly
-one wave (`wave_ids` / `plan_run_id`+`wave_id`). Under `wave_grain=catalog` the focus unit is the
+(started wave first, then a converted wave's finish steps). Freeze takes `plan_run_id` and
+`wave_id`; conversion requires a [review of that wave](#plan-identity-and-rewrite-semantics).
+Under `wave_grain=catalog` the focus unit is the
 catalog (its pilot keeps its `catalog.schema` key). Tables discovered after the plan show as
-`unplanned_tables` on the scope and keep it from reading `DONE` until a re-plan.
+`unplanned_tables` on the scope. Refresh the conductor after discovery. Plan
+eligible work when advised; held tables alone call for review, not a re-plan.
 
 ## Parallel-safe bulk batches
 
@@ -118,12 +120,21 @@ a green light). The verdict surfaces per wave in `04_convert` and as dry-run Che
 
 - Every planner run stamps a fresh **`plan_run_id`** (UUID) and `planned_at` on all rows and
   **fully rewrites `wave_plan`**: no stale or partial plan survives.
-- `wave_id` (`wave_00`, `wave_01`, ...) is stable within a plan generation.
-- Convert and rollback resolve a selector to an exact ordered `(plan_run_id, wave_id)` list via
-  `lineage.resolve_wave_targets(...)`; a stale selection fails **before** any mutation
-  (plan-drift guard).
+- `wave_id` (`wave_00`, `wave_01`, ...) can be reused: yesterday's pilot can be today's
+  streaming wave. If `wave_plan` is empty or has missing or mixed generation IDs, stop.
+  Do not pick the latest timestamp or reuse an old recommendation.
 - **Replanning is refused while any table is CONVERTING**: a new `plan_run_id` would
   invalidate the in-flight selectors.
+
+**Single-wave approval covers that wave only**, not its schema or a future wave with the same ID.
+Review every member and the subset proposed for conversion. The `scope_digest` binds
+the plan, wave, bucket and each member's `full_name`, `eligibility`, `state` and
+`state_revision`, including held and completed tables. Swapping one table changes
+the digest even if the count stays the same. For `04`, copy the same review's
+`wave_id` into `wave_ids`, `plan_run_id` into `expected_plan_run_id` and `scope_digest`
+into `expected_scope_digest`. For `11`, `expected_batch_digest` covers **all** member
+waves, including finished ones. A replan or changed review requires fresh consent.
+See [Conversion and validation](./08-conversion-and-validation.md#review-the-conversion-scope).
 
 ## When to re-plan
 
@@ -162,7 +173,10 @@ fully-migrated wave stays `AWAITING_ACTIONS` until its restart, re-share, and Co
 `table_manifest.optimize_run_at`; a run that declined Predictive Optimization also records
 `optimize_po_declined`, shown as `po_declined_tables`.
 
-Both views feed the conductor, the app, and the dashboard's **Next action** page.
+Both views describe progress. Neither `DONE` nor `pct_migrated=100` proves
+completion. Check the current [conductor disposition](./10-cockpit-and-conductor.md#read-the-conductor-disposition)
+for the estate or scope. Use [`bulk_decisions`](./14-bulk-convert.md#read-the-batch-decision)
+for batch advice; `wave_parallel_groups` describes membership, not the next job.
 
 The full `wave_plan` / `wave_status` column lists are authoritative in
 [`backend/docs/contracts/control-tables.md`](../backend/docs/contracts/control-tables.md); the

@@ -23,7 +23,10 @@ TYPE_UNKNOWN = "UNKNOWN"
 ROLE_READ = "READ"
 ROLE_WRITE = "WRITE"
 
-RESTART_ACTION = "stop current job, start new job with same configuration"
+RESTART_ACTION = (
+    "Identify and stop the streaming client before conversion. Restart it with the same "
+    "configuration and existing checkpoint after conversion and after any rollback."
+)
 
 # lineage entity_type values that denote a DLT / Lakeflow Declarative Pipeline.
 DLT_ENTITY_TYPES = {"PIPELINE", "DLT_PIPELINE", "LAKEFLOW_PIPELINE", "DLT"}
@@ -43,8 +46,11 @@ STREAMING_PLAN_COLUMNS: tuple[tuple[str, str], ...] = (
     ("confidence", "STRING"),         # high | medium | low
     ("updated_at", "TIMESTAMP"),
     ("next_scheduled_run_at", "TIMESTAMP"),  # scheduled fire for a triggered stream job; NULL for continuous/DLT
+    ("entity_type", "STRING"),         # raw lineage namespace, not inferred from a history operation
+    ("actor_workspace_id", "STRING"),  # lineage origin, not the workspace running discovery
 )
 STREAMING_PLAN_COLUMN_NAMES: tuple[str, ...] = tuple(c for c, _ in STREAMING_PLAN_COLUMNS)
+STREAM_IDENTITY = ("type", "job_or_pipeline_id", "role", "entity_type", "actor_workspace_id")
 
 
 def streaming_plan_fqn(manifest_catalog: str, manifest_schema: str) -> str:
@@ -157,6 +163,16 @@ def microbatch_cadence(
 # Plan building
 # --------------------------------------------------------------------------- #
 
+def lineage_workspace_id(row: dict) -> Optional[str]:
+    """Read the lineage origin from a raw event or its persisted detail, never discovery."""
+    return _as_str(row.get("actor_workspace_id", row.get("workspace_id")))
+
+
+def stream_identity(row: dict) -> tuple:
+    """One relationship within a table, including the actor's namespace and origin."""
+    return tuple(row.get(key) for key in STREAM_IDENTITY)
+
+
 def build_plan_row(
     full_name: str,
     job_or_pipeline_id: Optional[str],
@@ -164,6 +180,9 @@ def build_plan_row(
     role: str,
     owner: Optional[str],
     confidence: str,
+    *,
+    entity_type: Optional[str] = None,
+    actor_workspace_id: Optional[str] = None,
 ) -> dict:
     return {
         "full_name": full_name,
@@ -173,6 +192,8 @@ def build_plan_row(
         "owner": owner,
         "restart_action": RESTART_ACTION,
         "confidence": confidence,
+        "entity_type": entity_type,
+        "actor_workspace_id": _as_str(actor_workspace_id),
     }
 
 
@@ -186,7 +207,7 @@ def streaming_plan_for_table(
     """Build the restart-plan rows for one table.
 
     ``lineage_events`` is a list of dicts each with keys: role (READ|WRITE),
-    entity_type, entity_id, created_by.
+    entity_type, entity_id, workspace_id, created_by.
 
     Signals, in priority order:
       1. DLT pipelines from lineage              -> type DLT,   confidence high
@@ -198,23 +219,22 @@ def streaming_plan_for_table(
     seen: set = set()
     events = list(lineage_events or [])
 
-    def _add(jid, type_, role, owner, conf):
-        key = (jid, type_, role)
+    def _add(event, type_, conf):
+        row = build_plan_row(
+            full_name, _as_str(event.get("entity_id")), type_, event.get("role") or ROLE_WRITE,
+            event.get("created_by"), conf, entity_type=event.get("entity_type"),
+            actor_workspace_id=lineage_workspace_id(event),
+        )
+        key = stream_identity(row)
         if key in seen:
             return
         seen.add(key)
-        rows.append(build_plan_row(full_name, jid, type_, role, owner, conf))
+        rows.append(row)
 
     # 1) DLT / Lakeflow pipelines (read or write) from lineage.
     for ev in events:
         if is_dlt_entity(ev.get("entity_type")):
-            _add(
-                _as_str(ev.get("entity_id")),
-                TYPE_DLT,
-                ev.get("role") or ROLE_WRITE,
-                ev.get("created_by"),
-                "high",
-            )
+            _add(ev, TYPE_DLT, "high")
 
     # 2) Structured-streaming sink confirmed by history (a WRITE relationship).
     if streaming_history:
@@ -224,19 +244,13 @@ def streaming_plan_for_table(
         ]
         if non_dlt_writes:
             for ev in non_dlt_writes:
-                _add(
-                    _as_str(ev.get("entity_id")),
-                    TYPE_STRUCTURED_STREAMING,
-                    ROLE_WRITE,
-                    ev.get("created_by"),
-                    "high",
-                )
+                _add(ev, TYPE_STRUCTURED_STREAMING, "high")
         else:
             # History proves streaming but lineage couldn't attribute a job.
-            _add(None, TYPE_STRUCTURED_STREAMING, ROLE_WRITE, None, "high")
+            _add({}, TYPE_STRUCTURED_STREAMING, "high")
     # 3) Cadence-only fallback (no history op, no DLT) -> probable, low confidence.
     elif microbatch:
-        _add(None, TYPE_UNKNOWN, ROLE_WRITE, None, "low")
+        _add({}, TYPE_UNKNOWN, "low")
 
     return rows
 
@@ -288,32 +302,15 @@ def needs_lineage_reeval(
 
     Return True only when fresh lineage can add something the persisted rows lack:
       - a DLT/Lakeflow pipeline relationship not yet captured, or
-      - a non-DLT WRITE lineage entity that can attribute an as-yet-unattributed
-        ``STRUCTURED_STREAMING`` writer row.
-    Idempotent by construction: once the pipeline row exists / the writer is attributed this
-    returns False, so a steady state never rewrites rows (no per-run churn).
+      - another non-DLT WRITE entity for a history-proven structured stream.
+    A different workspace or entity type is new evidence even when the id is unchanged.
     """
-    events = list(lineage_events or [])
     rows = list(prior_rows or [])
-
-    has_dlt_event = any(is_dlt_entity(e.get("entity_type")) for e in events)
-    has_prior_dlt_row = any(r.get("type") == TYPE_DLT for r in rows)
-    if has_dlt_event and not has_prior_dlt_row:
-        return True
-
-    has_nondlt_write_event = any(
-        (e.get("role") == ROLE_WRITE)
-        and not is_dlt_entity(e.get("entity_type"))
-        and e.get("entity_id")
-        for e in events
-    )
-    has_unattributed_ss_write = any(
-        r.get("type") == TYPE_STRUCTURED_STREAMING
-        and r.get("role") == ROLE_WRITE
-        and not r.get("job_or_pipeline_id")
-        for r in rows
-    )
-    return has_nondlt_write_event and has_unattributed_ss_write
+    prior = {stream_identity(r) for r in rows}
+    history, _ = prior_history_flags(rows)
+    fresh = streaming_plan_for_table(full_name="", lineage_events=lineage_events, streaming_history=history)
+    return any(stream_identity(r) not in prior for r in fresh
+               if r["entity_type"] is not None or r["job_or_pipeline_id"] is not None)
 
 
 # --------------------------------------------------------------------------- #

@@ -505,6 +505,7 @@ def current_identity(spark) -> str:
 
 def read_authority_facts(
     spark, full_names: Iterable[str], *, expected_actor: Optional[str] = None,
+    require_table_rows: bool = False,
     logger: Callable[[str], None] = print,
 ) -> dict:
     """``{full_name: AuthorityFacts}`` read AS ``current_user()`` (thin edge; degrades honestly).
@@ -513,7 +514,9 @@ def read_authority_facts(
     convert). A failed group-membership read is recorded in ``note`` and treated as "not a
     member" (can only make the verdict stricter). When ``expected_actor`` (the convert identity)
     differs from the caller, the caller's grants prove nothing about it: every table is
-    ``UNKNOWN`` with :data:`NOTE_ACTOR_MISMATCH` — never a guess."""
+    ``UNKNOWN`` with :data:`NOTE_ACTOR_MISMATCH` — never a guess. Execution also
+    requires a unique, visible table for each target; discovery and Authorize may
+    need to explain grants for tables the caller cannot yet see."""
     names = sorted({fn for fn in (full_names or []) if fn})
     actor = current_identity(spark)
     if expected_actor and _norm(expected_actor) != _norm(actor):
@@ -526,7 +529,15 @@ def read_authority_facts(
     try:
         for chunk in _chunks(names):
             q = facts_sql(chunk)
-            table_rows += _collect(spark, q["tables"])
+            tables = _collect(spark, q["tables"])
+            if require_table_rows:
+                # Check before assemble_facts collapses duplicates into an owner map.
+                # Inherited grants alone could otherwise authorize a missing table.
+                keys = [(r["table_catalog"], r["table_schema"], r["table_name"]) for r in tables]
+                if (sorted(keys) != sorted(_split(name) for name in chunk)
+                        or any(not _norm(r.get("table_owner")) for r in tables)):
+                    raise ValueError("Missing, duplicate or malformed live table ownership evidence")
+            table_rows += tables
             schema_rows += _collect(spark, q["schemata"])
             catalog_rows += _collect(spark, q["catalogs"])
             for r in _collect(spark, q["table_privileges"]):
@@ -756,7 +767,8 @@ def refresh_authority(
     names = sorted({fn for fn in (full_names or []) if fn})
     if not names:
         return []
-    facts = read_authority_facts(spark, names, expected_actor=expected_actor, logger=logger)
+    facts = read_authority_facts(spark, names, expected_actor=expected_actor,
+                                 require_table_rows=source == SOURCE_CONVERT, logger=logger)
     now = datetime.now(timezone.utc)
     rows = [authority_row(evaluate(facts[fn]), source=source, evaluated_at=now, plan_run_id=plan_run_id,
                           wave_id=wave_id, job_run_id=job_run_id, facts=facts[fn]) for fn in names]
@@ -1040,13 +1052,40 @@ def gate_report(gaps: Iterable[dict], rows_by_fn: Optional[dict] = None) -> list
     return lines
 
 
+def _validate_live_verdicts(rows, names, actor, plan_run_id, wave_id, job_run_id):
+    """Require a bijection with this invocation's targets, not a count of returned verdicts."""
+    expected = list(names)
+    remaining = set(expected)
+    if not _norm(actor) or not expected or len(remaining) != len(expected):
+        raise ValueError("Missing identity or missing/duplicate convert permission targets")
+    for r in rows:
+        name = r.get("full_name")
+        if not isinstance(name, str) or not _split(name) or name not in remaining:
+            raise ValueError("Unexpected, duplicate or malformed convert permission target")
+        remaining.remove(name)
+        if (_norm(r.get("actor")) != _norm(actor) or r.get("source") != SOURCE_CONVERT
+                or r.get("plan_run_id") != plan_run_id or r.get("wave_id") != wave_id
+                or r.get("job_run_id") != job_run_id or r.get("status") not in ALL_STATUSES):
+            raise ValueError(f"Malformed or mismatched live convert permission verdict for {name}")
+        if r["status"] == STATUS_AUTHORIZED and (
+            r.get("reads_ok") is not True or r.get("basis") not in BASIS
+            or r.get("missing") != [] or r.get("grant_requests") != [] or r.get("grant_sql") != []
+        ):
+            raise ValueError(f"Incomplete or contradictory AUTHORIZED verdict for {name}")
+    if remaining:
+        raise ValueError(f"Missing live convert permission verdicts for {sorted(remaining)[:10]}")
+
+
 def build_gate_row(rows: Iterable[dict], *, evaluated_at, plan_run_id: Optional[str], wave_id: Optional[str],
                    group_key: Optional[str], source: str, operator: Optional[str] = None,
-                   job_run_id: Optional[str] = None) -> tuple[dict, list[dict]]:
-    """ONE ``OWNERSHIP_COVERAGE`` gate row from convert-authority verdicts, plus the gaps (pure)."""
+                   job_run_id: Optional[str] = None, expected_names: Optional[Iterable[str]] = None,
+                   expected_actor: Optional[str] = None) -> tuple[dict, list[dict]]:
+    """One permission gate row plus gaps. Execution supplies the expected targets and actor."""
     from . import gate_eval as _ge
 
     rows = list(rows or [])
+    if expected_names is not None:
+        _validate_live_verdicts(rows, expected_names, expected_actor, plan_run_id, wave_id, job_run_id)
     gaps = gate_gaps(rows)
     reason = "\n".join(gate_report(gaps, {r.get("full_name"): r for r in rows})) if gaps else GATE_CLEAN_REASON
     row = _ge.build_gate_eval_row(

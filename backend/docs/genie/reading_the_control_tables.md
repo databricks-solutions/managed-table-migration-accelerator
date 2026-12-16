@@ -29,9 +29,9 @@ This document answers "which control table or view do I read for this question?"
 | What happened, and when (conversions, rollbacks, optimize, cleanup)? | `audit_log` |
 | Which convert or campaign runs happened? | `stage_run_ledger` |
 | How much of the estate did the profiler actually scan? | `coverage_report` |
-| What is the single recommended next step? | `migration_next_actions` (latest `as_of`) |
-| What is the next step for one schema (focus mode)? | `migration_next_actions_by_scope` (latest `as_of`) |
-| What has the team pinned, and why was a pin skipped? | `migration_next_actions.focus_pins` (latest row) |
+| What is the single recommended next step? | `migration_next_actions` (verified estate publication below) |
+| What is the next step for one schema (focus mode)? | `migration_next_actions_by_scope` matched to that estate publication |
+| What has the team pinned, and why was a pin skipped? | `migration_next_actions.focus_pins` on the verified estate row |
 
 ## How to read each object
 
@@ -47,7 +47,7 @@ This document answers "which control table or view do I read for this question?"
 
 - **`action_queue_open`** — the open work queue: one row per outstanding work item (kind, phase, whether it blocks the convert, status, owner). Use it for "what is blocking this?". It shows only `OPEN` / `IN_PROGRESS` rows; `DEFERRED` items are not in it but stay in the runbook. See [Next step and operations](next_step_and_operations.md).
 - **`migration_runbook`** — the single place that gives the **exact statement** for each open item, phase-ordered (`PRE_CONVERT` → `CONVERT` → `POST_CONVERT`) and blocking first. It unions open and deferred work items, planned or in-effect freeze operations, and managed-location blockers. Use it for "what do I run to clear this?" and surface the statement verbatim as guidance a human runs.
-- **`freeze_ledger_open`** — what is currently `PLANNED` or `FROZEN` in the freeze bracket, with the prior state captured for the restore. A `dry_run = true` row is a plan, not a pause in effect. See [Freeze, streams and writers](freeze_streams_and_writers.md).
+- **`freeze_ledger_open`** — recorded workload obligations. A `dry_run = true` row is a preview, not a pause. `FREEZE_PENDING`, `RESTORE_PENDING`, `FAILED` or an unverified effect need inspection; do not replay them. See [Freeze, streams and writers](freeze_streams_and_writers.md).
 
 ### Convert permission
 
@@ -65,14 +65,16 @@ This document answers "which control table or view do I read for this question?"
 
 ### History, runs and coverage
 
-- **`audit_log`** — the append-only history of every action (convert, rollback, validate, cleanup, optimize, defer, opt-in), carrying the plan and wave ids for conversions. Use it for "what happened and when?". A table is "converted" when it has a successful convert row; terminal audit rows are written before the terminal state, so a converted table always has rollback history.
-- **`stage_run_ledger`** — the append-only history of convert and campaign runs (`stage`, `status`, `tables_targeted`, `tables_converted`, `tables_failed`, `no_op`). Use it for "show recent runs".
+- **`audit_log`** — append-only history with conversion plan and wave ids. A successful conversion is a historical event, not proof of current state, validation, verified restart or rollback eligibility.
+- **`stage_run_ledger`** — run summaries (`stage`, `status`, `tables_targeted`, `tables_converted`, `tables_failed`, `no_op`). Neither a green job nor a successful conductor refresh proves all targets succeeded. Check the original attempt's operation receipts and individual effects. Missing proof means unknown.
 - **`coverage_report`** — the profiler's self-check: catalogs visible versus scanned (`catalogs_unscanned`) and a `coverage_disclaimer`. No evidence of coverage is never "the whole estate was scanned".
 
 ### The recommended next step
 
-- **`migration_next_actions`** — the conductor's output, append-only; read the row with the latest `as_of`. It holds the single next step (`next_step_kind`, `next_step_title`), its selector, whether it mutates and is reversible, the `exact_command`, a full `directive`, and the estate rollups. It is the first source for "what should I do next?". See [Next step and operations](next_step_and_operations.md).
-- **`migration_next_actions_by_scope`** — one row per scope per conductor run (same `as_of` as the estate row), with `scope_key`, `scope_status` and a command pinned to the wave. Read the latest `as_of` for focus-mode questions.
+- **`migration_next_actions`** — first select the unique latest `as_of`, before filtering. Require `scope_key='*'`, a nonblank `snapshot_id`, `evidence_complete=true` and the single current `plan_run_id` across all `wave_plan` rows (NULL only when there are no plan rows). A NULL, blank or mixed generation in a nonempty plan is invalid. Never sort plan IDs to choose one.
+- Check freshness before reporting a decision: `estate_discovered_tables` must match the active inventory (exclude `DROPPED`). A `table_manifest.updated_at` or `coverage_report.finished_at` later than `as_of` invalidates the publication even if the count is unchanged. Check the selected wave, group and bucket against the current plan; a missing or stale wave is not a recommendation.
+- **`migration_next_actions_by_scope`** — require one row for the requested `scope_key` matching the estate row's `snapshot_id`, `as_of` and `plan_run_id` (null-safe), with its own complete evidence. A failed scope publication may leave older rows. Do not take an independent latest scope or substitute the estate directive.
+- For both, report the backend `disposition` and all `remaining_reasons`. `plan_finished` can be true with held tables; rounded percentages and `done` cannot declare the estate `FINISHED`. Missing, stale, ambiguous, legacy or incomplete evidence means `UNKNOWN`: refresh the conductor and give no command. An interrupted conversion is inspection work, not a resume instruction. See [Next step and operations](next_step_and_operations.md).
 - **`migration_control_config`** — the one-row handshake (catalog, schema, warehouse id, dashboard id, Genie space id) the jobs and app share. It is configuration, not migration state.
 
 ## Read the views, not the aggregates
@@ -81,7 +83,7 @@ For "how far along", "what remains" and "is this wave ready" questions, read `mi
 
 ## Epistemic rule
 
-These objects record what the scans and jobs observed, not ground truth about the estate. An empty `action_queue_open` for a scope means **no open work was found**, not a proven-clean scope; no `freeze_ledger_open` row means **no freeze is recorded**, not that compaction is proven paused; no `convert_authority` row means **the permission has not been checked**, not that the table may convert; no `migration_next_actions` row means the conductor has not run, not that there is nothing to do. Never read absence as safety: say "no evidence" and, where the blast radius is wide, confirm by hand.
+These objects record what the scans and jobs observed, not ground truth about the estate. An empty `action_queue_open` for a scope means **no open work was found**, not a proven-clean scope; no `freeze_ledger_open` row means **no open freeze is recorded**, not that compaction is proven paused; no `convert_authority` row means **the permission has not been checked**, not that the table may convert; no current `migration_next_actions` row means the recommendation is **unknown**, not that there is nothing to do. Never read absence as safety: say "no evidence" and, where the blast radius is wide, confirm by hand.
 
 ## Related documents
 

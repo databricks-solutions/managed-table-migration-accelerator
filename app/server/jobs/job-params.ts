@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import type { IJobsConfig } from '@databricks/appkit';
+import { VACUUM_WINDOW_CONFIRMATION } from './vacuum-window.pure.js';
 
 /**
  * Run-now parameter schemas for the 19 app-triggerable jobs, from the backend
@@ -25,50 +26,72 @@ const s = () => z.string().optional();
 const b = () => z.boolean().optional();
 const i = () => z.number().int().optional();
 
-/**
- * Shared convert building blocks — used by the `convert` alias here AND the MCP's tightened
- * mtm_convert schema (app/server/mcp/job-tools.ts). Factored so the two schemas cannot drift.
- */
+// Echo the reviewed identity exactly: never trim, split or deduplicate a request.
+const reviewedId = z.string().regex(/^[^,;\s]+$/, 'Supply exactly one reviewed ID without whitespace or separators.');
+export const reviewedDigest = z.string().regex(/^[0-9a-f]{64}$/, 'Supply the reviewed 64-character lowercase SHA-256 digest.');
+const convertConfirmations = {
+  confirm_compaction_paused: z.literal(true, { error: 'Explicitly confirm compaction is paused for the reviewed scope.' }),
+  confirm_vacuum_window: z.literal(true, { error: VACUUM_WINDOW_CONFIRMATION }).describe(VACUUM_WINDOW_CONFIRMATION),
+} as const;
+
+/** A reviewed, named wave is deliberate selection even for streaming. No wider opt-in. */
 export const CONVERT_SELECTOR_FIELDS = {
-  target_schema: s(),
-  wave_ids: s(), // csv
-  bucket: s(),
-  include_streaming: b(),
-  confirm_compaction_paused: b(),
-  convert_max_tables_per_wave: i(),
-  recent_optimize_minutes: i(),
+  wave_ids: reviewedId,
+  expected_plan_run_id: reviewedId,
+  expected_scope_digest: reviewedDigest,
+  ...convertConfirmations,
 } as const;
 
-/** CLI/notebook-only gate-downgrade knobs — deliberately absent from the MCP tool schema. */
-export const CONVERT_DOWNGRADE_FIELDS = {
-  require_pre_convert_actions_cleared: b(),
-  require_compaction_frozen: b(),
-  require_streams_stopped: b(),
-  require_writers_stopped: b(),
-} as const;
+/** Both HTTP and MCP reject extra selectors, overrides and the CLI-only unreviewed switch. */
+export function applyConvertSelectorRules<T extends z.ZodObject<typeof CONVERT_SELECTOR_FIELDS>>(schema: T) {
+  return schema.strict();
+}
 
-/** Attach job_04's three selector rules (verbatim messages) to any object with the selector fields. */
-export function applyConvertSelectorRules<T extends z.ZodObject<z.ZodRawShape>>(schema: T) {
-  return schema
-    // Selector rules (encoded here, not in the UI): at least one scope; wave_ids is
-    // exclusive with target_schema/bucket; target_schema+bucket together is allowed.
-    // "no matching wave" is a runtime error from select_waves, not a static rule.
-    .refine(
-      (v) => !!v.wave_ids || !!v.target_schema || !!v.bucket,
-      { message: 'Provide a scope: at least one of wave_ids, target_schema, or bucket.' },
-    )
-    .refine(
-      (v) => !(!!v.wave_ids && (!!v.target_schema || !!v.bucket)),
-      { message: 'wave_ids is exclusive with target_schema/bucket — pass wave_ids alone, or scope by target_schema and/or bucket.' },
-    )
-    // bucket is a filter, not a standalone selector (mirrors lineage.resolve_wave_targets):
-    // a non-streaming bucket alone would convert that bucket across every schema in the plan.
-    // streaming is exempt — a target_schema scope excludes streaming waves, so bucket=streaming
-    // is the one bucket that is a valid standalone selector.
-    .refine(
-      (v) => !(!!v.bucket && v.bucket !== 'streaming' && !v.target_schema && !v.wave_ids),
-      { message: "bucket is a filter (except 'streaming') — add target_schema, or use wave_ids." },
-    );
+const convertParams = applyConvertSelectorRules(z.object(CONVERT_SELECTOR_FIELDS));
+// No gate overrides or tuning knobs on a reviewed batch.
+const bulkConvertParams = z.object({
+  plan_run_id: reviewedId,
+  batch_id: reviewedId,
+  expected_batch_digest: reviewedDigest,
+  ...convertConfirmations,
+}).strict();
+
+// Match cleanup_guard.selector's three unquoted name parts, but never strip input.
+export const recoveryTable = z.string().regex(/^[\p{L}\p{N}_-]+(?:\.[\p{L}\p{N}_-]+){2}$/u,
+  'Supply one exact full_name (catalog.schema.table), without spaces or wildcards.');
+const recoveryId = reviewedId.refine((id) => !/[*?{}]|\p{Cc}|\p{Cs}/u.test(id), 'Supply one exact ID.');
+const recoveryFields = {
+  full_name: recoveryTable.optional(),
+  plan_run_id: recoveryId.optional(),
+  wave_id: recoveryId.optional(),
+  recover_operation_id: recoveryId.optional().describe('Only for deliberate recovery of one interrupted rollback on one table.'),
+};
+export const rollbackImpactArgs = z.object(recoveryFields).strict().refine(
+  (v) => v.full_name !== undefined
+    ? v.plan_run_id === undefined && v.wave_id === undefined
+    : v.plan_run_id !== undefined && v.wave_id !== undefined && v.recover_operation_id === undefined,
+  { message: 'Use full_name OR an exact historical plan_run_id and wave_id. recover_operation_id requires full_name.' },
+);
+export type RollbackScope = z.infer<typeof rollbackImpactArgs>;
+const rollbackParams = rollbackImpactArgs.safeExtend({
+  reason: z.string().refine((reason) => reason.trim() !== '', 'Give a nonblank reason for rollback.'),
+  expected_recovery_digest: reviewedDigest.describe('Copy from the complete rollback impact for this exact selector.'),
+});
+const cleanupParams = z.object({
+  full_name: recoveryTable,
+  max_tables: z.number().int().positive().optional(),
+  // The app has no authority to enable handback (confirm_execute) or estate cleanup.
+  confirm_vacuum: z.literal(true, { error: 'Explicitly approve irreversible VACUUM for this table with confirm_vacuum=true.' })
+    .describe('Explicit human approval for irreversible VACUUM of this exact table, independent of permission handback.'),
+}).strict();
+
+/** Reviewed jobs must go through the checked trigger, never AppKit's /run. */
+export function triggerParams(alias: string): z.ZodType<Record<string, unknown>> | undefined {
+  if (alias === 'convert') return convertParams;
+  if (alias === 'bulk_convert') return bulkConvertParams;
+  if (alias === 'rollback') return rollbackParams;
+  if (alias === 'cleanup') return cleanupParams;
+  return migrationJobs.jobs?.[alias]?.params;
 }
 
 /**
@@ -304,15 +327,9 @@ export const migrationJobs: IJobsConfig = {
     lease_ownership: {
       params: z.object({ ...LEASE_OWNERSHIP_FIELDS, ...BATCH_SELECTOR_FIELD }).strict(),
     },
-    // T3: recent_write_minutes is widget-only (excluded). allow_restart is fixed false (excluded).
-    // plan_run_id/wave_id are supplied INTERNALLY by select_waves. Scope is target_schema / wave_ids
-    // / bucket only. Selector + downgrade fields + rules are factored (see above) so the MCP's
-    // tightened mtm_convert schema reuses the SAME fields/refinements and cannot drift.
-    convert: {
-      params: applyConvertSelectorRules(
-        z.object({ ...CONVERT_SELECTOR_FIELDS, ...CONVERT_DOWNGRADE_FIELDS }).strict(),
-      ),
-    },
+    // Keep explicit bindings for status/runs. Omitting aliases lets AppKit auto-discover
+    // an unchecked /run endpoint that cannot forward the reviewed job_parameters.
+    convert: { params: z.never() },
     validate: {
       params: z.object({
         catalog_filter: s(),
@@ -327,32 +344,8 @@ export const migrationJobs: IJobsConfig = {
         confirm_execute: b(),
       }).strict(),
     },
-    // ── CONFIRMATION-FLAG ASYMMETRY — READ BEFORE EDITING rollback / cleanup ───────────
-    // Most mutating jobs are safe-by-default at the job layer: freeze/unfreeze_verify/
-    // reshare/enable_compat default confirm_execute=false (dry-run), and convert requires
-    // confirm_compaction_paused=true. rollback and cleanup have NO job-level confirmation
-    // flag — they rely ENTIRELY on these app-layer guards:
-    //   rollback → a non-blank `reason` (required below)
-    //   cleanup  → a non-empty `full_name` (T1, required below)
-    // Weaken either and the only guard against an accidental rollback / estate-wide
-    // VACUUM is gone.
-    rollback: {
-      params: z.object({
-        full_name: s(),
-        plan_run_id: s(),
-        wave_id: s(),
-        reason: z.string().min(1), // required, non-blank — the ONLY guard on rollback
-      }).strict(),
-    },
-    // T1: full_name is MANDATORY at the app layer — blank = irreversible estate-wide
-    // VACUUM, and the app is the only guard (paused schedule runs in batch mode). The
-    // call is unconstructable without it.
-    cleanup: {
-      params: z.object({
-        full_name: z.string().min(1),
-        max_tables: i(),
-      }).strict(),
-    },
+    rollback: { params: z.never() },
+    cleanup: { params: z.never() },
     // Recommendation refresh ({}) plus the gated team-pin change (pin_action != none).
     conductor: {
       params: applyPinRules(z.object({ ...PIN_FIELDS }).strict()),
@@ -375,13 +368,6 @@ export const migrationJobs: IJobsConfig = {
       }).strict(),
     },
     // ── BULK (parallel-wave) jobs — N1: the app can NEVER weaken a gate ────────────────
-    // bulk_convert deliberately OMITS every gate-downgrade knob the job accepts
-    // (require_compaction_frozen, require_streams_stopped, require_writers_stopped,
-    // require_pre_convert_actions_cleared, require_owning_workspace) and the tuning knobs the app never sets
-    // (convert_max_tables_per_wave, recent_optimize_minutes). Because .strict() REJECTS any
-    // unlisted param, leaving them off makes it STRUCTURALLY impossible for the app to send a
-    // `require_*=false` downgrade — that escape hatch stays notebook/CLI-only. The other bulk
-    // jobs (freeze/validate/unfreeze) accept only their run-now batch selectors + confirm flag.
     bulk_freeze: {
       params: z.object({
         plan_run_id: s(),
@@ -389,14 +375,7 @@ export const migrationJobs: IJobsConfig = {
         confirm_execute: b(),
       }).strict(),
     },
-    bulk_convert: {
-      params: z.object({
-        plan_run_id: s(),
-        batch_id: s(),
-        confirm_compaction_paused: b(),
-        owning_workspace: s(),
-      }).strict(),
-    },
+    bulk_convert: { params: z.never() },
     bulk_validate: {
       params: z.object({
         plan_run_id: s(),

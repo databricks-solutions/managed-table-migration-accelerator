@@ -1,3 +1,4 @@
+import { count } from '../pages/overview/remainingWork.pure';
 import { BUCKETS } from './bucketOptions.pure';
 
 /** Minimal shape of a wave_plan_status row the WavePicker reads. */
@@ -9,7 +10,7 @@ export interface WavePlanRowLike {
   wave_state: string;
   group_key: string | null;
   wave_schema: string | null;
-  total_tables: number | null;
+  total_tables: number | string | null;
 }
 
 /** A wave the operator can pick, carrying the correlated identifiers the row already holds
@@ -22,7 +23,7 @@ export interface WaveOption {
   wave_state: string;
   group_key: string;
   wave_schema: string;
-  total_tables: number;
+  total_tables: number | null;
   /** Tokens the combobox filters against — label, id, bucket, state, and both schema forms. */
   keywords: string[];
 }
@@ -49,7 +50,7 @@ export function waveOptionsFromRows(rows: WavePlanRowLike[]): WaveOption[] {
       wave_state: r.wave_state,
       group_key,
       wave_schema,
-      total_tables: r.total_tables ?? 0,
+      total_tables: count(r.total_tables),
       keywords: [
         r.wave_label,
         r.wave_id,

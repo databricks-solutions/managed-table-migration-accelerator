@@ -11,8 +11,9 @@ import {
 import { RefreshCcw } from 'lucide-react';
 import { useJobTrigger, type TriggerParams } from '../hooks/useJobTrigger';
 import { useActiveRuns } from '../context/ActiveRunsProvider';
-import { activeRunSeed } from '../context/activeRuns.pure';
 import type { ActionCopy } from '../lib/sectionCopy';
+import { TriggerNotice } from './JobTriggerDialog';
+import { TRIGGER_COPY } from './triggerCopy';
 
 /**
  * RederiveAction — the RE-DERIVE tier.
@@ -82,7 +83,7 @@ export function RederiveAction({
   params = {},
   scopeEditor,
 }: RederiveActionProps) {
-  const { isActive, refetch, markActive } = useActiveRuns();
+  const { isActive } = useActiveRuns();
   const { phase, trigger, reset } = useJobTrigger();
   const [open, setOpen] = useState(false);
   const [catalogGlob, setCatalogGlob] = useState(scopeEditor?.defaultCatalog ?? '');
@@ -90,8 +91,7 @@ export function RederiveAction({
 
   const running = isActive(alias);
   const submitting = phase.status === 'submitting';
-  // Deterministic 400/404 can't succeed on a re-click — lock the confirm and say why.
-  const deterministicFailure = phase.status === 'error' && !phase.retryable;
+  const finished = phase.status !== 'idle' && !submitting;
   const scopeMissing = Boolean(scopeEditor?.requireScope) && !catalogGlob.trim() && !schemaGlob.trim();
 
   function onOpenChange(next: boolean) {
@@ -100,17 +100,11 @@ export function RederiveAction({
   }
 
   async function run() {
+    if (!open || running || scopeMissing || phase.status !== 'idle') return;
     const scopeParams: TriggerParams = scopeEditor
       ? { catalog_filter: catalogGlob.trim() || undefined, schema_filter: schemaGlob.trim() || undefined }
       : {};
-    const result = await trigger(alias, { ...params, ...scopeParams });
-    // Success OR "already running" both mean a run exists — seed shared state so the button
-    // disables and the header pill + link appear at once, then surface it via the pill and close.
-    if (result.status === 'success' || result.status === 'conflict') {
-      markActive(activeRunSeed(alias, result.runId, result.runPageUrl));
-      refetch();
-      setOpen(false);
-    }
+    await trigger(alias, { ...params, ...scopeParams });
   }
 
   const scopeSummary = scopeEditor
@@ -148,6 +142,7 @@ export function RederiveAction({
               <Input
                 id="rederive-catalog"
                 value={catalogGlob}
+                disabled={phase.status !== 'idle'}
                 autoComplete="off"
                 spellCheck={false}
                 placeholder="e.g. edp_prod"
@@ -161,6 +156,7 @@ export function RederiveAction({
               <Input
                 id="rederive-schema"
                 value={schemaGlob}
+                disabled={phase.status !== 'idle'}
                 autoComplete="off"
                 spellCheck={false}
                 placeholder="e.g. risk*"
@@ -172,34 +168,32 @@ export function RederiveAction({
 
         <div className="rounded-md bg-muted px-2.5 py-2 text-xs text-muted-foreground">
           {alias === 'profiler' ? 'Scans' : 'Refreshes'}{' '}
-          <span className="font-medium text-foreground">{scopeSummary}</span> · takes {durationHint} ·
-          changes no tables. Every screen updates when it finishes.
+          <span className="font-medium text-foreground">{scopeSummary}</span> · estimate: {durationHint} ·
+          updates migration records, not source tables. Inspect the run to confirm the result.
         </div>
         {technical ? (
           <div className="font-mono text-[10px] text-muted-foreground">Technical detail: {technical}</div>
         ) : null}
 
-        {phase.status === 'error' ? (
-          <div className="text-xs text-[var(--destructive-foreground)]">
-            {phase.message}
-            {!phase.retryable ? ' — fix the scope and try again.' : ''}
-          </div>
-        ) : null}
+        {running && phase.status === 'idle' ? <p role="alert">{TRIGGER_COPY.active}</p> : null}
+        <TriggerNotice phase={phase} />
 
         <div className="flex justify-end gap-2">
           <Button variant="ghost" size="sm" onClick={() => onOpenChange(false)} disabled={submitting}>
-            Cancel
+            {finished ? 'Close' : 'Cancel'}
           </Button>
-          <Button
-            size="sm"
-            className="gap-2"
-            onClick={() => void run()}
-            disabled={submitting || deterministicFailure || scopeMissing}
-            title={scopeMissing ? 'Enter a catalog or schema to scope the rescan' : undefined}
-          >
-            {submitting ? <Spinner className="size-4" aria-hidden /> : null}
-            {confirmLabel}
-          </Button>
+          {!finished ? (
+            <Button
+              size="sm"
+              className="gap-2"
+              onClick={() => void run()}
+              disabled={submitting || running || scopeMissing}
+              title={scopeMissing ? 'Enter a catalog or schema to scope the rescan' : undefined}
+            >
+              {submitting ? <Spinner className="size-4" aria-hidden /> : null}
+              {confirmLabel}
+            </Button>
+          ) : null}
         </div>
       </PopoverContent>
     </Popover>

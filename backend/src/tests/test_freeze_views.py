@@ -77,15 +77,15 @@ def test_writers_cte_projects_next_run_column():
     assert "w.next_scheduled_run_at" in sql
 
 
-def test_writers_cte_dedupes_stream_sinks_pipelines_and_compaction_actors():
+def test_writers_cte_dedupes_only_attributable_stream_sinks_and_pipelines():
     sql = fv.create_freeze_plan_by_scope_view_sql("main", "migration")
     # Structured-streaming sink jobs are surfaced by the streams CTE — do not re-label them.
     assert "FROM main.migration.streaming_plan sx" in sql
     assert "upper(sx.role) = 'WRITE'" in sql
     assert "sx.job_or_pipeline_id = w.entity_id" in sql
-    # Pipelines are surfaced by the streams CTE — drop pipeline-origin writer rows.
-    assert "('PIPELINE','DLT_PIPELINE','LAKEFLOW_PIPELINE')" in sql
-    # Defensive anti-join: never re-surface a compaction JOB actor.
+    assert "sx.actor_workspace_id = w.actor_workspace_id" in sql
+    assert "('PIPELINE','DLT_PIPELINE','LAKEFLOW_PIPELINE','DLT')" in sql
+    assert "upper(sx.entity_type) IN ('JOB','WORKFLOW')" in sql
     assert "NOT EXISTS" in sql
 
 
@@ -129,5 +129,49 @@ def test_every_union_arm_projects_operation_classes_last():
     assert "u.operation_classes" in sql
 
 
-def test_writers_cte_never_resurfaces_a_maintenance_job_actor():
-    assert "AND upper(coalesce(cx.operation_class, 'COMPACTION')) IN ('COMPACTION','VACUUM')" in _sql()
+def test_scope_view_distinguishes_table_actors_schema_po_and_unattributed_streams():
+    import sqlite3
+
+    sql = (_sql().split(" AS\n", 1)[1].replace("main.migration.", "").replace("<=>", "IS")
+           .replace("bool_or(", "max(")
+           .replace("concat_ws(',', array_sort(collect_set(operation_class)))", "group_concat(operation_class)"))
+    db = sqlite3.connect(":memory:")
+    db.row_factory = sqlite3.Row
+    db.executescript("""
+      CREATE TABLE compaction_sources(catalog, schema, full_name, actor_kind, actor_id, actor_name,
+                                      next_scheduled_run_at, is_recurring, operation_class);
+      CREATE TABLE streaming_plan(full_name, type, role, job_or_pipeline_id, entity_type, actor_workspace_id);
+      CREATE TABLE table_manifest(catalog, schema, full_name);
+      CREATE TABLE writer_sources(catalog, schema, full_name, writer_class, entity_type, entity_id,
+                                  next_scheduled_run_at, actor_workspace_id);
+      CREATE TABLE action_queue_open(catalog, schema, scope, full_name, phase, action_kind, target_kind, target_id);
+      INSERT INTO table_manifest VALUES ('c','s','c.s.t');
+      INSERT INTO compaction_sources (catalog,schema,full_name,actor_kind,actor_id) VALUES
+        ('c','s','c.s.t','JOB','7'), ('c','s','c.s.t','JOB','8'), ('c','s','c.s.u','JOB','7'),
+        ('c','s','c.s.t','PIPELINE','8'),
+        ('c','s','c.s.u','PREDICTIVE_OPTIMIZATION',NULL), ('c','b','c.b.t','PREDICTIVE_OPTIMIZATION',NULL);
+      INSERT INTO action_queue_open VALUES
+        ('c','s','TABLE','c.s.t','PRE_CONVERT','FREEZE_COMPACTION','JOB','7'),
+        ('c','s','TABLE','c.s.t','PRE_CONVERT','FREEZE_COMPACTION','PIPELINE','8'),
+        ('c','s','SCHEMA',NULL,'PRE_CONVERT','FREEZE_COMPACTION','NONE',NULL);
+      INSERT INTO streaming_plan VALUES ('c.s.t','UNKNOWN','WRITE',NULL,NULL,NULL),
+                                        ('c.s.t','DLT','READ','7','PIPELINE','11');
+      INSERT INTO writer_sources VALUES ('c','s','c.s.t','EVENT_JOB','JOB','7',NULL,'22');
+    """)
+    rows = {(r["full_name"], r["entity_kind"], r["entity_id"]): r for r in db.execute(sql)}
+    assert {key for key, r in rows.items() if r["has_open_freeze_action"]} == {
+        ("c.s.t", "COMPACTION_JOB", "7"), ("c.s.u", "PO", None), ("c.s.t", "UNKNOWN_COMPACTION", "8")}
+    assert ("c.s.t", "WRITER_JOB", "7") in rows  # id alone cannot prove a same-workspace exclusion
+    assert ("c.s.t", "PIPELINE", "7") in rows
+    manual = rows["c.s.t", "STREAM", None]
+    assert manual["op_kind"] is None and manual["safety_class"] == fd.SAFETY_UNKNOWN
+    db.executescript("""
+      INSERT INTO streaming_plan VALUES ('c.s.t','STRUCTURED_STREAMING','WRITE','7','NOTEBOOK','11');
+      INSERT INTO action_queue_open VALUES ('c','s','TABLE','c.s.t','PRE_CONVERT','STOP_STREAM','JOB','7');
+    """)
+    def open_streams():
+        return {r["entity_id"] for r in db.execute(sql) if r["entity_kind"] == "STREAM" and r["has_open_freeze_action"]}
+    assert open_streams() == set()
+    db.execute("INSERT INTO action_queue_open VALUES ('c','s','TABLE','c.s.t','PRE_CONVERT','STOP_STREAM','NONE',NULL)")
+    assert open_streams() == {None, "7"}
+    db.close()

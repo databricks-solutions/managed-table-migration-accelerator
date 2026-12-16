@@ -1,12 +1,11 @@
-import type { ReactNode } from 'react';
+import { useState, type ReactNode } from 'react';
 import { ChevronDown } from 'lucide-react';
+import { shouldMount } from './disclosure.pure';
 
 /**
- * A collapsed section: a native `<details>`, closed until the user opens it. Closed content stays
- * mounted, so the queries inside fire as before and its text stays in the page (a Radix
- * Collapsible would unmount it). `meta` is a one-line hint of what opening it shows, hidden once
- * open. `layer` names the section for the browser checks (`details[data-layer]`). `defaultOpen`
- * starts it open (Blocked & review's small groups); the next-step card never sets it.
+ * Native details controls visibility. Mount immediately unless a secondary panel
+ * opts into `lazy`; keep its child mounted after first open so form state survives.
+ * Keep warnings and required checks outside optional panels.
  */
 export function Disclosure({
   title,
@@ -15,6 +14,7 @@ export function Disclosure({
   icon,
   onDark = false,
   defaultOpen = false,
+  lazy = false,
   children,
 }: {
   title: string;
@@ -23,13 +23,20 @@ export function Disclosure({
   icon?: ReactNode;
   onDark?: boolean;
   defaultOpen?: boolean;
+  lazy?: boolean;
   children: ReactNode;
 }) {
+  const [opened, setOpened] = useState(defaultOpen);
   const border = onDark ? 'border-white/10' : 'border-border';
   return (
-    <details data-layer={layer} open={defaultOpen || undefined} className={`group disclosure rounded-lg border ${border}`}>
+    <details
+      data-layer={layer}
+      open={defaultOpen || undefined}
+      onToggle={lazy && !opened ? (event) => { if (event.currentTarget.open) setOpened(true); } : undefined}
+      className={`group/disclosure disclosure min-w-0 rounded-lg border ${border}`}
+    >
       <summary
-        className={`flex cursor-pointer list-none items-center justify-between gap-2 px-3 py-2 text-xs font-medium transition-colors [&::-webkit-details-marker]:hidden ${
+        className={`flex cursor-pointer list-none items-center justify-between gap-2 rounded-lg px-3 py-2 text-xs font-medium motion-safe:transition-colors focus-visible:ring-2 focus-visible:ring-[var(--ring)] [&::-webkit-details-marker]:hidden ${
           onDark
             ? 'text-[var(--fg-on-dark-2)] hover:text-[var(--fg-on-dark)]'
             : 'text-foreground hover:text-foreground/80'
@@ -37,16 +44,18 @@ export function Disclosure({
       >
         <span className="flex min-w-0 items-center gap-2">
           {icon}
-          <span className="shrink-0">{title}</span>
+          <span className="min-w-0 [overflow-wrap:anywhere]">{title}</span>
           {meta ? (
-            <span className={`truncate font-normal group-open:hidden ${onDark ? 'text-[var(--label-on-dark)]' : 'text-muted-foreground'}`}>
+            <span className={`truncate font-normal group-open/disclosure:hidden ${onDark ? 'text-[var(--label-on-dark)]' : 'text-muted-foreground'}`}>
               {meta}
             </span>
           ) : null}
         </span>
-        <ChevronDown className="size-4 shrink-0 transition-transform group-open:rotate-180" aria-hidden />
+        <ChevronDown className="size-4 shrink-0 motion-safe:transition-transform group-open/disclosure:rotate-180" aria-hidden />
       </summary>
-      <div className={`disclosure-body border-t p-3 ${border}`}>{children}</div>
+      {shouldMount(lazy, opened) && (
+        <div className={`disclosure-body min-w-0 border-t p-3 motion-reduce:animate-none! ${border}`}>{children}</div>
+      )}
     </details>
   );
 }

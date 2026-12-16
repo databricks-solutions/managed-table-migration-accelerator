@@ -19,14 +19,14 @@ which import pyspark locally so the module stays unit-testable with no cluster.
 from __future__ import annotations
 
 import json
+import re
 from typing import Optional
 
 from . import compat as _compat
 from . import job_schedule as _sched
+from . import lineage
 
-# Kept in sync with ``lineage.BUCKET_STREAMING`` — defined locally so this module
-# imports with no dependency on the (Spark-adjacent) lineage module during unit tests.
-BUCKET_STREAMING = "streaming"
+BUCKET_STREAMING = lineage.BUCKET_STREAMING
 
 # Readiness-bearing gate kinds in ``wave_gate_latest``. MUST match the app's
 # ``readiness.pure.ts`` READINESS_KINDS exactly — a drift would make the app's
@@ -162,16 +162,10 @@ NEXT_ACTIONS_COLUMNS: tuple[tuple[str, str], ...] = (
     ("estate_validated_tables", "INT"),
     ("estate_remaining_tables", "INT"),
     ("estate_blocked_tables", "INT"),
-    # Discovered-vs-planned denominator: COUNT(table_manifest) — the whole discovered estate,
-    # a superset of the planned estate (planned = wave_plan ⋈ manifest). Sourced from the
-    # conductor notebook's manifest count and folded into summarize_estate so the Overview can
-    # show an honest "N planned of M discovered". Falls back to estate_total_tables (planned)
-    # when the count is unavailable, so it never reads as a misleading 0. Appended last.
+    # Active manifest inventory includes held and unplanned tables. Counts are authoritative
+    # only on a complete snapshot; a read failure publishes UNKNOWN.
     ("estate_discovered_tables", "INT"),
-    # Held-back estate: discovered tables kept OUT of the plan by eligibility
-    # (BLOCKED/NEEDS_REVIEW) — the exact Blocked & review rows. Reconciles the Overview gap so
-    # discovered = planned + held-back (e.g. "119 planned of 126 discovered … · 7 held back").
-    # Profiler/manifest-sourced explicit count; falls back to (discovered - planned). Appended last.
+    # Held-back tables are distinct from eligible tables awaiting a plan.
     ("estate_ineligible_tables", "INT"),
     # Estate-wide PRE_CONVERT freeze/stop actions still OWED = SUM(wave_status.open_pre_convert)
     # across the plan. Powers the Overview journey's optional "Freezing" stage count (freeze/stop
@@ -182,9 +176,16 @@ NEXT_ACTIONS_COLUMNS: tuple[tuple[str, str], ...] = (
     # Team pins (focus.py): the ordered active pin list with each pin's status
     # (applied / waiting / skipped_* / needs_replan / not_in_plan / done) as a JSON array, and
     # the pinned scope that chose this recommendation (NULL when no pin applied — in-flight work
-    # or the default pick). Recommendation order only; no gate reads them. Appended last.
+    # or the default pick). Recommendation order only; no gate reads them.
     ("focus_pins", "STRING"),
     ("pin_applied_scope", "STRING"),
+    # A publication ID joins the estate and scope batches; a timestamp is not unique.
+    ("snapshot_id", "STRING"),
+    ("scope_key", "STRING"),
+    ("disposition", "STRING"),
+    ("evidence_complete", "BOOLEAN"),
+    ("remaining_reasons", "STRING"),  # JSON array of stable, independent reason codes
+    ("plan_finished", "BOOLEAN"),
 )
 NEXT_ACTIONS_COLUMN_NAMES: tuple[str, ...] = tuple(n for n, _ in NEXT_ACTIONS_COLUMNS)
 
@@ -237,14 +238,47 @@ def _group_key(wave: Optional[dict]) -> Optional[str]:
 # Wave selection
 # --------------------------------------------------------------------------- #
 
+def valid_wave_set(rows) -> bool:
+    """Check the unfiltered generation *before* selecting by scope, pin or streaming."""
+    if not rows:
+        return True
+    try:
+        lineage.current_plan_run_id(rows)
+        return len({r["wave_id"] for r in rows}) == len(rows) and all(
+            all(isinstance(r[k], str) and r[k].strip() == r[k] and r[k]
+                for k in ("group_key", "wave_id"))
+            and r["bucket"] in lineage.ALL_BUCKETS
+            and r["wave_state"] in ("PLANNED", "READY", "IN_PROGRESS", "AWAITING_ACTIONS",
+                                    "BLOCKED", "DONE", "ROLLED_BACK")
+            and not _truthy(r.get("plan_stale")) for r in rows)
+    except (KeyError, ValueError, TypeError, AttributeError):
+        return False
+
+
+def needs_inspection(wave):
+    return any(_i(wave.get(k)) > 0 for k in ("converting", "rolling_back", "claimed", "recovery"))
+
+
+def streaming_held(wave, include_streaming):
+    """Opt-out cannot hide an interruption, validation or a restart."""
+    return (not include_streaming and wave.get("bucket") == BUCKET_STREAMING
+            and not needs_inspection(wave) and not _i(wave.get("converted"))
+            and not is_fully_migrated(wave) and not _i(wave.get("pending_restore")))
+
+
 def _runnable_waves(wave_status_rows, *, include_streaming: bool) -> list:
-    """READY/IN_PROGRESS rows, streaming excluded unless opted in (unordered)."""
+    """READY/IN_PROGRESS rows with work, including mandatory streaming follow-up."""
     runnable = []
     for r in wave_status_rows or []:
         state = (r.get("wave_state") or "").upper()
-        if state not in _RUNNABLE_WAVE_STATES:
+        if state not in _RUNNABLE_WAVE_STATES and not needs_inspection(r) and not _i(r.get("converted")):
             continue
-        if not include_streaming and r.get("bucket") == BUCKET_STREAMING:
+        if streaming_held(r, include_streaming):
+            continue
+        if not needs_inspection(r) and not _i(r.get("converted")) and (
+            _i(r.get("blocked")) or _i(r.get("rolled_back")) or (
+                not include_streaming and r.get("bucket") == BUCKET_STREAMING)
+        ):
             continue
         runnable.append(r)
     return runnable
@@ -252,7 +286,8 @@ def _runnable_waves(wave_status_rows, *, include_streaming: bool) -> list:
 
 def pick_next_wave(wave_status_rows, *, include_streaming: bool = False) -> Optional[dict]:
     """Lowest ``wave_order`` runnable wave (READY/IN_PROGRESS), streaming excluded
-    unless opted in. Returns a copy with ``resume_needed`` set (``converting > 0``),
+    unless opted in or mandatory follow-up is due. Returns a copy with ``resume_needed``
+    false (interrupted work needs inspection, not a replay),
     or ``None`` when no wave is runnable."""
     return _lowest_runnable(_runnable_waves(wave_status_rows, include_streaming=include_streaming))
 
@@ -268,7 +303,7 @@ def _lowest_runnable(runnable) -> Optional[dict]:
             r.get("wave_writer_verdict"), r.get("wave_next_scheduled_write_at")),
         str(r.get("wave_id") or ""),
     )))
-    nxt["resume_needed"] = _i(nxt.get("converting")) > 0
+    nxt["resume_needed"] = False
     return nxt
 
 
@@ -365,7 +400,7 @@ def post_convert_step(wave: Optional[dict]) -> Optional[str]:
         holding = _i(w.get("open_post_convert_holding"))
     else:
         holding = _i(w.get("open_post_convert"))
-    if holding - open_reshare - open_compat > 0:
+    if _i(w.get("pending_restore")) or holding - open_reshare - open_compat > 0:
         return STEP_UNFREEZE
     if open_reshare > 0:
         return STEP_RESHARE
@@ -386,17 +421,16 @@ def wave_started(wave: Optional[dict]) -> bool:
 def pick_finishing_wave(wave_status_rows) -> Optional[dict]:
     """Lowest ``wave_order`` converted wave that still has a finish step (``post_convert_step``).
 
-    Only ``AWAITING_ACTIONS`` + fully-migrated rows qualify, so a partially-converted wave's
-    pre-convert work never lands here. Streaming waves are never excluded: the streaming opt-in
+    A partial wave with blocked members can still owe real restarts. Streaming waves are
+    never excluded: the streaming opt-in
     guards STARTING a streaming convert, and a converted streaming wave must restart its streams.
     """
     finishing = []
     for r in wave_status_rows or []:
-        if (r.get("wave_state") or "").upper() != AWAITING_ACTIONS_STATE:
-            continue
-        if not is_fully_migrated(r) or post_convert_step(r) is None:
-            continue
-        finishing.append(r)
+        step = post_convert_step(r)
+        if step and (is_fully_migrated(r) or (step == STEP_UNFREEZE and (
+                _i(r.get("pending_restore")) or (wave_started(r) and _i(r.get("blocked")))))):
+            finishing.append(r)
     if not finishing:
         return None
     finishing.sort(key=lambda r: (_i(r.get("wave_order")), str(r.get("wave_id") or "")))
@@ -405,9 +439,9 @@ def pick_finishing_wave(wave_status_rows) -> Optional[dict]:
 
 def started_runnable(wave_status_rows, *, include_streaming: bool = False) -> list:
     """Runnable (READY/IN_PROGRESS) waves that have begun converting — the in-flight work that
-    keeps priority in ``resolve_next_step`` (unordered; streaming excluded unless opted in)."""
+    keeps priority in ``resolve_next_step`` (including mandatory streaming follow-up)."""
     return [r for r in _runnable_waves(wave_status_rows, include_streaming=include_streaming)
-            if wave_started(r)]
+            if wave_started(r) or needs_inspection(r)]
 
 
 def resolve_next_step(
@@ -422,16 +456,29 @@ def resolve_next_step(
     A converted wave's remaining finish steps (unfreeze -> re-share -> Compat -> optimize) preempt
     any wave that has not started converting, including a READY or PLANNED next wave and the
     ``STEP_DONE`` verdict. An in-flight wave keeps priority: when any runnable wave has started, the
-    lowest-ordered started one is the next wave (resume / validate / convert the rest), even ahead of
+    lowest-ordered started one is the next wave (inspect / validate / review the rest), even ahead of
     a lower-ordered READY wave, and nothing is preempted. ``STEP_REPLAN`` stays first.
     ``include_streaming`` filters the runnable / awaiting / prep waves only; finish steps are never
     streaming-excluded. This is a recommendation order only: the operator can still start the next
     wave, and no convert gate reads it.
     """
     rows = list(wave_status_rows or [])
+    if estate.get("evidence_complete") is False or not valid_wave_set(rows):
+        return STEP_BLOCKED, None
+    if not has_plan:
+        return classify_next_step(estate, None, has_plan=False), None
+    if not rows:
+        return STEP_BLOCKED, None
     started = started_runnable(rows, include_streaming=include_streaming)
     next_wave = (_lowest_runnable(started) if started
                  else pick_next_wave(rows, include_streaming=include_streaming))
+    if next_wave and not needs_inspection(next_wave):
+        if _i(next_wave.get("converted")) and (
+                next_wave.get("bucket") == BUCKET_STREAMING or _i(next_wave.get("pending_restore"))
+                or _i(next_wave.get("blocked")) or _i(next_wave.get("rolled_back"))):
+            return STEP_VALIDATE, next_wave
+        if _i(next_wave.get("pending_restore")) and not _i(next_wave.get("converted")):
+            return (STEP_BLOCKED if next_wave.get("manual_restart") else STEP_UNFREEZE), next_wave
     awaiting_wave = prep_wave = None
     if next_wave is None:
         awaiting_wave = pick_awaiting_wave(rows, include_streaming=include_streaming)
@@ -444,11 +491,97 @@ def resolve_next_step(
         has_blocked_waves=has_blocked_waves(rows),
         awaiting_wave=awaiting_wave,
     )
-    if kind != STEP_REPLAN and not started:
+    if not started:
         finishing = pick_finishing_wave(rows)
         if finishing is not None:
-            return post_convert_step(finishing), finishing
+            return (STEP_BLOCKED if finishing.get("manual_restart") else post_convert_step(finishing)), finishing
+        if estate.get("recovery"):
+            return STEP_BLOCKED, None
+    if next_wave is None and awaiting_wave is None and prep_wave is None:
+        if any(not wave_complete(r) for r in rows):
+            return STEP_BLOCKED, None
+        if _i(estate.get("unplanned_tables")) > 0:
+            return STEP_REPLAN, None
+        if _i(estate.get("ineligible_tables")) or _i(estate.get("blocked_tables")):
+            return STEP_BLOCKED, None
+        return STEP_DONE, None
     return kind, (next_wave or awaiting_wave or prep_wave)
+
+
+def wave_complete(wave):
+    """DONE is a cross-check, never a substitute for exact membership and obligations."""
+    return (wave.get("wave_state") == "DONE" and not needs_inspection(wave)
+            and not any(_i(wave.get(k)) for k in ("blocked", "rolled_back", "converted", "dry_run_ok"))
+            and (is_fully_migrated(wave) or (wave.get("total_tables") == 0 and _i(wave.get("dropped")) > 0))
+            and not post_convert_step(wave))
+
+
+def decision_fields(estate, rows, kind, *, include_streaming=False):
+    """Explain all the remaining obligations, independently of the single selected step."""
+    reasons = set(estate.get("extra_reasons", ()))
+    if _i(estate.get("ineligible_tables")):
+        reasons.add("HELD")
+    if _i(estate.get("unplanned_tables")):
+        reasons.add("UNPLANNED")
+    if _i(estate.get("blocked_tables")):
+        reasons.add("BLOCKED")
+    for r in rows:
+        if needs_inspection(r):
+            reasons.add("RECOVERY")
+        if _i(r.get("rolled_back")):
+            reasons.add("ROLLED_BACK")
+        if _i(r.get("blocked")):
+            reasons.add("BLOCKED")
+        if _i(r.get("converted")):
+            reasons.add("VALIDATION")
+        if r.get("bucket") == BUCKET_STREAMING and not wave_complete(r):
+            reasons.add("STREAMING")
+        if _i(r.get("pending_restore")) or (wave_started(r) and post_convert_step(r) == STEP_UNFREEZE):
+            reasons.add("PENDING_RESTART")
+        if wave_started(r):
+            for field, reason in (("open_reshare", "RESHARE"), ("open_compat", "COMPAT"),
+                                  ("optimize_pending", "OPTIMIZE")):
+                if _truthy(r.get(field)):
+                    reasons.add(reason)
+        if not wave_started(r) and not streaming_held(r, include_streaming):
+            if r.get("wave_state") == "PLANNED":
+                reasons.add("PREP")
+            if _i(r.get("open_pre_convert_manual")):
+                reasons.add("ACTIONS")
+            if _i(r.get("open_pre_convert_auto")):
+                reasons.add("FREEZE")
+            if _i(r.get("open_lease")) or open_lease_actions(r):
+                reasons.add("AUTHORIZE")
+            if _i(r.get("dry_run_ok")) and not (_i(r.get("open_pre_convert")) or _i(r.get("open_lease"))):
+                reasons.add("CONVERT")
+    complete = estate.get("evidence_complete") is True and valid_wave_set(rows)
+    finished = complete and bool(rows) and all(wave_complete(r) for r in rows)
+    if not complete:
+        disposition = "UNKNOWN"
+        reasons.add("INCOMPLETE_EVIDENCE")
+    elif kind == STEP_BLOCKED or kind == STEP_ACTIONS:
+        disposition = "REVIEW"
+        if kind == STEP_ACTIONS or not reasons:
+            reasons.add("ACTIONS")
+    elif kind == STEP_REPLAN:
+        disposition = "NOT_ASSESSED" if needs_profile(kind, estate) else "NEEDS_PLAN"
+        reasons.add("NOT_ASSESSED" if disposition == "NOT_ASSESSED" else "UNPLANNED")
+    elif kind == STEP_DONE:
+        if estate.get("assessed_empty") and not reasons:
+            disposition = "EMPTY"
+        elif finished and not reasons:
+            disposition = "FINISHED"
+        else:
+            disposition = "UNKNOWN"
+            complete = finished = False
+            reasons.add("INCOMPLETE_EVIDENCE")
+    else:
+        disposition = "ACTIVE"
+        reasons.add({STEP_UNFREEZE: "PENDING_RESTART", STEP_VALIDATE: "VALIDATION",
+                     STEP_LEASE: "AUTHORIZE"}.get(kind, kind.upper()))
+    return dict(disposition=disposition, evidence_complete=complete,
+                deferred=sum(_i(r.get("deferred_post_convert")) for r in rows),
+                remaining_reasons=sorted(reasons), plan_finished=finished)
 
 
 def readiness_evaluated_for_wave(
@@ -485,6 +618,8 @@ def needs_profile(next_step_kind: Optional[str], estate: Optional[dict]) -> bool
     (golden fixture ``tests/fixtures/needs_profile_cases.json``).
     """
     e = estate or {}
+    if e.get("disposition"):
+        return next_step_kind == STEP_REPLAN and e["disposition"] == "NOT_ASSESSED"
     return (
         next_step_kind == STEP_REPLAN
         and _i(e.get("total_schemas")) == 0
@@ -495,7 +630,13 @@ def needs_profile(next_step_kind: Optional[str], estate: Optional[dict]) -> bool
 def row_needs_profile(row: Optional[dict]) -> bool:
     """:func:`needs_profile` over a ``migration_next_actions`` row (its ``estate_*`` columns)."""
     r = row or {}
+    # Preserve the count-only helper for display callers, but don't turn an old stored
+    # recommendation (including NULLs after ADD COLUMNS) into a launch instruction.
+    if "as_of" in r or "snapshot_id" in r:
+        return (bool(r.get("as_of") and r.get("snapshot_id")) and r.get("evidence_complete") is True
+                and r.get("disposition") == "NOT_ASSESSED" and r.get("next_step_kind") == STEP_REPLAN)
     return needs_profile(r.get("next_step_kind"), {
+        "disposition": r.get("disposition"),
         "total_schemas": r.get("estate_total_schemas"),
         "discovered_tables": r.get("estate_discovered_tables"),
     })
@@ -512,12 +653,8 @@ def classify_next_step(
 ) -> str:
     """Return the single ``next_step_kind`` the cockpit ``advance`` will dispatch.
 
-    A READY wave (``dry_run_ok>0``) whose LEASE-classified tables are not yet leased
-    (``open_lease>0``) recommends the optional, non-mutating ``STEP_LEASE`` before
-    ``STEP_CONVERT`` (Option 1: always when ``open_lease>0``). Converting as the App SP would
-    fail closed without ownership; when ``run_as`` already owns the tables it is a skippable
-    one-click detour. The recommendation is off ``open_lease`` alone — it does not read the
-    owner-group config (the app degrades that at the gate).
+    A READY wave with outstanding convert authority recommends Authorize (``STEP_LEASE``)
+    before conversion review. An interrupted operation always needs inspection.
 
     ``awaiting_wave`` (from :func:`pick_awaiting_wave`) is consulted only when no wave is
     runnable. Its open POST_CONVERT work is dispatched in a fixed order — restart/restore
@@ -531,12 +668,18 @@ def classify_next_step(
     work is dispatched.
     """
     estate = estate or {}
+    if estate.get("evidence_complete") is False:
+        return STEP_BLOCKED
     if not has_plan or _i(estate.get("total_schemas")) == 0:
+        if estate.get("assessed_empty"):
+            return STEP_DONE
+        if estate.get("recovery") or (_i(estate.get("ineligible_tables")) and not _i(estate.get("unplanned_tables"))):
+            return STEP_BLOCKED
         return STEP_REPLAN
 
     if next_wave is not None:
-        if _i(next_wave.get("converting")) > 0:
-            return STEP_RESUME
+        if needs_inspection(next_wave):
+            return STEP_BLOCKED
         # A READY wave with tables not yet authorized for the convert recommends the optional,
         # non-mutating Authorize FIRST (always when open_lease>0). Converting would stop at the
         # 04 permission gate; when run_as is already authorized it is a skippable detour —
@@ -596,11 +739,9 @@ def classify_next_step(
 
     if has_planned_waves:
         return STEP_PREP
-    if _f(estate.get("pct_validated")) >= 100.0:
-        return STEP_DONE
-    if has_blocked_waves:
+    if has_blocked_waves or _i(estate.get("blocked_tables")) or _i(estate.get("ineligible_tables")):
         return STEP_BLOCKED
-    return STEP_DONE
+    return STEP_DONE if estate.get("plan_finished") is True else STEP_BLOCKED
 
 
 # --------------------------------------------------------------------------- #
@@ -620,19 +761,35 @@ def compute_eta(wave_member_rows, parallelism: int = 4) -> dict:
 
 
 def schema_go_decision(wave_status_rows, group_key: str, *, include_streaming: bool = False) -> dict:
-    """GO if any wave for ``group_key`` has a runnable member; NO-GO if only blocked."""
+    """GO means ready for *review*, never permission to convert a schema."""
+    if not valid_wave_set(wave_status_rows):
+        return {"go": False, "reason": "Unknown or stale wave membership; refresh the plan evidence."}
     sel = [r for r in (wave_status_rows or []) if _group_key(r) == group_key]
+    if any(needs_inspection(r) for r in sel):
+        return {"go": False, "reason": "Inspect the interrupted operation before another review."}
     if not include_streaming:
         sel = [r for r in sel if r.get("bucket") != BUCKET_STREAMING]
     if not sel:
         return {"go": False, "reason": f"no waves planned for {group_key}"}
-    runnable = any(_i(r.get("dry_run_ok")) > 0 or _i(r.get("converting")) > 0 for r in sel)
-    blocked = any(_i(r.get("blocked")) > 0 for r in sel)
-    if runnable:
-        return {"go": True, "reason": f"{len(sel)} wave(s) ready for {group_key}"}
-    if blocked:
-        return {"go": False, "reason": f"blocked tables in {group_key} — fix blockers before converting"}
-    return {"go": False, "reason": f"nothing runnable for {group_key} (already migrated?)"}
+    remaining = [r for r in sel if not wave_complete(r)]
+    if not remaining:
+        return {"go": False, "reason": f"No wave left to review for {group_key}."}
+    for r in remaining:
+        if (r.get("wave_state") != "READY" or _i(r.get("dry_run_ok")) <= 0
+                or r.get("dry_run_ok") != r.get("remaining_tables") or r.get("open_lease") != 0
+                or any(_i(r.get(k)) for k in ("blocked", "rolled_back", "open_pre_convert",
+                                              "pending_restore", "converted"))):
+            return {"go": False, "reason": f"Review blockers, readiness and outstanding work in {group_key}."}
+    return {"go": True, "reason": f"{len(remaining)} wave(s) ready for individual review in {group_key}."}
+
+
+def schema_complete(row):
+    total = _i(row.get("total_tables"))
+    return (total > 0 and total == _i(row.get("migrated_tables"))
+            and total == sum(_i(row.get(k)) for k in ("validated", "cleaned", "converted_external"))
+            and row.get("remaining_tables") == 0
+            and not any(_i(row.get(k)) for k in ("blocked", "converted", "converting", "rolled_back",
+                                                 "pending_finish")))
 
 
 def summarize_estate(
@@ -676,14 +833,13 @@ def summarize_estate(
         total = _i(r.get("total_tables"))
         migrated = _i(r.get("migrated_tables"))
         validated = _i(r.get("validated")) + _i(r.get("cleaned"))
-        pct_validated = _f(r.get("pct_validated"))
         sum_total += total
         sum_migrated += migrated
         sum_validated += validated
         sum_converted += _i(r.get("converted"))
         sum_remaining += _i(r.get("remaining_tables"))
         sum_blocked += _i(r.get("blocked"))
-        if pct_validated >= 100.0:
+        if schema_complete(r):
             schemas_done += 1
         else:
             if _i(r.get("blocked")) > 0:
@@ -712,6 +868,7 @@ def summarize_estate(
         # Discovered estate (COUNT(table_manifest)); falls back to the planned total so the
         # "planned of discovered" denominator never reads as a misleading 0.
         "discovered_tables": int(discovered_tables) if discovered_tables is not None else sum_total,
+        "unplanned_tables": max(0, _i(discovered_tables) - sum_total - _i(ineligible_tables)),
         # Held-back estate: discovered tables kept out of the plan by eligibility
         # (BLOCKED/NEEDS_REVIEW). Prefer the explicit profiler count; else the discovered-minus-
         # planned gap (never negative). Reconciles the Overview: discovered = planned + held-back.
@@ -743,16 +900,12 @@ def _merge_owners(comms_rows) -> Optional[str]:
 
 def _next_next_preview(next_step_kind: str, group_key: Optional[str]) -> str:
     gk = group_key or "the next schema"
-    if next_step_kind in (STEP_CONVERT, STEP_RESUME):
+    if next_step_kind == STEP_CONVERT:
         return f"then validate {gk}"
-    if next_step_kind == STEP_PREP:
-        return f"then convert {gk}"
+    if next_step_kind in (STEP_PREP, STEP_LEASE, STEP_FREEZE):
+        return f"then review the exact wave in {gk}"
     if next_step_kind == STEP_VALIDATE:
         return f"then finish {gk} (unfreeze / re-share / compat / optimize where they apply)"
-    if next_step_kind == STEP_LEASE:
-        return f"then convert {gk}"
-    if next_step_kind == STEP_FREEZE:
-        return f"then convert {gk}"
     if next_step_kind == STEP_UNFREEZE:
         return f"then re-share / enable Compat / optimize {gk} where they apply"
     if next_step_kind == STEP_RESHARE:
@@ -832,7 +985,7 @@ def build_activity_summary(progress_rows) -> str:
     done = [
         f"{r.get('catalog')}.{r.get('schema')}"
         for r in (progress_rows or [])
-        if _f(r.get("pct_validated")) >= 100.0
+        if schema_complete(r)
     ]
     if done:
         done_sorted = sorted(done)
@@ -874,7 +1027,6 @@ STEP_JOB_ALIAS: dict = {
     STEP_REPLAN: "wave_planner",
     STEP_PREP: "campaign",
     STEP_CONVERT: "convert",
-    STEP_RESUME: "convert",
     STEP_VALIDATE: "validate",
     STEP_FREEZE: "freeze",
     STEP_UNFREEZE: "unfreeze_verify",
@@ -916,79 +1068,48 @@ def _validate_filters(scope: Optional[str]) -> str:
 
 
 def build_exact_command(selector: dict) -> str:
-    """The copy-pasteable CLI command for the recommended step.
-
-    ``selector["pin_wave"]`` (focus mode's per-scope rows only) pins every wave-scoped step to the
-    exact ``(plan_run_id, wave_id)`` — ``wave_ids=`` for convert, the wave pair for freeze /
-    unfreeze / re-share — and validates just that scope. Without it the output is unchanged.
-    """
+    """Read/preparation commands and explicit dry-runs only. A snapshot is not consent."""
     selector = selector or {}
     kind = selector.get("kind")
     ts = selector.get("target_schema")
     target = selector.get("bundle_target", "dev")
     pin_prid, pin_wid = selector.get("plan_run_id"), selector.get("wave_id")
-    pinned = bool(selector.get("pin_wave")) and bool(pin_prid) and bool(pin_wid)
-    wave_scope = f"plan_run_id={pin_prid},wave_id={pin_wid}" if pinned else f"target_schema={ts}"
-    if kind in (STEP_CONVERT, STEP_RESUME):
-        convert_scope = f"wave_ids={pin_wid}" if pinned else f"target_schema={ts}"
-        return (
-            f"databricks bundle run job_04_convert -t {target} "
-            f"--params {convert_scope},confirm_compaction_paused=true"
-        )
-    if kind == STEP_PREP:
-        return f"databricks bundle run job_10_campaign -t {target} --params target_schema={ts}"
-    if kind == STEP_VALIDATE:
-        if selector.get("pin_wave") and ts:
-            return f"databricks bundle run job_05_validate -t {target} --params {_validate_filters(ts)}"
-        return f"databricks bundle run job_05_validate -t {target}"
+    if any(not isinstance(v, str) or not re.fullmatch(r"[\w.-]+", v)
+           for v in (target, ts, pin_prid, pin_wid) if v is not None):
+        return ""
     if kind == STEP_REPLAN:
         if selector.get("needs_profile"):
             return f"databricks bundle run job_00_profiler -t {target}"
         return f"databricks bundle run job_02_wave_planner -t {target}"
+    if not ts or not target or bool(pin_prid) != bool(pin_wid):
+        return ""
+    if kind == STEP_PREP:
+        if "." not in ts:
+            return ""
+        return f"databricks bundle run job_10_campaign -t {target} --params target_schema={ts}"
+    if kind == STEP_VALIDATE:
+        return f"databricks bundle run job_05_validate -t {target} --params {_validate_filters(ts)}"
+    scope = f"plan_run_id={pin_prid},wave_id={pin_wid}" if pin_prid and pin_wid else f"target_schema={ts}"
     if kind == STEP_LEASE:
-        prid, wid = selector.get("plan_run_id"), selector.get("wave_id")
-        scope = f"plan_run_id={prid},wave_id={wid}" if (prid and wid) else f"target_schema={ts}"
-        return (
-            f"databricks bundle run job_03d_lease_ownership -t {target} "
-            f"--params {scope},confirm_execute=true   "
-            f"# Authorize: grant the convert identity the privileges it lacks (recorded, the added "
-            f"ones revoked at cleanup; ownership never changes). Skip with require_ownership_leased=false."
-        )
+        return f"databricks bundle run job_03d_lease_ownership -t {target} --params {scope},confirm_execute=false"
     if kind == STEP_FREEZE:
-        return (
-            f"databricks bundle run job_03c_freeze -t {target} "
-            f"--params {wave_scope},confirm_execute=true   "
-            f"# OPTIONAL: pauses compaction / stops streams (reversible). Skip with "
-            f"require_compaction_frozen=false + require_pre_convert_actions_cleared=false."
-        )
+        return f"databricks bundle run job_03c_freeze -t {target} --params {scope},confirm_execute=false"
     if kind == STEP_UNFREEZE:
-        return (
-            f"databricks bundle run job_05b_unfreeze_verify -t {target} "
-            f"--params {wave_scope},confirm_execute=true   "
-            f"# restore compaction/streams + auto-close post-convert actions."
-        )
+        return f"databricks bundle run job_05b_unfreeze_verify -t {target} --params {scope},confirm_execute=false"
     if kind == STEP_RESHARE:
-        return (
-            f"databricks bundle run job_08_reshare -t {target} "
-            f"--params {wave_scope},confirm_execute=true   "
-            f"# re-add converted tables to their D2D shares (REMOVE + ADD WITH HISTORY), "
-            f"then verify + auto-close. confirm_execute=false first for a dry-run."
-        )
+        return f"databricks bundle run job_08_reshare -t {target} --params {scope},confirm_execute=false"
     if kind == STEP_COMPAT:
-        prid, wid = selector.get("plan_run_id"), selector.get("wave_id")
-        scope = f"plan_run_id={prid},wave_id={wid}" if (prid and wid) else f"target_schema={ts}"
         open_apis = (
             f"databricks bundle run job_08b_enable_compat -t {target} "
             f"--params \"{scope},finish_action=defer,"
-            f"defer_reason={_compat.OPEN_APIS_REASON},confirm_execute=true\"   "
-            f"# PREFERRED when the external readers use the UC open APIs (Unity REST / Iceberg "
-            f"REST, no second copy): marks the items not needed. "
+            f"defer_reason={_compat.OPEN_APIS_REASON},confirm_execute=false\"   "
+            f"# Preview a deferral only when the readers use the UC open APIs. "
         )
         if _i(selector.get("open_compat")) == 1:
             return (
                 open_apis
                 + f"Only if the reader cannot use the open APIs, enable Compatibility Mode instead: "
-                f"--params {scope},confirm_execute=true,"
+                f"--params {scope},confirm_execute=false,"
                 f"compat_location=<EMPTY_EXTERNAL_LOCATION_PATH> for the one table that needs it. "
                 f"The location is a human storage decision (an EMPTY path no table used in the "
                 f"last 7 days) — never invented."
@@ -1004,24 +1125,18 @@ def build_exact_command(selector: dict) -> str:
             f"step. The locations are never invented."
         )
     if kind == STEP_OPTIMIZE:
-        prid, wid = selector.get("plan_run_id"), selector.get("wave_id")
-        scope = f"plan_run_id={prid},wave_id={wid}" if (prid and wid) else f"target_schema={ts}"
         return (
             f"databricks bundle run job_08c_enable_optimization -t {target} "
-            f"--params {scope},enable_po_on_convert=true,confirm_execute=true   "
-            f"# turn on Predictive Optimization + automatic liquid clustering for the converted "
-            f"wave (tables already on are skipped). confirm_execute=false first for a dry-run."
+            f"--params {scope},enable_po_on_convert=true,confirm_execute=false"
         )
-    if kind == STEP_ACTIONS:
-        return f"-- review open items: SELECT * FROM {{catalog}}.{{schema}}.action_queue_open"
     return ""
 
 
 _STEP_TITLES = {
     STEP_REPLAN: "Re-plan waves",
     STEP_PREP: "Prep (dry-run + gate)",
-    STEP_CONVERT: "Convert schema",
-    STEP_RESUME: "Resume conversion",
+    STEP_CONVERT: "Review conversion",
+    STEP_RESUME: "Inspect interrupted conversion",
     STEP_VALIDATE: "Validate converted tables",
     STEP_BLOCKED: "Resolve blockers",
     STEP_DONE: "Migration complete",
@@ -1075,15 +1190,35 @@ def build_directive(estate, next_step_kind, next_wave, implications, blockers,
 def _build_directive(estate, next_step_kind, next_wave, implications, blockers,
                      pin_wave_id: Optional[str] = None) -> str:
     imp = implications or {}
+    estate = estate or {}
+    if estate.get("disposition") == "UNKNOWN" or estate.get("evidence_complete") is False:
+        return "Recommendation unknown. Inspect incomplete or stale evidence and refresh the conductor."
+    if estate.get("disposition") == "EMPTY":
+        return "The completed assessment found no active tables in the visible scope."
     if next_step_kind == STEP_DONE:
-        return "All in-scope schemas are converted and validated. Nothing to advance."
+        return "The assessed inventory has no outstanding migration or restart work."
     if needs_profile(next_step_kind, estate):
         return "No tables profiled yet. Run the profiler (job_00_profiler); plan the waves after it."
     if next_step_kind == STEP_REPLAN:
-        return "No current wave plan for this scope. Run the wave planner (advance) to generate one."
+        return "Eligible tables are outside the current plan. Run the wave planner to include them."
     if next_step_kind == STEP_BLOCKED:
+        reasons = set(estate.get("remaining_reasons", ()))
+        if needs_inspection(next_wave or {}) or "RECOVERY" in reasons:
+            label = "streaming " if (next_wave or {}).get("bucket") == BUCKET_STREAMING or "STREAMING" in reasons else ""
+            return (f"Inspect the interrupted {label}operation, current owner, live state and audit "
+                    "before deliberate recovery. Do not relaunch the conversion.")
+        if "ROLLED_BACK" in reasons:
+            return "Review rolled-back tables and their restore evidence before reassessment."
+        if "PENDING_RESTART" in reasons:
+            return "Review pending workload restarts and verify the original restore before proceeding."
+        if "VALIDATION" in reasons:
+            return "Review converted tables outside the plan and verify their outstanding validation."
+        if _i(estate.get("ineligible_tables")):
+            return f"Review {_i(estate['ineligible_tables'])} held table(s) and resolve their eligibility findings."
+        if "STREAMING" in reasons:
+            return "Review the streaming wave and its restart plan. Starting conversion requires explicit opt-in."
         n = sum(_i(b.get("blocked")) for b in (blockers or []))
-        return f"Remaining waves are blocked ({n} table(s)). Fix blockers, then re-run dry-run/planner."
+        return f"Review blocked tables ({n}) and resolve the findings before reassessment."
 
     gk = _group_key(next_wave) or "?"
     if pin_wave_id and next_step_kind in WAVE_PINNED_STEPS:
@@ -1091,6 +1226,8 @@ def _build_directive(estate, next_step_kind, next_wave, implications, blockers,
         label = pin_wave_id if pin_wave_id.lower().startswith("wave") else f"wave {pin_wave_id}"
         gk = f"{gk} ({label})"
     title = _STEP_TITLES.get(next_step_kind, next_step_kind)
+    if next_step_kind == STEP_RESUME:
+        return f"Inspect the interrupted operation for {gk} — check ownership, live state and audit before recovery."
     if next_step_kind == STEP_LEASE:
         from . import authority as _authz  # noqa: PLC0415
 
@@ -1102,31 +1239,28 @@ def _build_directive(estate, next_step_kind, next_wave, implications, blockers,
                    f"still open and hold the wave (convert fails on an open blocking action).")
             return (
                 f"NEXT: re-run Authorize for {gk} — {why} Run job_03d_lease_ownership "
-                f"(confirm_execute=true): it re-checks each table and closes the action once the "
+                f"in preview first: it re-checks each table and, on approval, closes the action once the "
                 f"convert identity is authorized. Nothing auto-runs."
             )
         unverified_clause = f" {unverified_lease_text(unverified)}" if unverified > 0 else ""
         return (
             f"NEXT: authorize {gk} — {_authz.wave_authority_text(next_wave)}{unverified_clause} "
-            f"Run job_03d_lease_ownership (Authorize, confirm_execute=true) to grant what the convert "
+            f"Preview job_03d_lease_ownership (Authorize) to grant what the convert "
             f"identity can grant itself and re-check the rest; 04_convert blocks every table that is "
-            f"not authorized (skip the check only with require_ownership_leased=false). Ownership "
+            f"not authorized. Ownership "
             f"never changes. Nothing auto-runs."
         )
     if next_step_kind == STEP_FREEZE:
         n = _i((next_wave or {}).get("open_pre_convert"))
         return (
             f"NEXT (optional): freeze {gk} — {n} open PRE_CONVERT freeze/stop action(s). Run "
-            f"job_03c_freeze (confirm_execute=true) to pause compaction / stop streams "
-            f"(reversible), or consciously skip with require_compaction_frozen=false + "
-            f"require_pre_convert_actions_cleared=false. Nothing auto-runs."
+            f"job_03c_freeze in preview and review the pause and stop operations before approval."
         )
     if next_step_kind == STEP_UNFREEZE:
-        n = _i((next_wave or {}).get("open_post_convert"))
+        n = _i((next_wave or {}).get("pending_restore")) or _i((next_wave or {}).get("open_post_convert"))
         return (
-            f"NEXT: unfreeze {gk} — {n} open POST_CONVERT restart/restore action(s). Run "
-            f"job_05b_unfreeze_verify (confirm_execute=true) to restart streams / re-enable PO "
-            f"and auto-close the paired actions. Reversible metadata only."
+            f"NEXT: unfreeze {gk} — review pending restarts and restores ({n}). Preview "
+            f"job_05b_unfreeze_verify, inspect pending operations and verify restarts from the original checkpoints."
         )
     if next_step_kind == STEP_RESHARE:
         n = _i((next_wave or {}).get("open_reshare"))
@@ -1134,7 +1268,7 @@ def _build_directive(estate, next_step_kind, next_wave, implications, blockers,
             f"NEXT: re-share {gk} — {n} open RESHARE_D2D action(s). Run job_08_reshare to REMOVE "
             f"+ ADD each converted table back into its D2D share WITH HISTORY, then verify and "
             f"auto-close. confirm_execute=false is a dry-run (prints the exact ALTER SHARE "
-            f"statements); set confirm_execute=true to run. Never SET MANAGEDs."
+            f"statements); review it before approval. Never SET MANAGEDs."
         )
     if next_step_kind == STEP_COMPAT:
         n = _i((next_wave or {}).get("open_compat"))
@@ -1163,25 +1297,25 @@ def _build_directive(estate, next_step_kind, next_wave, implications, blockers,
     if next_step_kind == STEP_ACTIONS:
         return (
             f"NEXT: clear the open action items for {gk} (see action_queue_open). Nothing "
-            f"auto-runs — review each item and resolve it (or consciously skip at the convert "
-            f"gate), then convert."
+            f"auto-runs — review each item and resolve it before a fresh review."
         )
     if next_step_kind in _MUTATING_STEPS:
         base = (
             f"NEXT: {title} {gk} — ~{imp.get('eta_copy_min')} min copy + "
             f"{imp.get('max_downtime_min')} min downtime on {imp.get('recommended_warehouse')}. "
-            f"MUTATES (reversible <=14d). Set confirm_convert=true, then action=advance."
+            f"Conversion changes tables. Review the exact current wave and scope digest, then "
+            f"confirm suspension and the independent confirm_vacuum_window attestation for that scope."
         )
         ready = _i(imp.get("ready_now_tables"))
         if ready > 0:
             slack = imp.get("min_slack_min")
             slack_txt = f" (>= {slack} min slack)" if slack is not None else ""
             base += (
-                f" ADVISORY: {ready} table(s) predicted idle now{slack_txt} — safe to convert "
-                f"opportunistically first (convert-time recent-write/compaction checks stay authoritative)."
+                f" ADVISORY: {ready} table(s) predicted idle now{slack_txt}. "
+                f"Live conversion checks still apply."
             )
         return base
-    return f"NEXT: {title} {gk} — read-only. Set action=advance."
+    return f"NEXT: {title} {gk}. Review the scope before launch."
 
 
 # --------------------------------------------------------------------------- #
@@ -1203,15 +1337,44 @@ def build_next_action_row(
     readiness_evaluated: bool = False,
     focus_pins: Optional[list] = None,
     pin_applied_scope: Optional[str] = None,
+    snapshot_id: Optional[str] = None,
+    scope_key: str = "*",
 ) -> dict:
     """Assemble a single ``migration_next_actions`` row keyed by NEXT_ACTIONS_COLUMN_NAMES."""
     estate = estate or {}
     imp = implications or {}
+    disposition = estate.get("disposition")
+    if (not snapshot_id or not as_of or estate.get("evidence_complete") is not True
+            or disposition not in {"NOT_ASSESSED", "EMPTY", "NEEDS_PLAN", "ACTIVE", "REVIEW", "FINISHED"}
+            or (next_wave and (next_wave.get("plan_run_id") != plan_run_id or not plan_run_id
+                               or (scope_key != "*" and _group_key(next_wave) != scope_key)))
+            or next_step_kind == STEP_RESUME
+            or (next_step_kind == STEP_DONE) != (disposition in ("FINISHED", "EMPTY"))
+            or (disposition == "FINISHED" and (not plan_run_id or not estate.get("plan_finished")))):
+        disposition = "UNKNOWN"
+        next_step_kind, next_wave, imp = STEP_BLOCKED, None, {}
+        directive = _build_directive({"disposition": disposition}, next_step_kind, None, {}, [])
+        prev_summary = "Current evidence is incomplete."
     gk = _group_key(next_wave)
     first_profile = needs_profile(next_step_kind, estate)
+    title = {"UNKNOWN": "Refresh migration evidence", "EMPTY": "No active tables",
+             "NOT_ASSESSED": FIRST_PROFILE_TITLE}.get(disposition, _STEP_TITLES.get(next_step_kind))
+    if next_step_kind == STEP_BLOCKED and disposition == "REVIEW":
+        title = "Review remaining work"
+    reasons = estate.get("remaining_reasons") or []
+    if disposition == "UNKNOWN":
+        reasons = sorted(set(reasons) | {"INCOMPLETE_EVIDENCE"})
+    elif _i(estate.get("deferred")):
+        directive += f" {estate['deferred']} advisory action(s) deferred; see the runbook."
     row = {
         "as_of": as_of,
         "plan_run_id": plan_run_id,
+        "snapshot_id": snapshot_id,
+        "scope_key": scope_key,
+        "disposition": disposition,
+        "remaining_reasons": json.dumps(reasons),
+        "evidence_complete": disposition != "UNKNOWN",
+        "plan_finished": disposition != "UNKNOWN" and estate.get("plan_finished") is True,
         "estate_total_schemas": _i(estate.get("total_schemas")),
         "estate_pct_migrated": _f(estate.get("pct_migrated")),
         "estate_pct_validated": _f(estate.get("pct_validated")),
@@ -1220,8 +1383,7 @@ def build_next_action_row(
         "schemas_blocked": _i(estate.get("schemas_blocked")),
         "prev_summary": prev_summary,
         "next_step_kind": next_step_kind,
-        "next_step_title": (FIRST_PROFILE_TITLE if first_profile
-                            else _STEP_TITLES.get(next_step_kind, next_step_kind)),
+        "next_step_title": title,
         "next_wave_id": (next_wave or {}).get("wave_id"),
         "next_group_key": gk,
         "next_bucket": (next_wave or {}).get("bucket"),
@@ -1243,12 +1405,13 @@ def build_next_action_row(
         "below_floor_consumers": _i(imp.get("below_floor_consumers")),
         "ready_now_tables": _i(imp.get("ready_now_tables")),
         "min_slack_min": _f(imp.get("min_slack_min")) if imp.get("min_slack_min") is not None else None,
-        "resume_needed": bool((next_wave or {}).get("resume_needed", False)),
+        "resume_needed": False,
         "blockers_summary": json.dumps(blockers or []),
         "next_next_preview": imp.get("next_next_preview"),
-        "exact_command": exact_command,
+        "exact_command": exact_command if next_step_kind not in (
+            STEP_CONVERT, STEP_RESUME, STEP_ACTIONS, STEP_DONE, STEP_BLOCKED) else "",
         "directive": directive,
-        "readiness_evaluated": bool(readiness_evaluated),
+        "readiness_evaluated": disposition != "UNKNOWN" and bool(readiness_evaluated),
         "estate_total_tables": _i(estate.get("total_tables")),
         "estate_migrated_tables": _i(estate.get("migrated_tables")),
         "estate_converted": _i(estate.get("converted")),
@@ -1259,7 +1422,7 @@ def build_next_action_row(
         "estate_ineligible_tables": _i(estate.get("ineligible_tables")),
         "estate_open_pre_convert": _i(estate.get("open_pre_convert")),
         "focus_pins": json.dumps(focus_pins, default=str) if focus_pins is not None else None,
-        "pin_applied_scope": pin_applied_scope,
+        "pin_applied_scope": pin_applied_scope if disposition != "UNKNOWN" else None,
     }
     return {name: row.get(name) for name in NEXT_ACTIONS_COLUMN_NAMES}
 

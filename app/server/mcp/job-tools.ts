@@ -9,9 +9,10 @@ import {
   applyConvertSelectorRules,
   applyFinishActionRules,
   applyPathRedirectRules,
-  migrationJobs,
   namesOptInTable,
+  triggerParams,
 } from '../jobs/job-params.js';
+import { VACUUM_WINDOW_CONFIRMATION } from '../jobs/vacuum-window.pure.js';
 import { MUTATING_ALIASES, isMutating, mcpTier } from './tiers.js';
 import { OPEN_APIS_REASON } from '../../client/src/lib/compatOpenApis.pure.js';
 
@@ -61,6 +62,30 @@ export const READER_TOOL_NOTE =
   'readers that use a storage path stop at convert, and readers of a table with row filters or column ' +
   'masks need cross-engine ABAC after convert.';
 
+export const CONVERT_CONFIRMATIONS =
+  'Requires confirm=true for the mutation and confirm_compaction_paused=true to attest compaction is paused. ' +
+  'This is not a downgrade: the job still checks freeze coverage. ' +
+  `${VACUUM_WINDOW_CONFIRMATION} Never infer the VACUUM confirmation from confirm=true, a freeze, a clean history or a previous run.`;
+
+export const CONVERT_REVIEW =
+  'Review the full wave and the tables that will change with the human in mtm_conversion_preflight. ' +
+  'Copy its wave_id into wave_ids (one exact ID), plan_run_id into expected_plan_run_id and scope_digest into expected_scope_digest. ' +
+  'Never invent a digest or substitute another selector. If the review is incomplete, stale or unsupported, stop and request a fresh review.';
+
+export const BULK_CONVERT_REVIEW =
+  'Review the complete batch with the human in mtm_get_bulk_status. Use only its plan_run_id, batch_id and batch digest as expected_batch_digest. ' +
+  'If the review is incomplete, stale or unsupported, stop and request a fresh review.';
+
+export const ROLLBACK_REVIEW =
+  'First show the human every member, disposition, reason and deadline from mtm_get_rollback_impact. ' +
+  'Copy its exact full_name OR historical plan_run_id + wave_id, and expected_recovery_digest. Supply a nonblank reason and confirm=true. ' +
+  'Only include recover_operation_id for deliberate recovery of that exact operation on one table. ' +
+  'If the review is incomplete, changed, unsupported or has no digest, stop. Never widen scope, substitute the current plan or retry automatically.';
+
+export const CLEANUP_CONFIRMATION =
+  'Irreversible VACUUM after the protected window for one exact full_name. Obtain fresh human approval for confirm_vacuum=true ' +
+  'independently of confirm=true. Neither conversion approval nor permission handback authorizes VACUUM. No estate cleanup or handback here.';
+
 export const TOOL_DESCRIPTION: Record<string, string> = {
   profiler: 'Discover/re-profile EXTERNAL tables and refresh the manifest. Read-only — never converts. Optionally runs a tier-2 SOURCE SCAN when run_source_scan=true (tune with scan_mode/workspace_paths) to pinpoint WHICH notebook/cell/line reads or writes a table by file path, populating path_access_locations — this is how you locate path-based-access consumers. A plain run (run_source_scan omitted) does NOT scan source. It never records a path-based redirect opt-in.',
   wave_planner: 'Regenerate the wave plan (buckets + size/count-capped waves; mints a new plan_run_id). Does not convert; overwrites the current plan.',
@@ -70,15 +95,15 @@ export const TOOL_DESCRIPTION: Record<string, string> = {
   freeze: 'Freeze compaction / stop streams for a scope (dry-run unless confirm_execute=true). MUTATING; requires confirm=true.',
   lease_ownership: 'Authorize the convert identity for a wave (job_03d_lease_ownership): grant ONLY the missing privileges it can grant itself (USE CATALOG / USE SCHEMA / MANAGE / SELECT / MODIFY on a table, schema or catalog it owns or manages, or as a metastore admin), verify, and record each grant so post-convert cleanup revokes only what it added. Ownership never changes. A table that needs someone else\u2019s grant stays MANUAL and the job prints the grant script \u2014 relay each request\u2019s ask_text (mtm_get_convert_permissions) verbatim; never invent a grantor. Scope: plan_run_id + wave_id (preferred) or target_schema. Dry-run unless confirm_execute=true. MUTATING; requires confirm=true.',
   unfreeze_verify: `Finish step 1 for a converted wave: restart what mtm_freeze stopped \u2014 streams (pipelines restart without a full refresh; checkpoints are untouched) and writer jobs \u2014 and hand compaction back forward-only (a redundant OPTIMIZE or VACUUM job is retired when Predictive Optimization is on, else resumed), then verify and close the paired actions. Streaming jobs MUST be restarted after conversion; never skip this step. ${FINISH_SCOPE} Dry-run unless confirm_execute=true. MUTATING; requires confirm=true.`,
-  convert: `Convert a wave/schema to MANAGED (SET MANAGED). MUTATING & gated — the job re-checks every gate at mutation time and fails closed. Conversion is WAVE-ATOMIC. Send confirm_compaction_paused=true (job default false; the first gate fails the run without it): it attests compaction is paused for the window and is not a downgrade — the job still verifies every compaction actor is frozen. ${READER_TOOL_NOTE} Requires confirm=true.`,
-  rollback: 'UNSET MANAGED within the 14-day window (requires a reason). MUTATING; requires confirm=true.',
-  cleanup: 'Post-14-day VACUUM for a specific full_name. MUTATING; requires confirm=true.',
+  convert: `Convert one reviewed wave to MANAGED (SET MANAGED). MUTATING — the job re-checks the plan, targets and gates. ${CONVERT_REVIEW} ${CONVERT_CONFIRMATIONS} ${READER_TOOL_NOTE}`,
+  rollback: `MUTATING: UNSET MANAGED within the proven 14-day window or inspect interrupted recovery. ${ROLLBACK_REVIEW}`,
+  cleanup: `MUTATING: ${CLEANUP_CONFIRMATION}`,
   reshare: `Finish step 2: re-add each converted table to its Delta Sharing (D2D) shares \u2014 ALTER SHARE REMOVE + ADD WITH HISTORY \u2014 then verify and close the RESHARE_D2D action. A table with no attributable share stays MANUAL. ${FINISH_SCOPE} Dry-run unless confirm_execute=true (the exact statements are recorded on the action). ${FINISH_ACTION_RULES} Never SET MANAGEDs. MUTATING; requires confirm=true.`,
   enable_compat: `Finish step 3: settle how external (non-Databricks) readers of a converted table connect. PREFERRED \u2014 readers on the UC open APIs (Unity REST for Delta clients, Iceberg REST for Iceberg clients) read the one managed copy: mark them not needed with finish_action="defer", defer_reason="${OPEN_APIS_REASON}" (exactly), confirm_execute=true (action_keys may name the tables). FALLBACK, only for a reader that cannot use the open APIs \u2014 enable Compatibility Mode, a second read-only copy. It needs one EMPTY external-location path PER TABLE, supplied by the user, in compat_location_map (JSON {full_name: path}); compat_location is only for a single-table scope \u2014 a location shared by more than one table is refused (MANUAL, and an executed run fails). NEVER invent one: a table with no location stays MANUAL. Verifies before closing ENABLE_COMPAT. ${FINISH_SCOPE} Dry-run unless confirm_execute=true. ${FINISH_ACTION_RULES} Never SET MANAGEDs. MUTATING; requires confirm=true.`,
   enable_optimization: `Finish step 4: turn on automatic liquid clustering for a converted wave (job_08c). Predictive Optimization is already on after the convert; the job turns it on only where it reads off. Send enable_po_on_convert=true and auto_liquid_policy=enable_eligible \u2014 the job defaults are enable_po_on_convert=false (discovery only) and auto_liquid_policy=enable_eligible. A ZORDERed table keeps its ZORDER columns as the starting keys (CLUSTER BY (cols) then CLUSTER BY AUTO); manual keys switch to AUTO; tables already on AUTO are skipped; a partitioned table stays MANUAL. Dry-run unless confirm_execute=true (prints the exact ALTER statements and records the ENABLE_* actions). ONLY if the user explicitly asks to skip clustering for now: auto_liquid_policy="recommend", enable_po_on_convert=false, confirm_execute=true \u2014 it changes no table and keeps the statements on the runbook. An executed run also verifies open RETIRE_MAINTENANCE_JOB actions and closes the ones whose job was deleted, paused, or unscheduled (it never retires a job itself). ${FINISH_SCOPE} Never SET MANAGEDs, deletes data, or VACUUMs. MUTATING; requires confirm=true.`,
   campaign: 'Schema readiness GO/NO-GO campaign. MUTATING; requires confirm=true.',
   bulk_freeze: 'Freeze every wave in a parallel-safe batch. MUTATING; requires confirm=true.',
-  bulk_convert: `Convert every wave in a parallel-safe batch (omits every gate-downgrade knob). ${READER_TOOL_NOTE} MUTATING; requires confirm=true.`,
+  bulk_convert: `Convert one reviewed parallel-safe batch. MUTATING. ${BULK_CONVERT_REVIEW} ${CONVERT_CONFIRMATIONS} ${READER_TOOL_NOTE}`,
   bulk_validate: 'Validate every wave in a parallel-safe batch. MUTATING; requires confirm=true.',
   bulk_unfreeze: 'Unfreeze+verify every wave in a parallel-safe batch. MUTATING; requires confirm=true.',
 };
@@ -108,9 +133,9 @@ export function exposedAliases(env: NodeJS.ProcessEnv = process.env): string[] {
 }
 
 /**
- * The MCP mtm_convert advertises a STRICTER schema than the raw `convert` alias: selector
- * fields ONLY, so .strict() REJECTS the require_* downgrade knobs and the agent can never
- * weaken a gate. Same fields + refinements as the alias (Task 3) so they cannot drift.
+ * The reviewed-only contract is shared with the job trigger. No alternate selectors,
+ * internal task parameters, expert switches or tuning options are advertised or accepted.
+ * The withheld bulk tool uses the strict bulk_convert alias directly.
  */
 export const MCP_CONVERT_SCHEMA = applyConvertSelectorRules(
   z.object({ ...CONVERT_SELECTOR_FIELDS }).strict(),
@@ -144,7 +169,7 @@ const MCP_SCHEMA_OVERRIDES: Record<string, z.ZodType> = {
 
 /** The schema an MCP tool advertises and enforces: the tightened override, else the alias schema. */
 export function mcpParamsSchema(alias: string): z.ZodType | undefined {
-  return MCP_SCHEMA_OVERRIDES[alias] ?? (migrationJobs.jobs?.[alias]?.params);
+  return MCP_SCHEMA_OVERRIDES[alias] ?? triggerParams(alias);
 }
 
 /**

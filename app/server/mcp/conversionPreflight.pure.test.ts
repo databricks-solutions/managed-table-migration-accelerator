@@ -9,28 +9,26 @@ import {
 import { unverifiedLeaseText } from '../../client/src/lib/leaseNote.pure.js';
 import { readerDoNot } from './convertImpacts.pure.js';
 import { PIPELINE as ESTATE_PIPELINE } from './estateNextStep.pure.js';
-import { mcpParamsSchema, TOOL_NAME } from './job-tools.js';
+import { expectSuggestedArgs } from './suggestedArgs.testutil.js';
+import { reviewWave } from './reviewedScope.pure.js';
+import { focusBlock } from './focusNextStep.pure.js';
+import { recommendation } from './recommendation.testutil.js';
 
-const TOOL_TO_ALIAS: Record<string, string> = Object.fromEntries(
-  Object.entries(TOOL_NAME).map(([alias, tool]) => [tool, alias]),
-);
+const finishFocus = (kind: string) => focusBlock(recommendation(kind, {
+  scope_key: 'cat.sales', scope_status: kind === 'done' ? 'DONE' : 'ACTIVE',
+  ...(kind === 'done' ? {} : { next_selector: 'cat.sales', next_group_key: 'cat.sales', next_wave_id: 'wave_03' }),
+}));
 
-/** A recommended next_step must be accepted by the tool's ACTUAL strict alias schema (no drift). */
-function expectArgsAcceptedByTool(tool: string, args: Record<string, unknown>): void {
-  const alias = TOOL_TO_ALIAS[tool];
-  expect(alias, `no alias maps to ${tool}`).toBeDefined();
-  const { confirm: _confirm, ...rest } = args;
-  const schema = mcpParamsSchema(alias);
-  expect(schema, `no params schema for ${alias}`).toBeDefined();
-  const res = schema!.safeParse(rest);
-  expect(res.success, `args ${JSON.stringify(rest)} rejected by ${alias}: ${res.success ? '' : JSON.stringify(res.error.issues)}`).toBe(true);
-}
-
+const reviewedWave = reviewWave('p1', 'wave_03', [{
+  wave_id: 'wave_03', plan_run_id: 'p1', current_plan_run_id: 'p1', wave_member_count: '1',
+  bucket: 'normal', full_name: 'cat.sales.orders', eligibility: 'ELIGIBLE', state: 'DRY_RUN_OK',
+  state_revision: '2', operation_id: null,
+}])!;
 const base: PreflightInput = {
   resolvedAs: 'table', discovered: true, states: ['DRY_RUN_OK'], eligibilities: ['ELIGIBLE'],
-  planned: true, waveId: 'wave_03', managedLocation: null, compactionCoverage: null,
-  streamStopCoverage: null, writerStopCoverage: null, leaseGap: 0, hasHardBlocker: false,
-  dryRunOk: true, allDone: false, unassessedCount: 0,
+  planned: true, waveId: 'wave_03', planRunId: 'p1', managedLocation: null, compactionCoverage: 'VERIFIED',
+  streamStopCoverage: 'VERIFIED', writerStopCoverage: 'VERIFIED', leaseGap: 0, hasHardBlocker: false,
+  dryRunOk: true, allDone: false, unassessedCount: 0, producerEvidenceOk: true, reviewedWave,
 };
 
 describe('conversionPreflight ladder', () => {
@@ -39,6 +37,14 @@ describe('conversionPreflight ladder', () => {
   });
   it('NOT_DISCOVERED when nothing was found', () => {
     expect(conversionPreflight({ ...base, discovered: false, states: [], eligibilities: [] }).verdict).toBe('NOT_DISCOVERED');
+  });
+  it.each(['table', 'schema', 'wave'] as const)('P6c: withholds every proposal when no active member remains (%s)', (resolvedAs) => {
+    // Only DROPPED rows: nothing to profile, plan, prepare, convert or validate.
+    for (const extra of [{}, { unassessedCount: 2, eligibilities: [] }, { planned: false }]) {
+      const r = conversionPreflight({ ...base, resolvedAs, states: [], dryRunOk: false, ...extra });
+      expect(r).toMatchObject({ verdict: 'BLOCKED', nextStepAlias: null });
+      expect(r.why).toMatch(/dropped/i);
+    }
   });
   it('NEEDS_PROFILE when discovered rows have no eligibility verdict yet', () => {
     expect(conversionPreflight({ ...base, states: ['DISCOVERED'], eligibilities: [], unassessedCount: 3, planned: false, dryRunOk: false }).verdict).toBe('NEEDS_PROFILE');
@@ -52,11 +58,27 @@ describe('conversionPreflight ladder', () => {
   it('NEEDS_PLAN when assessed but not in a wave', () => {
     expect(conversionPreflight({ ...base, states: ['ASSESSED'], planned: false, waveId: null, dryRunOk: false }).verdict).toBe('NEEDS_PLAN');
   });
-  it('ALREADY_DONE when everything is validated/cleaned', () => {
-    expect(conversionPreflight({ ...base, states: ['VALIDATED'], dryRunOk: false, allDone: true }).verdict).toBe('ALREADY_DONE');
+  it('validated/cleaned members alone cannot confirm outstanding workload obligations', () => {
+    expect(conversionPreflight({ ...base, states: ['VALIDATED', 'CLEANED'], dryRunOk: false, allDone: true }))
+      .toMatchObject({ verdict: 'BLOCKED', nextStepAlias: null });
   });
   it('BLOCKED on a hard blocker', () => {
     expect(conversionPreflight({ ...base, hasHardBlocker: true }).verdict).toBe('BLOCKED');
+  });
+  it('a ready subset is not a proposal when a reviewed sibling is BLOCKED, even without an assessment hold', () => {
+    const ready = { ...reviewedWave.members[0], plan_run_id: 'p1', current_plan_run_id: 'p1', wave_id: 'wave_03',
+      wave_member_count: '2', bucket: 'normal', operation_id: null };
+    const wave = reviewWave('p1', 'wave_03', [ready, { ...ready, full_name: 'cat.sales.returns', state: 'BLOCKED' }])!;
+    const input = { ...base, resolvedAs: 'wave' as const, states: ['DRY_RUN_OK', 'BLOCKED'], reviewedWave: wave };
+    const out = buildPreflightOutput({
+      target: 'wave:wave_03', resolvedAs: 'wave', scopeSchema: 'cat.sales',
+      input, result: conversionPreflight(input), alsoConverts: [], blockers: [],
+    });
+    expect(out).toMatchObject({
+      verdict: 'BLOCKED', next_step: null, then: [], members: wave.members,
+      actionable_members: reviewedWave.members, scope_digest: wave.scope_digest,
+    });
+    expect(out.recommendation).not.toContain('mtm_convert');
   });
   it('MANAGED_LOCATION_MISSING when the location is missing', () => {
     expect(conversionPreflight({ ...base, managedLocation: 'MISSING' }).verdict).toBe('MANAGED_LOCATION_MISSING');
@@ -92,23 +114,47 @@ describe('conversionPreflight ladder', () => {
     expect(r.verdict).toBe('READY_TO_CONVERT');
     expect(r.nextStepAlias).toBe('convert');
   });
+  it('does not infer review evidence from verified coverage or a reused wave ID', () => {
+    expect(conversionPreflight({ ...base, reviewedWave: undefined }).nextStepAlias).toBeNull();
+    expect(conversionPreflight({ ...base, planRunId: 'replacement' }).nextStepAlias).toBeNull();
+  });
+  it.each([
+    { unassessedCount: 1 }, { planned: false }, { states: ['DISCOVERED'], dryRunOk: false },
+    { states: ['CONVERTED'], dryRunOk: false }, { states: ['VALIDATED'], allDone: true, finishFocus: finishFocus('reshare') },
+    { compactionCoverage: 'UNVERIFIED' }, { streamStopCoverage: 'UNVERIFIED' }, { writerStopCoverage: 'UNVERIFIED' },
+    { leaseGap: 1 }, {},
+  ] satisfies Partial<PreflightInput>[])('incomplete explicit membership precedes every active step: %j', (over) => {
+    const input: PreflightInput = { ...base, ...over, resolvedAs: 'wave', scopeFailure: 'Incomplete wave proof.' };
+    const result = conversionPreflight(input);
+    expect(result).toEqual({ verdict: 'BLOCKED', why: input.scopeFailure, nextStepAlias: null });
+    const out = buildPreflightOutput({
+      target: 'wave:wave_03', resolvedAs: 'wave', scopeSchema: 'cat.sales', input, result, alsoConverts: [], blockers: [],
+    });
+    expect(out).toMatchObject({ next_step: null, then: [] });
+    expect(out).not.toHaveProperty('scope_digest');
+  });
+  it('does not recommend conversion or freeze for unconfirmed producer publication', () => {
+    const r = conversionPreflight({ ...base, producerEvidenceOk: false });
+    expect(r).toMatchObject({ verdict: 'BLOCKED', nextStepAlias: null });
+    expect(r.why).toMatch(/access.*action/i);
+  });
   it('NEEDS_VALIDATE when every table is migrated but some are only CONVERTED (not NEEDS_DRY_RUN)', () => {
     const r = conversionPreflight({ ...base, states: ['CONVERTED', 'VALIDATED'], dryRunOk: false });
     expect(r.verdict).toBe('NEEDS_VALIDATE');
     expect(r.nextStepAlias).toBe('validate');
   });
   it('NEEDS_FINISH when every table is done but the wave has a finish step left', () => {
-    const r = conversionPreflight({ ...base, states: ['VALIDATED'], dryRunOk: false, allDone: true, finishStep: 'reshare' });
+    const r = conversionPreflight({ ...base, states: ['VALIDATED'], dryRunOk: false, allDone: true, finishFocus: finishFocus('reshare') });
     expect(r.verdict).toBe('NEEDS_FINISH');
     expect(r.nextStepAlias).toBe('reshare');
     expect(r.why).toMatch(/re-share/);
   });
-  it('ALREADY_DONE says whether the finish state was read', () => {
-    const read = conversionPreflight({ ...base, states: ['VALIDATED'], dryRunOk: false, allDone: true, finishStep: null });
+  it('ALREADY_DONE requires confirmed finish evidence', () => {
+    const read = conversionPreflight({ ...base, states: ['VALIDATED'], dryRunOk: false, allDone: true, finishFocus: finishFocus('done') });
     expect(read.verdict).toBe('ALREADY_DONE');
     expect(read.why).toMatch(/no finish step left/);
     const unread = conversionPreflight({ ...base, states: ['VALIDATED'], dryRunOk: false, allDone: true });
-    expect(unread.verdict).toBe('ALREADY_DONE');
+    expect(unread.verdict).toBe('BLOCKED');
     expect(unread.why).toMatch(/mtm_get_next_step without `target`/);
     expect(unread.why).toMatch(/could not be confirmed/);
     expect(unread.why).not.toMatch(/no finish step left/);
@@ -116,6 +162,30 @@ describe('conversionPreflight ladder', () => {
 });
 
 describe('buildPreflightOutput', () => {
+  it.each(['compactionCoverage', 'streamStopCoverage', 'writerStopCoverage'] as const)(
+    'E01: unknown %s neither claims readiness nor recommends a freeze', (key) => {
+      const input = { ...base, [key]: null };
+      const out = buildPreflightOutput({
+        target: 'cat.sales', resolvedAs: 'schema', scopeSchema: 'cat.sales',
+        input, result: conversionPreflight(input), alsoConverts: [], blockers: [],
+      });
+      expect(out.verdict).not.toBe('READY_TO_CONVERT');
+      expect(out.why).toMatch(/coverage.*unknown/i);
+      expect(out.next_step).toBeNull();
+      expect(out.then).toEqual([]);
+      expect(out.recommendation).toMatch(/unknown/i);
+      expect(out.do_not.join(' ')).not.toMatch(/all gates are satisfied/i);
+    },
+  );
+  it('treats even complete coverage as advisory, not proof that a particular run passed', () => {
+    const out = buildPreflightOutput({
+      target: 'cat.sales', resolvedAs: 'schema', scopeSchema: 'cat.sales',
+      input: base, result: conversionPreflight(base), alsoConverts: [], blockers: [],
+    });
+    expect(out.why).toMatch(/advisory/i);
+    expect(out.do_not.join(' ')).toMatch(/specific run/i);
+    expect(`${out.why} ${out.do_not.join(' ')}`).not.toMatch(/all gates are satisfied/i);
+  });
   it('populates blast_radius for a table request', () => {
     const out = buildPreflightOutput({
       target: 'cat.sales.orders', resolvedAs: 'table', scopeSchema: 'cat.sales',
@@ -133,9 +203,12 @@ describe('buildPreflightOutput', () => {
       input: base, result: conversionPreflight(base), alsoConverts: [], blockers: [],
     });
     expect(out.next_step?.tool).toBe('mtm_convert');
-    expect(out.next_step?.args).toEqual({ wave_ids: 'wave_03', confirm_compaction_paused: true, confirm: true });
+    expect(out.next_step?.args).toEqual({
+      wave_ids: 'wave_03', expected_plan_run_id: 'p1', expected_scope_digest: reviewedWave.scope_digest,
+      confirm_compaction_paused: true, confirm: true,
+    });
     expect(Object.keys(out.next_step?.args ?? {}).filter((k) => k.startsWith('require_'))).toEqual([]);
-    expectArgsAcceptedByTool('mtm_convert', out.next_step!.args);
+    expectSuggestedArgs('mtm_convert', out.next_step!.args);
   });
 
   it('adds suggestions and no next_step for UNSUPPORTED_SCOPE', () => {
@@ -145,13 +218,17 @@ describe('buildPreflightOutput', () => {
     expect(out.suggestions && out.suggestions.length).toBeGreaterThan(0);
   });
 
-  it('composes an imperative recommendation naming the exact next tool call', () => {
+  it('asks for the missing human VACUUM confirmation instead of offering a ready-to-call convert', () => {
     const out = buildPreflightOutput({
       target: 'cat.sales', resolvedAs: 'schema', scopeSchema: 'cat.sales',
       input: base, result: conversionPreflight(base), alsoConverts: [], blockers: [],
     });
     expect(out.recommendation).toContain('mtm_convert');
-    expect(out.recommendation).toMatch(/MUTATING|confirm=true/);
+    expect(out.recommendation).toMatch(/confirm=true/);
+    expect(out.recommendation).toMatch(/confirm_vacuum_window/);
+    expect(out.do_not.join(' ')).toMatch(/no VACUUM.*120 min/i);
+    expect(out.do_not.join(' ')).toMatch(/logging.*incomplete/i);
+    expect(out.recommendation).not.toMatch(/call mtm_convert\(/i);
   });
 
   it('NEEDS_DRY_RUN steers to the dry run and forbids freeze-first / re-profile', () => {
@@ -173,7 +250,7 @@ describe('buildPreflightOutput', () => {
     expect(joined).toMatch(/freeze/i);
   });
 
-  it('every recommended next_step.args is accepted by the tool\'s strict alias schema (no param drift)', () => {
+  it('every recommendation fits the strict tool schema after required human confirmation', () => {
     const cases: Array<Partial<PreflightInput>> = [
       { discovered: false, states: [], eligibilities: [], unassessedCount: 0 },                                  // -> profiler
       { states: ['DISCOVERED'], eligibilities: [], unassessedCount: 2, planned: false, dryRunOk: false },        // -> profiler
@@ -184,10 +261,9 @@ describe('buildPreflightOutput', () => {
       { dryRunOk: true, streamStopCoverage: 'VERIFIED', writerStopCoverage: 'UNVERIFIED' },                       // -> freeze
       { dryRunOk: true, leaseGap: 1 },                                                                            // -> authorize (lease_ownership alias)
       { states: ['CONVERTED', 'VALIDATED'], dryRunOk: false },                                                    // -> validate
-      { states: ['VALIDATED'], dryRunOk: false, allDone: true, planRunId: 'p1', finishStep: 'unfreeze' },          // -> unfreeze_verify
-      { states: ['VALIDATED'], dryRunOk: false, allDone: true, planRunId: 'p1', finishStep: 'reshare' },           // -> reshare
-      { states: ['VALIDATED'], dryRunOk: false, allDone: true, planRunId: null, finishStep: 'compat' },            // -> enable_compat (target_schema)
-      { states: ['VALIDATED'], dryRunOk: false, allDone: true, planRunId: 'p1', finishStep: 'optimize' },          // -> enable_optimization
+      ...['unfreeze', 'reshare', 'compat', 'optimize'].map((kind) => ({
+        states: ['VALIDATED'], dryRunOk: false, allDone: true, finishFocus: finishFocus(kind),
+      })),
       {},                                                                                                         // -> convert (base is ready)
     ];
     for (const overrides of cases) {
@@ -197,9 +273,23 @@ describe('buildPreflightOutput', () => {
         input, result: conversionPreflight(input), alsoConverts: [], blockers: [],
       });
       expect(out.next_step, `${out.verdict} ${JSON.stringify(overrides)}`).not.toBeNull();
-      if (out.next_step) expectArgsAcceptedByTool(out.next_step.tool, out.next_step.args);
+      if (out.next_step) expectSuggestedArgs(out.next_step.tool, out.next_step.args);
     }
   });
+
+  it.each([{ planRunId: null }, { planRunId: null, waveId: null }, { waveId: 'wave_04' }])(
+    'does not widen a finish recommendation with an incomplete or mismatched pin: %j', (over) => {
+      const input = { ...base, states: ['VALIDATED'], dryRunOk: false, allDone: true,
+        ...over, reviewedWave: undefined, finishFocus: finishFocus('compat') };
+      const out = buildPreflightOutput({
+        target: 'cat.sales', resolvedAs: 'schema', scopeSchema: 'cat.sales',
+        input, result: conversionPreflight(input), alsoConverts: [], blockers: [],
+      });
+      expect(out.verdict).toBe('BLOCKED');
+      expect(out.next_step).toBeNull();
+      expect(out.then).toEqual([]);
+    },
+  );
 
   it('NEEDS_WRITER_STOP forbids re-dry-run and hand-pausing (DO_NOT caveat)', () => {
     const input = { ...base, writerStopCoverage: 'UNVERIFIED' as const };
@@ -307,7 +397,7 @@ describe('buildPreflightOutput', () => {
   });
 
   it('NEEDS_FINISH recommends the finish tool with the wave pin and its do_not caveats', () => {
-    const input = { ...base, states: ['VALIDATED'], dryRunOk: false, allDone: true, planRunId: 'p1', finishStep: 'optimize' as const };
+    const input = { ...base, states: ['VALIDATED'], dryRunOk: false, allDone: true, planRunId: 'p1', finishFocus: finishFocus('optimize') };
     const out = buildPreflightOutput({
       target: 'cat.sales', resolvedAs: 'schema', scopeSchema: 'cat.sales',
       input, result: conversionPreflight(input), alsoConverts: [], blockers: [],
@@ -343,7 +433,7 @@ const READY_INPUT: PreflightInput = {
   resolvedAs: 'schema', discovered: true, states: ['DRY_RUN_OK'], eligibilities: ['ELIGIBLE'],
   planned: true, waveId: 'wave_03', managedLocation: 'CONFIGURED',
   compactionCoverage: 'UNVERIFIED', streamStopCoverage: 'NOT_REQUIRED', writerStopCoverage: null,
-  leaseGap: 1, hasHardBlocker: false, dryRunOk: true, allDone: false, unassessedCount: 0,
+  leaseGap: 1, hasHardBlocker: false, dryRunOk: true, allDone: false, unassessedCount: 0, producerEvidenceOk: true,
 };
 
 describe('buildPreflightOutput impacts', () => {

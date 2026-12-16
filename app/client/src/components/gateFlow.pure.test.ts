@@ -38,7 +38,7 @@ describe('gateStages', () => {
     expect(byId.readiness.status).toBe('attention');
     expect(byId.permissions.status).toBe('attention');
     expect(byId.freeze.status).toBe('attention');
-    expect(byId.convert.status).toBe('current');
+    expect(byId.convert.status).toBe('pending');
   });
 
   it('treats not-applicable ownership/readiness as pending, not attention', () => {
@@ -66,7 +66,7 @@ describe('gateStages', () => {
 
   it('reflects streaming in the After stage sublabel', () => {
     expect(gateStages({ ...base, isStreaming: true }).find((s) => s.id === 'after')?.sublabel).toBe(
-      'streams restart',
+      'restart required',
     );
   });
 });
@@ -92,39 +92,19 @@ describe('defaultGateStageId', () => {
   });
 });
 
-describe('freeze continuity', () => {
-  it('marks Freeze done with "N paused" when a freeze is already applied', () => {
-    const stages = gateStages({
-      ...base,
-      freezeState: 'unevaluated',
-      frozenApplied: true,
-      frozenCount: 4,
-    });
-    const freeze = stages.find((s) => s.id === 'freeze')!;
-    expect(freeze.status).toBe('done');
-    expect(freeze.sublabel).toBe('4 paused');
+describe('coverage is an observation, not proof of a pause or automatic restart', () => {
+  it('does not let a previous pause override unknown or negative evidence', () => {
+    for (const freezeState of ['gap', 'unevaluated'] as const) {
+      const input = { ...base, freezeState, frozenApplied: true, frozenCount: 4 };
+      expect(gateStages(input).find((s) => s.id === 'freeze')?.status).not.toBe('done');
+      expect(defaultGateStageId(input)).toBe('freeze');
+    }
   });
-
-  it('defaults the "N paused" count to 0 when frozenCount is omitted', () => {
-    const freeze = gateStages({
-      ...base,
-      freezeState: 'unevaluated',
-      frozenApplied: true,
-    }).find((s) => s.id === 'freeze')!;
-    expect(freeze.status).toBe('done');
-    expect(freeze.sublabel).toBe('0 paused');
-  });
-
-  it('lands on convert (not freeze) when applied and no gap', () => {
-    expect(
-      defaultGateStageId({ ...base, freezeState: 'held', frozenApplied: true, frozenCount: 4 }),
-    ).toBe('convert');
-  });
-
-  it('still lands on freeze when there is a real coverage gap even if some rows are applied', () => {
-    expect(
-      defaultGateStageId({ ...base, freezeState: 'gap', frozenApplied: true, frozenCount: 1 }),
-    ).toBe('freeze');
+  it('does not offer a convert stage for inspection or promise a live freeze', () => {
+    const stages = gateStages({ ...base, inspectionOnly: true });
+    expect(stages.find((s) => s.id === 'convert')?.status).toBe('pending');
+    expect(stages.find((s) => s.id === 'freeze')?.sublabel).toBe('coverage checked');
+    expect(stages.find((s) => s.id === 'after')?.sublabel).toBe('separate steps');
   });
 });
 
@@ -186,16 +166,16 @@ describe('prop adapters', () => {
 });
 
 describe('convert node badge (outstandingCount)', () => {
-  const base = { readinessPassed: true, ownershipSignal: undefined, freezeState: 'held', isStreaming: false } as const;
+  const base = { readinessPassed: true, ownershipSignal: 'covered', freezeState: 'held', isStreaming: false } as const;
   const convert = (i: Parameters<typeof gateStages>[0]) => gateStages(i).find((s) => s.id === 'convert')!;
-  it('defaults to runs SET MANAGED when no outstanding count', () => {
-    expect(convert(base).sublabel).toBe('runs SET MANAGED');
+  it('asks for confirmation when no outstanding count', () => {
+    expect(convert(base).sublabel).toBe('confirm group');
   });
   it('shows N to confirm when outstanding', () => {
     expect(convert({ ...base, outstandingCount: 3 }).sublabel).toBe('3 to confirm');
   });
-  it('falls back to runs SET MANAGED at zero outstanding', () => {
-    expect(convert({ ...base, outstandingCount: 0 }).sublabel).toBe('runs SET MANAGED');
+  it('still requires a separate click at zero outstanding', () => {
+    expect(convert({ ...base, outstandingCount: 0 }).sublabel).toBe('confirm group');
   });
 });
 

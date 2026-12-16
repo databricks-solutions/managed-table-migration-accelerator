@@ -203,26 +203,116 @@ describe('POST /api/permissions/grant', () => {
 describe('POST /api/permissions/hand-back', () => {
   const ledger = (status: string) => ({
     ledger_key: `INSTALL|SCHEMA sales.orders|MANAGE|${SP}`, securable_type: 'SCHEMA', securable_name: 'sales.orders',
+    scope_rows: '1', op_kind: 'GRANT', scope: 'SCHEMA', catalog: 'sales', schema: 'orders',
     privilege: 'MANAGE', grantee: SP, status, dry_run: 'false', added: 'true', prior_held: 'false',
   });
+  const member = { catalog: 'sales', schema: 'orders', state: 'CLEANED', table_name: 'a',
+    full_name: 'sales.orders.a', operation_id: null, scope_rows: '1' };
 
-  it('revokes the ready rights, pinned to the hand-back plan_id, audit row first', async () => {
-    const w = world({ ledger: [ledger('HANDBACK_READY')], manifest: [{ catalog: 'sales', schema: 'orders', state: 'CLEANED' }] });
+  it.each(['revoked', 'prior unknown', 'prior true', 'tie', 'malformed'])(
+    'does not trust a legacy ready flag over conflicting installer history: %s', async (kind) => {
+      const detail = JSON.stringify({ set: 'Change', grantee: SP, securable_type: 'SCHEMA', securable: 'sales.orders',
+        privilege: 'MANAGE', added: true, prior_held: kind === 'prior unknown' ? null : kind === 'prior true' });
+      const success = { action: 'INSTALL_GRANT', phase: 'SUCCESS', created_at: '2026-01-01 00:00:00', detail };
+      const w = world({ ledger: [ledger('HANDBACK_READY')], manifest: [member], installAudit: [success] });
+      const { handback } = await permissionsView(deps(w), {});
+      if (kind === 'revoked') w.installAudit = [{ ...success, action: 'INSTALL_REVOKE' }];
+      if (kind === 'tie') w.installAudit.push({ ...success, action: 'INSTALL_REVOKE' });
+      if (kind === 'malformed') w.installAudit = [{ ...success, detail: 'invalid' }];
+      expect((await permissionsView(deps(w), {})).handback.revokes).toHaveLength(0);
+      expect((await rejects(handBack(deps(w), { plan_id: handback.plan_id }))).status).toBe(409);
+      expect(w.log.some((s) => s.startsWith('REVOKE'))).toBe(false);
+    },
+  );
+
+  it.each(['empty', 'denied', 'truncated', 'claimed', 'missing owner column', 'duplicate', 'unknown', 'bad prior',
+    'stale ready', 'ambiguous scopes'])(
+    'refuses %s evidence even for named scopes', async (kind) => {
+      const w = world({ ledger: [ledger('HANDBACK_READY')], manifest: [member] });
+      const d = deps(w);
+      const { handback } = await permissionsView(d, { action: 'revoke_convert', scopes: 'sales.orders' });
+      expect(handback.revokes).toHaveLength(1);
+      const run = d.sql;
+      d.sql = async (s) => {
+        if (s.includes('.table_manifest')) {
+          if (kind === 'denied') throw new Error('unavailable');
+          if (kind === 'empty') return [];
+          if (kind === 'truncated') return [{ ...member, scope_rows: '2' }];
+          if (kind === 'claimed') return [{ ...member, operation_id: 'op' }];
+          if (kind === 'missing owner column') return [{ ...member, operation_id: undefined }];
+          if (kind === 'duplicate') return [member, member].map((r) => ({ ...r, scope_rows: '2' }));
+          if (kind === 'unknown') return [{ ...member, state: null }];
+          if (kind === 'stale ready') return [{ ...member, state: 'BLOCKED' }];
+        }
+        return run(s);
+      };
+      if (kind === 'bad prior') w.ledger[0].prior_held = 'unknown';
+      if (kind === 'ambiguous scopes') w.scopes = [{ scope: 'sales.orders' }, { scope: 'Sales.Orders' }];
+      expect((await rejects(handBack(d, { scopes: 'sales.orders', plan_id: handback.plan_id }))).status).toBe(409);
+      expect(w.log.some((s) => /^(REVOKE|UPDATE)/.test(s))).toBe(false);
+    },
+  );
+
+  it('revalidates after intent and does not close an action if a new claim appears', async () => {
+    const w = world({ ledger: [ledger('HANDBACK_READY')], manifest: [member] });
+    const d = deps(w);
+    const run = d.sql;
+    d.sql = (s) => s.includes('.table_manifest') && w.log.some((a) => a.includes("'STARTED'"))
+      ? Promise.resolve([{ ...member, operation_id: 'other' }]) : run(s);
+    const { handback } = await permissionsView(d, {});
+    const out = await handBack(d, { plan_id: handback.plan_id });
+    expect(out.results[0].outcome).toBe('not_run');
+    expect(w.log.some((s) => s.includes("'FAILED'"))).toBe(true);
+    expect(w.log.some((s) => /^(REVOKE|UPDATE)/.test(s))).toBe(false);
+  });
+
+  it('rechecks the parent scope even after a successful schema hand-back', async () => {
+    const schema = { ...ledger('HANDBACK_READY'), scope_rows: '2' };
+    const catalog = { ...schema, ledger_key: `INSTALL|CATALOG sales|MANAGE|${SP}`,
+      scope: 'CATALOG', securable_type: 'CATALOG', securable_name: 'sales', schema: null };
+    const w = world({ ledger: [schema, catalog], manifest: [{ ...member }] });
+    const d = deps(w);
+    const run = d.sql;
+    d.sql = (s) => {
+      if (s.startsWith('UPDATE ctl.migration.ownership_ledger')) {
+        w.ledger[0].status = 'REVOKED';
+        w.manifest[0].state = 'CONVERTING';
+      }
+      return run(s);
+    };
+    const { handback } = await permissionsView(d, {});
+    const out = await handBack(d, { plan_id: handback.plan_id });
+    expect(out.results.map((r) => r.outcome)).toEqual(['revoked', 'not_run']);
+    expect(w.log.filter((s) => s.startsWith('REVOKE'))).toEqual([handback.revokes[0].statement]);
+  });
+
+  it('revokes and records the hand-back without installer MODIFY on migration_actions', async () => {
+    const w = world({ ledger: [ledger('HANDBACK_READY')], manifest: [member] });
     w.grants.set('SCHEMA sales.orders', [{ Principal: SP, ActionType: 'MANAGE' }]);
-    const v = await permissionsView(deps(w), {});
+    const d = deps(w);
+    const run = d.sql;
+    d.sql = async (s) => {
+      if (s.startsWith('UPDATE ctl.migration.ownership_ledger')) w.ledger[0].status = 'REVOKED';
+      const rows = await run(s);
+      if (s.startsWith('UPDATE ctl.migration.migration_actions')) throw new Error('PERMISSION_DENIED');
+      return rows;
+    };
+    const v = await permissionsView(d, {});
     expect(v.handback.revokes).toHaveLength(1);
     expect((await rejects(handBack(deps(w), { plan_id: '000000000000' }))).status).toBe(409);
     w.log.length = 0;
-    const out = await handBack(deps(w), { plan_id: v.handback.plan_id });
+    const out = await handBack(d, { plan_id: v.handback.plan_id });
     expect(out.results[0].outcome).toBe('revoked');
     const rv = w.log.findIndex((s) => s.startsWith('REVOKE MANAGE'));
-    expect(w.log[rv - 1]).toContain("'INSTALL_REVOKE'");
+    expect(w.log.slice(0, rv).some((s) => s.includes("'INSTALL_REVOKE'") && s.includes("'STARTED'"))).toBe(true);
     expect(w.log.some((s) => s.startsWith('UPDATE ctl.migration.ownership_ledger') && s.includes("'REVOKED'"))).toBe(true);
-    expect(w.log.some((s) => s.startsWith('UPDATE ctl.migration.migration_actions') && s.includes('RESTORE_OWNERSHIP|sales.orders|MANAGE:'))).toBe(true);
+    expect((await permissionsView(d, {})).handback.revokes).toEqual([]);
+    expect(w.log.filter((s) => s.startsWith('REVOKE'))).toHaveLength(1);
+    expect(w.log.some((s) => s.startsWith('UPDATE ctl.migration.migration_actions'))).toBe(false);
   });
 
   it('keeps rights a table inside its 14-day window still needs', async () => {
-    const w = world({ ledger: [ledger('HANDBACK_READY')], manifest: [{ catalog: 'sales', schema: 'orders', state: 'CONVERTED' }] });
+    const w = world({ ledger: [ledger('HANDBACK_READY')], manifest: [{ ...member, state: 'CONVERTED' }] });
     const v = await permissionsView(deps(w), {});
     expect(v.handback.revokes).toEqual([]);
     expect(v.handback.refused[0].reason).toContain('14-day rollback window');

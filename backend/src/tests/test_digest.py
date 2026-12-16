@@ -22,10 +22,12 @@ def _action(kind, *, phase, blocking=False, sql=None, api=None, full_name="c.s.t
     }
 
 
-def _frozen(op_kind=ex.OP_PAUSE_JOB, *, frozen_at, full_name="c.s.t", target_id="job-1"):
+def _frozen(op_kind=ex.OP_PAUSE_JOB, *, frozen_at, full_name="c.s.t", target_id="1"):
     return {
         "op_kind": op_kind, "status": ex.LEDGER_FROZEN, "scope": ac.SCOPE_TABLE,
         "catalog": "c", "schema": "s", "full_name": full_name, "target_id": target_id,
+        "ledger_key": ex.ledger_key(op_kind, full_name, target_id), "dry_run": False,
+        "resource_key": '["7","JOB","1"]', "operation_id": "freeze", "verified_at": frozen_at,
         "frozen_at": frozen_at, "plan_run_id": "p1", "wave_id": "w1",
     }
 
@@ -60,6 +62,31 @@ def test_stale_freezes_ignores_unfrozen_rows():
     row = _frozen(frozen_at=NOW - timedelta(hours=100))
     row["status"] = ex.LEDGER_UNFROZEN
     assert dg.stale_freezes([row], now=NOW, max_age_hours=72) == []
+
+
+def test_pending_failed_and_legacy_freezes_need_inspection_not_stale_or_clean():
+    old = _frozen(frozen_at=NOW - timedelta(hours=100))
+    rows = [dict(old, status=s, verified_at=None)
+            for s in ("FREEZE_PENDING", "RESTORE_PENDING", "FAILED", "FROZEN")]
+    report = dg.build_digest([], iter(rows), now=NOW)
+    assert report["has_attention_items"] and not report["stale_freezes"]
+    text = dg.to_text(report)
+    for status in ("FREEZE_PENDING", "RESTORE_PENDING", "FAILED", "LEGACY_FROZEN"):
+        assert status in text
+    assert "inspect" in text.lower()
+    assert not dg.build_digest([], [dict(old, dry_run=True, status="PLANNED")], now=NOW)["has_attention_items"]
+
+
+def test_one_shot_ledger_iterator_still_reports_stale_verified_work():
+    old = _frozen(frozen_at=NOW - timedelta(hours=100))
+    assert dg.build_digest([], iter([old]), now=NOW)["stale_freeze_count"] == 1
+
+
+def test_legacy_row_with_incomplete_identity_is_still_visible_for_inspection():
+    old = _frozen(frozen_at=NOW - timedelta(hours=100))
+    report = dg.build_digest([], [dict(old, verified_at=None, target_id=None)], now=NOW)
+    assert report["has_attention_items"] and "LEGACY_FROZEN" in dg.to_text(report)
+    assert not report["stale_freezes"]
 
 
 # --------------------------------------------------------------------------- #

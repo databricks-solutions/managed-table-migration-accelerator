@@ -1,6 +1,6 @@
 """The freeze_plan_by_scope control view — per-entity planned-freeze rows with a safety class.
 
-Unions the three attribution surfaces (compaction_sources + WRITE-role streaming_plan +
+Unions the three attribution surfaces (compaction_sources + read/write streaming_plan +
 writer_sources) into one per-entity list scoped by catalog/schema, and classifies each row's safety
 with a CASE that mirrors freeze_downtime.classify_freeze_entity (the pure source of truth). The app
 reads this through app/config/queries/freeze_plan_for_scope.sql; the dashboard and MCP reuse it too.
@@ -50,9 +50,11 @@ WITH compaction_actor AS (
     END AS entity_kind,
     c.actor_id AS entity_id,
     c.actor_name AS entity_name,
+    CASE WHEN upper(c.actor_kind) IN ('JOB','PIPELINE') THEN upper(c.actor_kind)
+         ELSE 'NONE' END AS action_target_kind,
     CASE
       WHEN upper(c.actor_kind) = 'PREDICTIVE_OPTIMIZATION' THEN 'DISABLE_PO'
-      WHEN upper(c.actor_kind) = 'JOB' THEN 'PAUSE_JOB'
+      WHEN upper(c.actor_kind) = 'JOB' AND trim(c.actor_id) <> '' THEN 'PAUSE_JOB'
       ELSE NULL
     END AS op_kind,
     c.next_scheduled_run_at,
@@ -60,7 +62,7 @@ WITH compaction_actor AS (
     -- mirrors freeze_downtime.classify_freeze_entity for FREEZE_COMPACTION
     CASE
       WHEN upper(c.actor_kind) = 'PREDICTIVE_OPTIMIZATION' THEN '{_SAFETY_WONT_RUN}'
-      WHEN upper(c.actor_kind) = 'JOB' THEN '{_SAFETY_SAFE_WINDOW}'
+      WHEN upper(c.actor_kind) = 'JOB' AND trim(c.actor_id) <> '' THEN '{_SAFETY_SAFE_WINDOW}'
       WHEN upper(c.actor_kind) IN ('NOTEBOOK','USER') THEN '{_SAFETY_MANUAL}'
       ELSE '{_SAFETY_UNKNOWN}'
     END AS safety_class,
@@ -74,6 +76,7 @@ compaction AS (
   SELECT
     scope_catalog, scope_schema, full_name, entity_kind, entity_id,
     max(entity_name) AS entity_name,
+    action_target_kind,
     op_kind,
     max(next_scheduled_run_at) AS next_scheduled_run_at,
     bool_or(is_recurring) AS is_recurring,
@@ -82,7 +85,7 @@ compaction AS (
   FROM compaction_actor
   -- USER actors have a NULL actor_id, so the name is their only distinguishing key.
   GROUP BY scope_catalog, scope_schema, full_name, entity_kind, entity_id,
-           coalesce(entity_id, entity_name), op_kind, safety_class
+           coalesce(entity_id, entity_name), action_target_kind, op_kind, safety_class
 ),
 streams AS (
   SELECT
@@ -92,14 +95,21 @@ streams AS (
     CASE WHEN upper(s.type) = 'DLT' THEN 'PIPELINE' ELSE 'STREAM' END AS entity_kind,
     s.job_or_pipeline_id AS entity_id,
     s.job_or_pipeline_id AS entity_name,
-    CASE WHEN upper(s.type) = 'DLT' THEN 'STOP_PIPELINE' ELSE 'STOP_STREAM_JOB' END AS op_kind,
+    CASE WHEN upper(s.type) = 'DLT' THEN 'PIPELINE' ELSE 'JOB' END AS action_target_kind,
+    CASE
+      WHEN coalesce(trim(s.job_or_pipeline_id), '') = '' OR coalesce(trim(s.actor_workspace_id), '') = '' THEN NULL
+      WHEN upper(s.type) = 'DLT' AND upper(s.entity_type) IN ('PIPELINE','DLT_PIPELINE','LAKEFLOW_PIPELINE','DLT')
+        THEN 'STOP_PIPELINE'
+      WHEN upper(s.type) = 'STRUCTURED_STREAMING' AND upper(s.entity_type) IN ('JOB','WORKFLOW')
+        THEN 'STOP_STREAM_JOB'
+    END AS op_kind,
     CAST(NULL AS TIMESTAMP) AS next_scheduled_run_at,
     CAST(NULL AS BOOLEAN) AS is_recurring,
     '{_SAFETY_DOWNTIME}' AS safety_class,         -- streams are always downtime-until-unfreeze
     CAST(NULL AS STRING) AS operation_classes
   FROM {sp} s
   JOIN {tm} m ON m.full_name = s.full_name
-  WHERE upper(s.role) = 'WRITE'
+  WHERE upper(s.role) IN ('READ','WRITE')
 ),
 writers AS (
   SELECT
@@ -112,8 +122,10 @@ writers AS (
     END AS entity_kind,
     w.entity_id,
     w.entity_id AS entity_name,
+    'JOB' AS action_target_kind,
     CASE
-      WHEN upper(w.writer_class) IN ('SCHEDULED_JOB','EVENT_JOB') THEN 'PAUSE_WRITER_JOB'
+      WHEN upper(w.writer_class) IN ('SCHEDULED_JOB','EVENT_JOB') AND upper(w.entity_type) IN ('JOB','WORKFLOW')
+           AND trim(w.entity_id) <> '' AND trim(w.actor_workspace_id) <> '' THEN 'PAUSE_WRITER_JOB'
       ELSE NULL
     END AS op_kind,
     w.next_scheduled_run_at,
@@ -127,24 +139,18 @@ writers AS (
     END AS safety_class,
     CAST(NULL AS STRING) AS operation_classes
   FROM {ws} w
-  -- Pipelines classify as EVENT_JOB in writer_sources but are already surfaced by the streams
-  -- CTE (streaming_plan) — drop pipeline-origin writer rows to avoid a double-count.
-  WHERE upper(coalesce(w.entity_type, '')) NOT IN ('PIPELINE','DLT_PIPELINE','LAKEFLOW_PIPELINE')
-    -- Structured-streaming sink jobs also appear in streaming_plan; let the streams CTE own them.
-    AND NOT EXISTS (
+  -- Only the same table, workspace AND namespace can suppress a duplicate.
+  -- Maintenance exclusions are producer-owned: history alone has no workspace id.
+  WHERE NOT EXISTS (
       SELECT 1 FROM {sp} sx
       WHERE sx.full_name = w.full_name
         AND upper(sx.role) = 'WRITE'
         AND sx.job_or_pipeline_id = w.entity_id
-    )
-    -- Defensive: never re-surface a compaction or VACUUM JOB actor (already excluded upstream at
-    -- 00_profiler exclude_compaction_actor_writers, but robust if that ever regresses).
-    AND NOT EXISTS (
-      SELECT 1 FROM {cs} cx
-      WHERE cx.full_name = w.full_name
-        AND upper(cx.actor_kind) = 'JOB'
-        AND upper(coalesce(cx.operation_class, 'COMPACTION')) IN ('COMPACTION','VACUUM')
-        AND cx.actor_id = w.entity_id
+        AND trim(w.actor_workspace_id) <> '' AND sx.actor_workspace_id = w.actor_workspace_id
+        AND ((upper(sx.type) = 'STRUCTURED_STREAMING' AND upper(sx.entity_type) IN ('JOB','WORKFLOW')
+              AND upper(w.entity_type) IN ('JOB','WORKFLOW'))
+          OR (upper(sx.type) = 'DLT' AND upper(w.entity_type) IN ('PIPELINE','DLT_PIPELINE','LAKEFLOW_PIPELINE','DLT')
+              AND upper(sx.entity_type) IN ('PIPELINE','DLT_PIPELINE','LAKEFLOW_PIPELINE','DLT')))
     )
 ),
 unioned AS (
@@ -163,15 +169,27 @@ SELECT
   u.entity_name,
   u.op_kind,
   u.next_scheduled_run_at,
-  u.safety_class,
+  CASE WHEN u.op_kind IS NULL AND u.safety_class <> '{_SAFETY_MANUAL}'
+       THEN '{_SAFETY_UNKNOWN}' ELSE u.safety_class END AS safety_class,
   u.is_recurring,
   u.operation_classes,
-  CASE WHEN a.full_name IS NOT NULL THEN true ELSE false END AS has_open_freeze_action
+  CASE WHEN a.action_kind IS NOT NULL THEN true ELSE false END AS has_open_freeze_action
 FROM unioned u
 LEFT JOIN (
-  SELECT DISTINCT full_name
+  SELECT DISTINCT catalog, schema, scope, full_name, action_kind, target_kind, target_id
   FROM {aq}
   WHERE phase = 'PRE_CONVERT'
     AND action_kind IN ('FREEZE_COMPACTION','STOP_STREAM','STOP_WRITER_JOB')
-) a ON a.full_name = u.full_name
+) a ON a.catalog = u.scope_catalog AND a.schema = u.scope_schema AND (
+  (u.entity_kind = 'PO' AND a.scope = 'SCHEMA' AND a.full_name IS NULL
+    AND a.action_kind = 'FREEZE_COMPACTION' AND a.target_kind = 'NONE' AND a.target_id IS NULL)
+  OR (u.entity_kind NOT IN ('PO','ADHOC_WRITER') AND a.scope = 'TABLE' AND a.full_name = u.full_name
+    AND a.target_id <=> CASE WHEN u.entity_kind IN ('STREAM','PIPELINE') AND u.op_kind IS NULL
+                            THEN NULL ELSE u.entity_id END
+    AND a.action_kind = CASE WHEN u.entity_kind IN ('STREAM','PIPELINE') THEN 'STOP_STREAM'
+                             WHEN u.entity_kind IN ('WRITER_JOB','ADHOC_WRITER') THEN 'STOP_WRITER_JOB'
+                             ELSE 'FREEZE_COMPACTION' END
+    AND a.target_kind = CASE WHEN u.entity_kind IN ('STREAM','PIPELINE') AND u.op_kind IS NULL
+                             THEN 'NONE' ELSE u.action_target_kind END)
+)
 """.strip()

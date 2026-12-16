@@ -6,7 +6,7 @@ Two features share one decision engine — the Conductor's ``resolve_next_step``
   normally a ``catalog.schema``; a catalog under ``wave_grain=catalog``). ``resolve_scoped_steps``
   groups ``wave_status`` by ``group_key`` and calls the UNCHANGED ``resolve_next_step`` on each
   scope's own rows with a scope-only estate summary, so a scope gets the same finish-first /
-  resume-first ordering the estate pick gets.
+  inspection-first ordering the estate pick gets.
 - **Team pins** (persisted priority): an ordered list of scopes the estate pick honors AFTER
   in-flight work — replan, then a started wave, then a converted wave's finish steps, then the
   first actionable pin in rank order, then the default pick (``resolve_with_pins``). With no pins
@@ -75,7 +75,7 @@ MAX_ACTIVE_PINS = 10
 
 # A scope's "done" directive (the estate's says the whole migration is complete, which a focused
 # schema must never claim while other schemas remain).
-SCOPE_DONE_DIRECTIVE = "Every wave of this schema is converted and validated. Nothing to advance here."
+SCOPE_DONE_DIRECTIVE = "No migration or restart work remains in this scope."
 SCOPE_DONE_TITLE = "Schema complete"
 SCOPE_NOTHING_HERE_DIRECTIVE = ("Nothing to advance for this schema on the happy path. Its remaining "
                                 "work is handled in another workstream.")
@@ -150,6 +150,7 @@ def scope_progress_row(scope_rows) -> dict:
     validated = out["validated"] + out["cleaned"]
     return {
         **out,
+        "pending_finish": any(cd.post_convert_step(r) or cd.needs_inspection(r) for r in scope_rows),
         "total_tables": total,
         "migrated_tables": migrated,
         "remaining_tables": remaining if has_remaining else max(0, total - migrated),
@@ -173,13 +174,12 @@ def scope_is_done(scope_rows, *, has_plan: bool) -> bool:
     """Every wave of the scope is ``DONE`` (finish steps included). Never true without a plan or
     without rows — so a replan window or a grain change can never auto-clear a pin."""
     rows = list(scope_rows or [])
-    return bool(has_plan) and bool(rows) and all(
-        _s(r.get("wave_state")).upper() == _DONE_WAVE_STATE for r in rows)
+    return bool(has_plan) and bool(rows) and cd.valid_wave_set(rows) and all(map(cd.wave_complete, rows))
 
 
 def _on_path(rows, include_streaming: bool) -> list:
     """The scope's happy-path waves (streaming excluded unless opted in), ordered."""
-    keep = [r for r in rows if include_streaming or r.get("bucket") != cd.BUCKET_STREAMING]
+    keep = [r for r in rows if not cd.streaming_held(r, include_streaming)]
     return sorted(keep, key=lambda r: (_i(r.get("wave_order")), _s(r.get("wave_id"))))
 
 
@@ -188,11 +188,17 @@ def scope_status(kind: str, scope_rows, *, has_plan: bool, include_streaming: bo
     """How a scope reads beyond its ``next_step_kind``. A scope whose kind is ``done`` but still
     has streaming, rolled-back or unplanned work is never ``DONE``."""
     rows = list(scope_rows or [])
-    if kind == cd.STEP_REPLAN or not has_plan or not rows:
+    if kind == cd.STEP_REPLAN:
         return SCOPE_NEEDS_REPLAN
     if kind not in (cd.STEP_DONE, cd.STEP_BLOCKED):
         return SCOPE_ACTIVE
     if kind == cd.STEP_BLOCKED:
+        if any(cd.needs_inspection(r) or _i(r.get("blocked")) for r in rows):
+            return SCOPE_BLOCKED
+        if any(_i(r.get("rolled_back")) > 0 for r in rows):
+            return SCOPE_ROLLED_BACK
+        if any(cd.streaming_held(r, include_streaming) for r in rows):
+            return SCOPE_HELD_ELSEWHERE
         return SCOPE_BLOCKED
     if _i(unplanned_tables) > 0:
         return SCOPE_NEEDS_REPLAN
@@ -228,6 +234,7 @@ def resolve_scoped_steps(
     has_plan: bool,
     include_streaming: bool = False,
     extras: Optional[dict] = None,
+    evidence_complete: Optional[bool] = None,
 ) -> dict:
     """``{scope_key: decision}`` — each scope's own next step, from the UNCHANGED
     ``resolve_next_step`` over that scope's rows.
@@ -242,46 +249,44 @@ def resolve_scoped_steps(
     """
     extras = extras or {}
     grouped = group_rows(wave_status_rows)
+    for key, ex in extras.items():
+        if ex.get("discovered_tables") or ex.get("unplanned_tables") or ex.get("extra_reasons"):
+            grouped.setdefault(key, [])
+    valid = cd.valid_wave_set(wave_status_rows) and evidence_complete is not False
     out: dict = {}
     for key, rows in grouped.items():
         ex = extras.get(key) or {}
-        estate = scope_estate(rows, discovered_tables=ex.get("discovered_tables"),
-                              ineligible_tables=ex.get("ineligible_tables"))
-        kind, wave = cd.resolve_next_step(estate, rows, has_plan=has_plan,
+        estate = cd.summarize_estate(
+            [scope_progress_row(rows)] if rows else [], discovered_tables=ex.get("discovered_tables"),
+            ineligible_tables=ex.get("ineligible_tables"),
+            open_pre_convert=sum(_i(r.get("open_pre_convert")) for r in rows))
+        estate.update(ex)
+        estate["assessed_empty"] = bool(rows) and not estate["discovered_tables"]
+        if evidence_complete is not None or not valid:
+            estate["evidence_complete"] = valid and ex.get("evidence_complete") is not False
+        kind, wave = cd.resolve_next_step(estate, rows, has_plan=has_plan and bool(rows),
                                           include_streaming=include_streaming)
+        fields = cd.decision_fields(estate, rows, kind, include_streaming=include_streaming)
+        estate.update(fields)
         path = _on_path(rows, include_streaming)
         wave_id = _s((wave or {}).get("wave_id"))
         ids = [_s(r.get("wave_id")) for r in path]
         unplanned = _i(ex.get("unplanned_tables"))
         out[key] = {
+            **fields,
             "scope_key": key,
             "kind": kind,
             "wave": wave,
             "estate": estate,
-            "status": scope_status(kind, rows, has_plan=has_plan,
-                                   include_streaming=include_streaming,
-                                   unplanned_tables=unplanned),
+            "status": (SCOPE_BLOCKED if not valid else scope_status(
+                kind, rows, has_plan=has_plan, include_streaming=include_streaming,
+                unplanned_tables=unplanned)),
             "wave_index": (ids.index(wave_id) + 1) if wave_id in ids else None,
             "wave_count": len(path),
-            "held_streaming_waves": 0 if include_streaming else sum(
-                1 for r in rows if r.get("bucket") == cd.BUCKET_STREAMING
-                and _s(r.get("wave_state")).upper() != _DONE_WAVE_STATE),
+            "held_streaming_waves": sum(cd.streaming_held(r, include_streaming) for r in rows),
             "rolled_back_waves": sum(1 for r in rows if _i(r.get("rolled_back")) > 0),
             "plan_stale_waves": sum(1 for r in rows if cd._truthy(r.get("plan_stale"))),
             "unplanned_tables": unplanned,
-            "discovered_tables": ex.get("discovered_tables"),
-            "ineligible_tables": ex.get("ineligible_tables"),
-        }
-    for key, ex in extras.items():
-        if key in out or _i((ex or {}).get("unplanned_tables")) <= 0:
-            continue
-        estate = cd.summarize_estate([], discovered_tables=ex.get("discovered_tables"),
-                                     ineligible_tables=ex.get("ineligible_tables"))
-        out[key] = {
-            "scope_key": key, "kind": cd.STEP_REPLAN, "wave": None, "estate": estate,
-            "status": SCOPE_NEEDS_REPLAN, "wave_index": None, "wave_count": 0,
-            "held_streaming_waves": 0, "rolled_back_waves": 0, "plan_stale_waves": 0,
-            "unplanned_tables": _i(ex.get("unplanned_tables")),
             "discovered_tables": ex.get("discovered_tables"),
             "ineligible_tables": ex.get("ineligible_tables"),
         }
@@ -428,11 +433,10 @@ def resolve_with_pins(
     kind, wave = cd.resolve_next_step(estate, rows, has_plan=has_plan,
                                       include_streaming=include_streaming)
     pins = list(pins or [])
-    if not pins:
-        return {"kind": kind, "wave": wave, "pin_applied_scope": None, "pin_statuses": []}
-    if scoped is None:
+    if pins and scoped is None:
         scoped = resolve_scoped_steps(rows, has_plan=has_plan, include_streaming=include_streaming)
-    preempted = kind == cd.STEP_REPLAN or in_flight(rows, include_streaming=include_streaming)
+    preempted = (kind == cd.STEP_REPLAN or estate.get("recovery") or estate.get("evidence_complete") is False
+                 or not cd.valid_wave_set(rows) or in_flight(rows, include_streaming=include_streaming))
     applied = None
     statuses = []
     for p in pins:
@@ -452,16 +456,19 @@ def resolve_with_pins(
             status = PIN_APPLIED
         statuses.append({**p, "status": status})
     if applied is not None:
-        return {"kind": applied["kind"], "wave": applied["wave"],
-                "pin_applied_scope": applied["scope_key"], "pin_statuses": statuses}
-    return {"kind": kind, "wave": wave, "pin_applied_scope": None, "pin_statuses": statuses}
+        kind, wave = applied["kind"], applied["wave"]
+    return {"kind": kind, "wave": wave, "pin_applied_scope": applied["scope_key"] if applied else None,
+            "pin_statuses": statuses, **cd.decision_fields(estate, rows, kind, include_streaming=include_streaming)}
 
 
-def auto_clear_candidates(pins, wave_status_rows, *, has_plan: bool) -> list:
+def auto_clear_candidates(pins, wave_status_rows, *, has_plan: bool, scoped=None) -> list:
     """Active pins whose scope is fully ``DONE`` — never without a plan, never for a scope with
     no rows in the current plan (an orphaned pin is flagged, not cleared)."""
+    if not cd.valid_wave_set(wave_status_rows):
+        return []
     grouped = group_rows(wave_status_rows)
     return [p["scope_key"] for p in pins or ()
+            if scoped is None or scoped.get(p["scope_key"], {}).get("disposition") == "FINISHED"
             if scope_is_done(grouped.get(p["scope_key"]), has_plan=has_plan)]
 
 
@@ -474,7 +481,6 @@ BY_SCOPE_TABLE = "migration_next_actions_by_scope"
 # Same columns as migration_next_actions (so one reader type fits both; in THIS table the
 # estate_* columns hold the scope's own rollup), plus the scope's identity, status and position.
 BY_SCOPE_EXTRA_COLUMNS: tuple[tuple[str, str], ...] = (
-    ("scope_key", "STRING"),
     ("scope_status", "STRING"),
     ("wave_index", "INT"),
     ("wave_count", "INT"),
@@ -509,6 +515,7 @@ def build_scoped_rows(
     *,
     as_of,
     plan_run_id: Optional[str],
+    snapshot_id: Optional[str] = None,
     members_by_wave: Optional[dict] = None,
     comms_by_wave: Optional[dict] = None,
     gate_rows=None,
@@ -535,6 +542,10 @@ def build_scoped_rows(
         d = scoped[key]
         kind, wave, estate = d["kind"], d["wave"], d["estate"]
         scope_rows = grouped.get(key, [])
+        if (d["scope_key"] != key or any(r.get("plan_run_id") != plan_run_id for r in scope_rows)
+                or (d["plan_finished"] and not scope_rows)
+                or (wave and not any(r["wave_id"] == wave["wave_id"] for r in scope_rows))):
+            estate = dict(estate, evidence_complete=False)
         wave_id = _s((wave or {}).get("wave_id"))
         done_copy = SCOPE_DONE_COPY.get(d["status"], SCOPE_DONE_COPY[SCOPE_HELD_ELSEWHERE])
         implications = cd.build_implications(
@@ -555,6 +566,8 @@ def build_scoped_rows(
         }
         base = cd.build_next_action_row(
             as_of=as_of,
+            scope_key=key,
+            snapshot_id=snapshot_id,
             plan_run_id=plan_run_id,
             estate=estate,
             next_step_kind=kind,
@@ -564,18 +577,18 @@ def build_scoped_rows(
             prev_summary=scope_activity_summary(key, scope_progress_row(scope_rows)),
             exact_command=cd.build_exact_command(selector),
             directive=(
-                done_copy[1] if kind == cd.STEP_DONE else
+                done_copy[1] if d["disposition"] == "FINISHED" else
                 cd.build_directive(estate, kind, directive_wave, implications, blockers,
                                    pin_wave_id=wave_id or None)),
             readiness_evaluated=cd.readiness_evaluated_for_wave(gate_rows, wave_id or None, key),
         )
-        if kind == cd.STEP_DONE:
+        if base["disposition"] == "FINISHED":
             base["next_step_title"] = done_copy[0]
         held = held_by_scope.get(key) or {}
         rank = pin_ranks.get(key)
         base.update({
             "scope_key": key,
-            "scope_status": d["status"],
+            "scope_status": SCOPE_BLOCKED if base["disposition"] == "UNKNOWN" else d["status"],
             "wave_index": d["wave_index"],
             "wave_count": _i(d["wave_count"]),
             "held_streaming_waves": _i(d["held_streaming_waves"]),

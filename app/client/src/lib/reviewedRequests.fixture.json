@@ -1,0 +1,21 @@
+{
+  "batch": {
+    "request_id": "f4d20853-e405-43ad-8397-99054df782b3",
+    "params": {
+      "plan_run_id": "p1",
+      "batch_id": "b1",
+      "expected_batch_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "confirm_compaction_paused": true,
+      "confirm_vacuum_window": true
+    }
+  },
+  "rollback": {
+    "request_id": "284537ed-8ac7-42e5-80cd-393f3a0f40c8",
+    "params": {
+      "plan_run_id": "past",
+      "wave_id": "w1",
+      "reason": "Restore external table",
+      "expected_recovery_digest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    }
+  }
+}

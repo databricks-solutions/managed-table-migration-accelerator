@@ -155,5 +155,16 @@ describe('TRACKS (real academy data) stays pinned to the engine vocabulary', () 
   it('marks the streaming track as repeat-after-rollback', () => {
     const streaming = TRACKS.find((t) => t.id === 'streaming');
     expect(streaming?.repeatAfterRollback).toBe(true);
+    expect(streaming?.what).toMatch(/read.*writ/i);
+    expect(streaming?.youDo).toMatch(/verif.*new run/i);
+    expect(streaming?.liveLinks.some((link) => link.to === '/workstreams/streaming')).toBe(true);
+  });
+
+  it('teaches forward restoration, shared impact and uncertain writer outcomes', () => {
+    const detail = (kind: string) => flattenSteps(TRACKS).find((step) => step.kind === kind)?.detail;
+    expect(detail('UNFREEZE_COMPACTION')).toMatch(/maintenance.only/i);
+    expect(detail('RESTART_WRITER_JOB')).toMatch(/schedule.*not.*run/i);
+    expect(detail('STOP_WRITER_JOB')).toMatch(/shared/i);
+    expect(JSON.stringify(TRACKS)).not.toMatch(/restores exactly|must be retried|nothing is lost|ALTER SCHEMA .* ENABLE/);
   });
 });

@@ -10,12 +10,37 @@ parameters.
 > guess, and are meant to be triggered deliberately by a person. Do not attempt to run those
 > statements outside these jobs.
 
+## Polling an exact operation
+
+Keep the parent job and run IDs returned at launch. Jobs lifecycle/result,
+operation outcome, validation verdict and workload verification are separate.
+Read the [task identity contract](../contracts/jobs.md#operation-outcomes)
+and [immutable receipts](./control-tables.md#operation_receipts).
+
+- `04`/`11` (`convert`), `05`/`11c` (`validate`) and `05b`/`11d` (`unfreeze`)
+  persist `EXPECTED` **before** handing off children. The unit is an exact
+  plan/wave for convert and `11d`, an actual catalog/schema for `11c`, and
+  `single` for `05`/`05b`. Workers record their own attempts, not loop IDs.
+- Jobs resolves `{{workspace.id}}`, `{{job.id}}`, `{{job.run_id}}`,
+  `{{job.repair_count}}`, `{{task.name}}`, `{{task.run_id}}` and
+  `{{task.execution_count}}`. These and the bundle-fixed stage are internal
+  task bindings, not user overrides. Never mix repairs. Require the backend
+  `RUN` for that stage and selector and its complete supporting set.
+- `recompute_next_step` refreshes advice even after failure. The read-only
+  `check_outcome` leaf also runs `ALL_DONE`: selector (if separate), worker
+  and refresh `{{tasks.<task_key>.result_state}}` must each be `success`.
+  Only `SUCCEEDED` or explicit `NO_OP` passes receipt checking. `FAILED`,
+  `REFUSED`, `PARTIAL` and `UNKNOWN` require inspection. `03c`, `11b` and
+  `06` check **task status only**, with no operation receipt stage. Inspect
+  freeze claims and the ledger or rollback audit for actual effects.
+  Never resubmit to recreate missing evidence.
+
 ## Safety classification
 
 | Class | Jobs | What it can do |
 |---|---|---|
 | **Read-only** | `00_profiler`, `01_source_scan`, `02_wave_planner`, `03_dry_run`, `03b_compaction_scan`, `08_conductor`, `11c_bulk_validate`, `11e_bulk_cockpit` | Reads the estate and writes only control tables. Never touches a user table or a job/pipeline. (`11c` fans `05`; `11e` reconciles the read views, reflects, and launches other jobs; `08` also records the team's pin decisions, a control-table write.) |
-| **Gated-execute** (default dry-run) | `03c_freeze`, `03d_lease_ownership`, `05b_unfreeze_verify`, `08_reshare`, `08b_enable_compat`, `08c_enable_optimization`, `11b_bulk_freeze`, `11d_bulk_unfreeze` | With `confirm_execute=false` (the default) plans and persists exact statements, calls nothing. With `true`, mutates **reversible metadata only**: pauses/resumes jobs, disables/enables Predictive Optimization, stops/starts streams, re-adds share members, sets table properties, enables automatic liquid clustering (`CLUSTER BY AUTO`, reversed on rollback), grants the convert identity the Unity Catalog privileges it is missing (`03d` Authorize; revoked by `07`). Never `SET MANAGED`s, deletes data, or `VACUUM`s. (`11b` fans `03c`; `11d` fans `05b`.) |
+| **Gated-execute** (default dry-run) | `03c_freeze`, `03d_lease_ownership`, `05b_unfreeze_verify`, `08_reshare`, `08b_enable_compat`, `08c_enable_optimization`, `11b_bulk_freeze`, `11d_bulk_unfreeze` | With `confirm_execute=false` (the default), reads and preview control writes are allowed, but no workload changes. With `true`, may pause/resume jobs, disable/restore Predictive Optimization, stop/restart streams, re-add share members, set table properties, enable automatic liquid clustering or grant missing convert privileges (`03d` Authorize; revoked by `07`). Never converts, deletes data or runs VACUUM. `11b` fans `03c`; `11d` fans `05b`. |
 | **Mutating** | `04_convert`, `06_rollback`, `07_post_convert_cleanup`, `11_bulk_convert` | `SET MANAGED` / `UNSET MANAGED` / post-14-day `VACUUM`. (`11_bulk_convert` fans `04` `SET MANAGED` over a parallel-safe batch, the only mutating bulk job.) |
 | **Gated sequencer** | `10_campaign` | Chains read-only stages for one schema and then **stops**. Never converts. |
 
@@ -102,7 +127,7 @@ authoritative.
 | Variable | Default | Meaning |
 |---|---|---|
 | `max_tables` | `10` | Safety cap on tables converted per run. |
-| `parallelism` | `4` | Parallel converts/rollbacks (different tables only; keep conservative). |
+| `parallelism` | `4` | Parallel conversions on different tables. `06` pins its own worker parallelism to `2`. |
 
 ### Control plane surfaces
 
@@ -287,15 +312,18 @@ regression (`src/tests/test_scoping.py`).
 
 **Class:** gated-execute, **dry-run by default**. `max_concurrent_runs: 1`. **Schedule:** none.
 
-Pauses compaction and stops streams before a convert, capturing prior state so
-`05b_unfreeze_verify` restores exactly.
+Pauses maintenance and schedulable writers and stops streams before conversion.
+Use a deployed Job: executed workload changes require the SDK workspace ID plus
+the **worker's** injected `job_id` and `job_run_id` (`03c`, `05b`, bulk equivalents
+and `06` exact restore). These are not user parameters or workload IDs. Jobs
+provenance can be absent on previews, not on execution.
 
 ```bash
-# dry run (default): plans, captures prior state, calls nothing
+# Preview: reads permitted workloads and records a plan, without mutating workloads.
 databricks bundle run job_03c_freeze -t <target> \
   --params plan_run_id=<id>,wave_id=<id>
 
-# execute
+# Execute only after review, when no extra maintenance confirmation is required.
 databricks bundle run job_03c_freeze -t <target> \
   --params plan_run_id=<id>,wave_id=<id>,confirm_execute=true
 ```
@@ -306,20 +334,38 @@ databricks bundle run job_03c_freeze -t <target> \
 | `wave_id` | `""` | Wave to freeze. |
 | `target_schema` | `${var.target_schema}` (`""`) | Alternative `catalog.schema` scope. |
 | `confirm_execute` | `${var.confirm_execute}` (`false`) | `false` = dry-run. |
+| `confirm_maintenance_workspace` | `""` | Direct Jobs only. Exact digest(s) from the reviewed preview, separated by `;`, when maintenance origin is ambiguous. |
 
 Plus `parallelism` from `${var.parallelism}`.
 
 **Selector:** a wave (`plan_run_id` + `wave_id`) **or** a `catalog.schema`.
+Reject a partial pair. Use the wave pair for conversion; a schema-only freeze
+has no current plan pin. Table actions match exact members; PO covers a schema.
+
+**Workspace decision:** Jobs IDs are local. Check lineage workspace and entity
+namespace before any local probe. For a history maintenance actor, a positive
+single-workspace inventory needs no additional consent. Otherwise preview `03c`
+or `11b` directly in Jobs with `confirm_execute=false`. Unresolved groups print
+digests instead of reading the job or writing a preview row. A human must verify
+each owner independently before passing the required digests on execution.
+Foreign actors block: coordinate with the owning workspace. Neither the app nor
+MCP carries this parameter. Neither `owning_workspace` nor `confirm_vacuum_window`
+is a substitute. See the [scope and inventory rules](../contracts/jobs.md#maintenance-workspace-confirmation).
 
 **Ops planned** (`executor.freeze_op_for_action`, pure): `FREEZE_COMPACTION` + `JOB` →
 `PAUSE_JOB`; `FREEZE_COMPACTION` schema-scoped → `DISABLE_PO`; `STOP_STREAM` + DLT →
-`STOP_PIPELINE`; `STOP_STREAM` + `JOB` → `STOP_STREAM_JOB`. Unattributed or null-target
+`STOP_PIPELINE`; `STOP_STREAM` + `JOB` → `STOP_STREAM_JOB`; `STOP_WRITER_JOB` →
+`PAUSE_WRITER_JOB`. Unattributed or null-target
 actions return `None` and stay **MANUAL**, surfaced in the runbook, never auto-operated.
 
-**Side effects:** writes `freeze_ledger` (`PLANNED` in dry-run, `FROZEN` on execute), audit
-rows, and progress on the paired actions. **Never** touches a checkpoint (captured as
-evidence only), `VACUUM`s, or `SET MANAGED`s. Fails loud **after** persisting state; re-running
-resumes (pausing an already-paused job is a no-op).
+**Side effects:** preview can write `PLANNED` and audit rows, never change a
+real obligation. Execution claims each resource, records `FREEZE_PENDING`,
+the immutable original settings and all active run/update IDs, and audits intent.
+It pauses launch blocks before cancelling writer/stream runs; maintenance-only
+jobs drain. A failed read, unsupported setting (including `triggers`), active
+run or transitioning pipeline is not verified suspension. Only verification
+produces `FROZEN`. Uncertain calls stay pending; re-entry verifies, never replays.
+Never modifies a checkpoint, runs VACUUM or converts a table.
 
 ---
 
@@ -328,14 +374,14 @@ resumes (pausing an already-paused job is a no-op).
 **Class:** gated-execute, **dry-run by default**. `max_concurrent_runs: 1`. **Schedule:** none.
 (Job key and app alias `lease_ownership` kept from the ownership lease this replaces.)
 
-`ALTER TABLE ... SET MANAGED` needs the **executing identity** (the job's `run_as`, in production
-the App service principal) to hold USE CATALOG + USE SCHEMA, OWNER or MANAGE (on the table, its
+`ALTER TABLE ... SET MANAGED` needs the **executing identity** (the job's `run_as`,
+the deployer by default) to hold USE CATALOG + USE SCHEMA, OWNER or MANAGE (on the table, its
 schema or its catalog; direct, inherited or through a group), and SELECT + MODIFY unless it owns
 the table. `migration.authority` evaluates that per table into `convert_authority`. This stage
 grants only what is missing, and only for a table the identity can authorize itself
 (`SELF_AUTHORIZABLE`: it owns or manages a parent, or is a metastore admin). Every grant is
-recorded in `ownership_ledger` (`op_kind = GRANT`) so `07_post_convert_cleanup` revokes exactly
-what it added. Ownership never changes.
+recorded in `ownership_ledger` (`op_kind = GRANT`) so confirmed `07_post_convert_cleanup`
+can revoke proven additions once all dependencies qualify. Ownership never changes.
 
 ```bash
 # dry run (default): evaluates, prints the exact GRANTs, records PLANNED rows, runs nothing
@@ -393,67 +439,116 @@ Idempotent and resumable. Fails loud **after** persisting state.
 
 **Class:** mutating. `max_concurrent_runs: 1`. **Schedule:** none, human-triggered.
 
-Two tasks. `select_waves` (`04_select_waves.py`) resolves the selector into an **ordered** list
-of `{plan_run_id, wave_id}` and publishes it as the task value `wave_targets`. `convert_waves`
-is a `for_each_task` over that list with `concurrency: 1`, running `04_convert.py` once per
-wave.
+**Review first (`04` and `11`).** Review one complete wave or one complete batch,
+including inactive members and the actionable subset. Echo the returned values unchanged.
+`GET /api/convert/preflight?target=wave:<id>` or `mtm_conversion_preflight` can supply
+a wave review. For bulk use `GET /api/convert/preflight?target=batch:<id>&for=bulk_convert`
+or the `11e` cockpit. The server implements bulk status, but `mtm_get_bulk_status`
+and bulk job tools are withheld from the current MCP listing.
+The [bounded reads](./control-tables.md#conversion-review-reads) and stored evidence
+are advisory. A recommendation, a single wave's bulk impacts, or an old command is
+not a review. The digest compares membership; it is not a permission or a confirmation.
+
+**Check capability before launch.** Require a fresh, complete Jobs Get on the exact
+deployed conversion job: `mtm_review: scope-v1`, matching parameters and safe defaults,
+selector dependency and `04_convert` task bindings as specified in the
+[job contract](../contracts/jobs.md#reviewed-conversion-launches). A legacy job may
+ignore unknown keys. If support is missing, mixed-version or unreadable, stop. Upgrade
+the readers, jobs and notebooks together and review again. Never drop a field, retry
+with a legacy selector or route through another job. The app/MCP server checks both
+at review and at submission; direct Jobs/CLI callers must verify the deployment too.
+
+`select_waves` compares the current generation and full member digest before publishing
+`reviewed_selection` and an ordered `wave_targets` list of `{plan_run_id,wave_id,scope_digest}`.
+`convert_waves` runs `04_convert.py` per remaining wave at `concurrency: 1`. Workers
+cross-check the original request, independent task value and `selected_plan_run_id`,
+`selected_wave_id`, `selected_scope_digest` inputs. Never send those inputs as job
+parameters. The conductor refresh runs after the loop, even on failure.
+
+**Operator confirmations (`04` and `11`).** Both default to `false`. In these templates a
+human must replace `<pause>` and `<window>` separately with `true` after checking each condition
+for **every selected table**. For the VACUUM window, check all clients, including those that
+may not log VACUUM: none ran during the prior lookback (default 120 minutes) and none is active
+or scheduled through conversion. The flag neither runs nor authorizes VACUUM. It changes no
+grants or window defaults. **This release is not qualified.**
 
 ```bash
-# safest form: one schema
+# One reviewed wave. Copy all three selector values from the same review.
 databricks bundle run job_04_convert -t <target> \
-  --params target_schema=<catalog.schema>,confirm_compaction_paused=true
+  --params wave_ids=<wave_id>,expected_plan_run_id=<plan_run_id>,expected_scope_digest=<scope_digest>,confirm_compaction_paused=<pause>,confirm_vacuum_window=<window>
 ```
 
 | Parameter | Default | Meaning |
 |---|---|---|
-| `target_schema` | `""` | Selector: convert the waves for this `catalog.schema`. |
-| `wave_ids` | `""` | Selector: explicit wave id(s). |
-| `bucket` | `""` | Selector: all waves in a bucket. |
-| `include_streaming` | `false` | Opt in to streaming waves (isolated by the planner). |
-| `confirm_compaction_paused` | `false` | Operator attestation that compaction is paused. |
+| `wave_ids` | `""` | Exactly one reviewed `wave_id`; no whitespace, separators or repeated IDs. |
+| `expected_plan_run_id` | `""` | Required reviewed generation, paired with `expected_scope_digest`. |
+| `expected_scope_digest` | `""` | Required `scope_digest` (64 lowercase hex digits) from the same wave review. |
+| `allow_unreviewed` | `false` | Direct expert Jobs/CLI only, `04` only. Explicit `true` requires both review fields empty. |
+| `target_schema` | `""` | Expert mode only: select waves for one `catalog.schema`. |
+| `bucket` | `""` | Expert filter on a schema; `streaming` may stand alone. Blank or `(all)` = no filter. |
+| `include_streaming` | `false` | Admit streaming waves in a schema selection. An explicit wave ID already selects that wave. |
+| `confirm_compaction_paused` | `false` | Required operator attestation that compaction is paused. |
+| `confirm_vacuum_window` | `false` | Required independent human confirmation of the VACUUM window above. |
 | `convert_max_tables_per_wave` | `300` | Passed to the notebook as `max_tables`. |
 | `recent_optimize_minutes` | `120` | Recent-compaction window re-checked at convert time. |
 | `require_pre_convert_actions_cleared` | `true` | Fail fast on open **blocking** `PRE_CONVERT` actions. |
 | `require_compaction_frozen` | `true` | Enforce the machine-verified compaction-pause coverage gate. |
 | `require_streams_stopped` | `true` | Enforce the machine-verified stream-stop coverage gate (gate 6b). |
+| `require_writers_stopped` | `true` | Enforce verified stop coverage for scheduled and event-driven writer jobs (gate 6c). |
 | `require_ownership_leased` | `true` | Enforce the convert permission gate (gate 7): every table still to convert is `AUTHORIZED` for `run_as` in `convert_authority` (read live by this run). |
 | `table_owner_group` | `${var.table_owner_group}` (`""`) | Deprecated and ignored (prints a notice when set); ownership never changes. |
 
 The per-wave task also receives `parallelism` (`${var.parallelism}`) and `allow_restart`
 (`false`). The `04_convert.py` notebook additionally exposes a `recent_write_minutes` widget
 (default `0` = **off**, a notebook widget the job YAML does not pass). It is the symmetric
-recent-**write** re-check that makes opportunistic (predicted-idle-window) converts fail safe;
-see gate 4b below.
+recent-**write** re-check that makes opportunistic (predicted-idle-window) converts fail safe.
+`recent_vacuum_minutes` is also a notebook widget, not a job parameter; `04` and `11` use
+its unchanged `120`-minute default. See gates 4b and 4c below.
 
 ### Selector rules
 
-- **A selector is required.** There is no implicit "convert all".
-- A selector that matches **no** wave (e.g. a typo) **fails**.
-- Waves are **atomic**: the converter accepts the whole remaining wave or fails before
-  mutating anything. No partial waves.
-- Waves are **resumable**: the converter selects `DRY_RUN_OK` **or** `CONVERTING`.
-- A fully-migrated scope is an idempotent **no-op**.
-- Streaming waves are excluded unless `include_streaming=true`.
-- **Multiple `wave_ids` cannot be passed via the CLI**: the comma is the `--params`
-  delimiter. Set `wave_ids` from the Jobs UI, or run once per wave.
+- By default use `wave_ids` with both review fields, **no** schema or bucket
+  filter. An absent, partial, stale or widened review fails. `plan_run_id` and
+  `wave_id` are not `04` run-now parameters.
+- **Expert Jobs/CLI only:** `allow_unreviewed=true` opts into selecting current
+  work at job time with no prior snapshot. Supply explicit IDs **or** a schema
+  with optional bucket filter **or** `bucket=streaming`. Jobs API/UI can supply
+  comma-separated IDs here; CLI `--params` cannot. Nothing implicitly selects all.
+  An unmatched selector fails. The job still pins and rechecks its selection.
+  The app, MCP, both cockpits and bulk conversion reject this switch.
+- The worker must claim its entire wave selection before dispatch. Per-table checks, including the
+  VACUUM window, can still block individual tables. A resume recommendation does not clear
+  `CONVERTING` or supply fresh confirmations.
+- A matching, fully migrated `04` scope is an empty fan-out. An old review from
+  before migration fails the digest comparison even when nothing remains.
 
 ### Gates re-asserted before every mutation
 
 1. **Managed location**: `locations.effective_managed_location` must be `CONFIGURED`;
    `NOT_CONFIGURED` and `UNRESOLVED` both block, with distinct blocker codes.
-2. **Plan pin**: `(plan_run_id, wave_id)` must still exist in `wave_plan`; drift fails
-   before mutation.
+2. **Plan and membership**: the worker checks the complete selected wave at entry,
+   again before claim and after waiting before each dispatch, accounting for its own
+   claim and state changes. Drift stops that dispatch; the worker never substitutes
+   newly eligible work. Inspect any outstanding claims and prior effects.
 3. **Open blocking pre-convert actions**: unless `require_pre_convert_actions_cleared=false`.
 4. **Recent compaction**: an OPTIMIZE/compaction commit within `recent_optimize_minutes`
    blocks the table, regardless of `confirm_compaction_paused`.
 4b. **Recent write** (opt-in): when `recent_write_minutes > 0`, a write commit within that
    window blocks the table with a `recent_write_activity` blocker. Symmetric to the recent-
    compaction check, this makes a convert triggered off a predicted idle window fail safe if a
-   writer is in fact active. Default `0` disables it (unchanged behaviour). Both recency checks
-   share a single `DESCRIBE HISTORY` read.
+   writer is in fact active. Default `0` disables it (unchanged behaviour).
+4c. **VACUUM window**: a recorded hit (`recent_vacuum_activity`) or a failed or incomplete
+   history scan (`vacuum_history_unavailable`) blocks the table, regardless of confirmation.
+   A complete `DESCRIBE HISTORY` scan with `NO_RECORDED_ACTIVITY` still requires both the human
+   attestation and verified **current** maintenance suspension. The job checks freeze coverage
+   and live state for discovered maintenance: launch triggers paused, no active runs and
+   applicable Predictive Optimization disabled. The audit records `vacuum_window.client_logging`
+   as `UNVERIFIED`: not all clients necessarily log VACUUM.
 5. **Compaction-pause coverage** (`executor.compaction_coverage_gap`, pure): every
    schedulable `compaction_sources` actor (`JOB`, or schema `PREDICTIVE_OPTIMIZATION`) must
-   have a real `FROZEN`, `dry_run=false` `freeze_ledger` row. On a gap it fails loud, prints
+   have verified `FROZEN`, `dry_run=false` evidence for the exact table or PO
+   schema. A writer pause can cover maintenance only for the same table and job.
+   On a gap it fails loud, prints
    the exact manual statement per uncovered unit, and *suggests* `03c_freeze` as an
    **optional** next action. It never auto-runs it. Gated by `require_compaction_frozen`
    (default `true`). Manual actors (pipeline/notebook/user) cannot satisfy coverage and stay
@@ -467,11 +562,14 @@ see gate 4b below.
    `STRUCTURED_STREAMING`→`OP_STOP_STREAM_JOB`) must have a real `STOP_*` (`dry_run=false`)
    `freeze_ledger` row. On a gap it fails loud, prints the exact stop statement per uncovered
    stream, and *suggests* `03c_freeze`. It never auto-stops. Gated by `require_streams_stopped`
-   (default `true`). The machine gate is **attributed-only**: unattributed streams (no id, or
-   `type=UNKNOWN`) cannot be verified and are **surfaced loudly (printed CAUTION) but not
-   hard-gated**: a documented residual mirroring the compaction gate's manual-actor exclusion;
-   a human must identify and stop them. `STOP_STREAM` stays a **non-blocking** `PRE_CONVERT`
-   action (no action-semantics change); the freeze bracket is unchanged. See PRD SR14.
+   (default `true`). Genuinely unattributed streams without IDs require manual
+   coordination. IDs with unknown or foreign origin or incompatible namespace
+   cannot be counted as stopped or excused by local not-found.
+6c. **Writer-stop coverage:** attributed scheduled/event jobs need a verified
+   same-table `PAUSE_WRITER_JOB` by default. Across the enabled checks, conversion
+   pins the exact frozen groups in `migration_resource_claims` and rechecks current
+   plan, complete ledger group and live state before dispatch. Pins do not expire;
+   inspect uncertain operations before attempting a restore.
 
 > **Why a separate gate.** `STOP_STREAM` is non-blocking, so it never trips gate 3, and gate 5
 > checks only compaction actors. Without gate 6b an opt-in streaming convert
@@ -491,10 +589,18 @@ see gate 4b below.
 
 **Side effects:** issues `ALTER TABLE ... SET MANAGED` (with `TRUNCATE UNIFORM HISTORY` when
 UniForm is enabled), writes `audit_log`, and advances `table_manifest.state`.
+`04` binds the exact UC table ID around the original Delta snapshot, before
+dispatch and on MANAGED verification. The advance to `CONVERTING` persists
+`conversion_cycle_id`; the conversion audit carries it and `uc_table_id`.
+The Delta version must stay fixed across `DESCRIBE DETAIL` and until dispatch.
+`04` reads back unique persisted intents before advance and dispatch, then verifies
+the matching outcome before publication. The default guards require live authority
+for the expected actor and an SDK workspace ID matching any configured pin.
 
-**Terminal states produced:** `CONVERTED`, or `BLOCKED` on failure. The job **raises** (after
-persisting all state and audit) if any `SET MANAGED` failed, so the `for_each` stops instead
-of marching on green. Re-running resumes `CONVERTING`.
+**Outcomes:** Missing VACUUM confirmation refuses conversion before claim. A failed table
+window check blocks that table; others may proceed. A verified conversion publishes `CONVERTED`.
+Failed or unverified `SET MANAGED` leaves a claim in `CONVERTING` and fails the job. A fresh
+confirmation does not recover an interrupted operation; see the [job contract](../contracts/jobs.md).
 
 **Advisory, never blocking:** cluster sizing (`eligibility.recommended_cores` /
 `recommended_warehouse` / `cluster_size_status`) WARNs on the audit row when compute is
@@ -510,17 +616,21 @@ undersized.
 databricks bundle run job_05_validate -t <target>
 ```
 
-No job-level parameters. Notebook parameters: `manifest_catalog`, `manifest_schema`,
-`catalog_filter` (`${var.catalog_filter}`), `schema_filter` (`${var.schema_filter}`),
-`confirm_streaming` (`true`), `refresh_uniform` (`false`).
+Run-now: `catalog_filter` (`${var.catalog_filter}`), `schema_filter` (`${var.schema_filter}`),
+`operator` (blank). Fixed: `manifest_catalog`, `manifest_schema`, `confirm_streaming`
+(`true`), `refresh_uniform` (`false`).
 
 **Checks (8):** `1 type`, `2 integrity`, `3 rowcount`, `4 readability`,
 `5 history_retained`, `6 predictive_optimization`, `7 streaming_restart`,
 `8 compatibility_mode`. Row-count integrity uses Delta time travel (`VERSION AS OF` the
-`audit_log.pre_convert_version` boundary).
+`audit_log.pre_convert_version` boundary) from the proven current cycle only.
+The job verifies live MANAGED identity and links the checks to that cycle.
+Restart proof must match the same conversion, not just the same job or pipeline.
 
-**Gating:** only a `FAIL` keeps the table at `CONVERTED` with `validation_failed=true`.
-`WARN` and `INFO` are advisory and still allow `VALIDATED`.
+**Gating:** an accepted `FAIL` leaves the table `CONVERTED` with
+`validation_failed=true` and fails the worker after recording the verdict.
+`WARN` and `INFO` still allow `VALIDATED`. A restart warning is not proof a
+workload restarted. Inspect the current attempt's checks, not a prior pass.
 
 **Side effects:** rewrites `validation_results` for the processed tables, and updates
 `state`, `validation_failed`, `po_enabled`, `updated_at` on `table_manifest`.
@@ -533,8 +643,8 @@ No job-level parameters. Notebook parameters: `manifest_catalog`, `manifest_sche
 
 **Class:** gated-execute, **dry-run by default**. `max_concurrent_runs: 1`. **Schedule:** none.
 
-The post-convert partner of `03c_freeze`. Restores **exactly** what the freeze changed, from
-the `freeze_ledger`.
+The forward partner of `03c_freeze`. It also handles a refused conversion once
+all dependent operations have stopped. Preview reads and audits only.
 
 ```bash
 databricks bundle run job_05b_unfreeze_verify -t <target> \
@@ -550,103 +660,142 @@ databricks bundle run job_05b_unfreeze_verify -t <target> \
 
 Plus `parallelism` from `${var.parallelism}`.
 
-**Restore semantics:** resume a paused job **only if** `prior_pause_status='UNPAUSED'`;
-re-enable Predictive Optimization **only if** `prior_po_enabled=true` (never blanket-enable);
-always restart a stopped stream from its checkpoint; pipelines always start with
-`full_refresh=False`.
+**Restore semantics:** select by table membership and PO schema, then follow the
+complete original physical claim, even across replans. Reject pins or active
+dependents. Restore schema PO first (including inheritance). `prefer_po` leaves
+originally unpaused maintenance-only jobs paused only when every dependent table
+has migrated and is effectively PO-enabled. Otherwise restore original launch
+blocks. Check for scheduled VACUUM inside the 14-day rollback window before
+resuming. Restart streams from checkpoint, pipelines with `full_refresh=False`.
 
-**Verify before DONE** (`verifier.py`): a freeze/restart action advances to `DONE` only when
-platform truth confirms the change (job paused / PO disabled / a run started after
-`convert_ts`). Applied-but-unverified stays `IN_PROGRESS`. The executor and verifier write
-**only** operator/executor-owned action columns (`actions.set_action_progress`), preserving
-the ownership split.
-
-**Side effects:** flips ledger rows `FROZEN → UNFROZEN`, auto-closes the paired
-`POST_CONVERT` actions, writes audit rows. Never full-refreshes, deletes a checkpoint,
-`VACUUM`s, or `SET MANAGED`s.
+**Verify before DONE:** verify pending freeze work first. Persist `RESTORE_PENDING`
+before acting. Check the selected settings and any required new, target-matched
+`RUNNING` run/update strictly after `restore_started_at`. Only verified results
+reach `UNFROZEN`. Failure can leave pending work, including claim closeout after
+ledger completion. Inspect the original Jobs run, audit, ledger and claim together.
+Re-entry can verify matching intent after the worker is terminal; it cannot
+repeat the call or take over a different policy.
 
 ---
 
 ## `job_06_rollback`: UNSET MANAGED (mutating, manual only)
 
-**Class:** mutating. **No schedule and no trigger block**: only ever started by a human,
-with a required `reason`.
-
-> Rollback is only possible **within 14 days** of conversion.
-
-```bash
-databricks bundle run job_06_rollback -t <target> \
-  --params plan_run_id=<id>,wave_id=<id>,reason="<why>"
-```
+**Manual only.** Verify `mtm_recovery: cycle-v1` and [matching job wiring](../contracts/jobs.md#recovery-deployment-contract)
+**before even a preview**. An older deployment may ignore the digest. Use
+Serverless or DBR 17.3 LTS+. Launch the job twice, reviewing the first output
+before submitting a second request. Jobs API `job_parameters` values are strings.
 
 | Parameter | Default | Meaning |
 |---|---|---|
-| `full_name` | `""` | Roll back a single table. |
-| `plan_run_id` | `""` | Roll back a wave: plan generation. |
-| `wave_id` | `""` | Roll back a wave: wave id. |
-| `reason` | `""` | **Required** justification, recorded in the audit trail. |
+| `full_name` | `""` | One exact `catalog.schema.table` **or** the pair below, never both. |
+| `plan_run_id` | `""` | Historical conversion plan, required with `wave_id`. |
+| `wave_id` | `""` | Historical wave, required with `plan_run_id`. |
+| `recover_operation_id` | `""` | Only with `full_name`: inspect this exact interrupted operation. |
+| `expected_recovery_digest` | `""` | Blank = preview only. To execute, echo the complete review's digest unchanged. |
+| `reason` | `""` | Nonblank justification required only for execution. |
+| `owning_workspace` | `""` | Same explicit federation assertion as `04`. |
+| `require_owning_workspace` | `true` | Apply the federation ownership guard. Does not control cycle or live authority checks. |
+| `current_workspace_id` | `${var.workspace_id}` | If supplied must match the live workspace. |
+| `operator` | `""` | Server-injected attribution, otherwise the run-as identity. |
 
-`parallelism` is pinned to `2` in the job YAML.
+1. Supply only the selector, including the interrupted operation ID if applicable.
+   With no digest the worker prints [historical impact](./control-tables.md#recovery-reads)
+   and exits before any claim. The conductor tail can still refresh recommendations.
+   Review **every** member, disposition, reason and both deadlines. If incomplete,
+   unverifiable, oversized or missing a digest, stop. A successful preview is not approval.
+2. On explicit approval resubmit the same selector with `expected_recovery_digest`
+   and `reason`. `06` recomputes the full review from audit and manifest, not
+   `wave_plan`. It claims only `ELIGIBLE` members for fresh rollback. `UNSET`
+   requires live authority, quiescent streams, matching MANAGED object, ownership
+   and UTC now **before** conversion intent start + 336 hours, rechecked at dispatch.
+   `06` checks the live actor and workspace, reads back all fresh intents before
+   advance, and checks receipts again before dispatch and terminal publication.
+   Each check compares claims and command history in one audit snapshot. Duplicate
+   IDs, partial writes or changed cycle evidence stop progress.
 
-**Targets** are derived from successful `CONVERT` `audit_log` rows pinned by
-`plan_run_id + wave_id`, **not** from the mutable `wave_plan`. Selects tables at
-`CONVERTED` or `VALIDATED`.
+`RECOVERY_PENDING` requires [inspection of the original worker and receipts](../contracts/jobs.md#review-and-recovery).
+It can finish a proven MANAGED conversion without rolling it back, or complete an
+already EXTERNAL rollback without reissuing `UNSET`, even after expiry. A still
+MANAGED rollback retry needs new consent and all gates. Never retry automatically.
+`parallelism=2` is fixed; exact restore and finalize reconciliation default on.
 
-**Terminal states produced:** `ROLLING_BACK` → `ROLLED_BACK`, or `BLOCKED` on failure. The
-job raises (after persisting state) if any `UNSET MANAGED` failed. Each successfully rolled-back
+**Terminal states produced:** `ROLLING_BACK` → `ROLLED_BACK`. Exact restoration
+uses only EXTERNAL-verified successes and complete physical groups, including
+same-cycle forward restores. It cannot widen the rollback selection. A failed
+or uncertain `UNSET MANAGED`, or unresolved restoration after successful UNSET,
+can leave `ROLLING_BACK` with its owner. Inspect; do not retry the command or
+substitute `05b` for an exact restore. Each successfully rolled-back
 table also gets `table_manifest.optimize_run_at = NULL` and `optimize_po_declined = NULL`, so a
 re-conversion re-offers the `optimize` step.
 
 ---
 
-## `job_07_post_convert_cleanup`: day-14 cleanup (mutating)
+## `job_07_post_convert_cleanup`: post-window cleanup (mutating)
 
 **Class:** mutating (`VACUUM`). **Schedule:** daily `0 0 9 * * ?` `America/Chicago`,
-**`pause_status: PAUSED`**. The operator unpauses deliberately.
-
-```bash
-databricks bundle run job_07_post_convert_cleanup -t <target>
-```
-
-Notebook parameters: `manifest_catalog`, `manifest_schema`, `force_vacuum_po_tables`
-(`false`), `confirm_execute` (`${var.confirm_execute}`, `false`), and `table_owner_group`
-(`${var.table_owner_group}`, deprecated and ignored). The notebook also accepts `full_name`, `max_tables`, and
-`parallelism`.
+**`pause_status: PAUSED`**. Verify `mtm_recovery: cycle-v1` before use.
+Run-now must supply one exact table, including when previewing. Serverless or
+DBR 17.3 LTS+; fixed control schema, notebook `parallelism` default `4`.
 
 | Parameter | Default | Meaning |
 |---|---|---|
-| `force_vacuum_po_tables` | `false` | `VACUUM` even tables still owned by Predictive Optimization. |
-| `confirm_execute` | `${var.confirm_execute}` (`false`) | Gates the **convert-privilege revoke** and the **legacy ownership restore**. `false` = dry-run: prints the exact `REVOKE`s (and any legacy `OWNER TO`), changes nothing. **`VACUUM` behaviour is unchanged by this flag.** |
-| `table_owner_group` | `${var.table_owner_group}` (`""`) | Deprecated and ignored. |
+| `full_name` | `""` | One exact `catalog.schema.table` for run-now. |
+| `max_tables` | `50` | Positive shared cap for VACUUM and all hand-back work. |
+| `allow_estate_cleanup` | `false` | Blank selector only for explicit opt-in and a verified running periodic job, with matching notebook context and no repair history. |
+| `confirm_vacuum` | `false` | Approve only irreversible VACUUM. Never inferred from schedule, conversion or permission approval. |
+| `confirm_execute` | `false` | Approve only revocation of privileges added by Authorize. |
+| `table_owner_group` | `${var.table_owner_group}` | Deprecated and ignored. |
+| `operator` | `""` | Server-injected attribution, otherwise current user. |
 
-Selects tables at `VALIDATED` that have aged **past the 14-day rollback window**. If
-Predictive Optimization is enabled it handles the old external-location data; if PO is
-disabled, `VACUUM` is scheduled. `cleanup.resolve_po_enabled` reads the `freeze_ledger`, so a
-mid-freeze schema whose PO was originally on is **not** VACUUMed prematurely.
+VACUUM requires an unclaimed `VALIDATED` table and UTC now **after** the current
+cycle's success end + 336 hours. Neither operation is allowed at equality or
+between the two deadlines. Recheck prior cleanup intents, same MANAGED UC object,
+proof, age, owner and live effective PO off with no unresolved schema freeze.
+No force option. An uncertain VACUUM retains its claim; inspect, never replay.
 
 **Convert-privilege revoke.** Once a table is `CLEANED` or `ROLLED_BACK`
 (`cleanup.revoke_eligible`) — never earlier, because an in-window `UNSET MANAGED` rollback needs
 the same privileges — `07` revokes the privileges Authorize (`03d`) added for it: real `GRANTED`
-ledger rows with `added = true` and `prior_held` not true (`ownership.revoke_plan`), in undo order
-(table data, table `MANAGE`, schema, catalog). A schema or catalog grant recorded for several
-tables is revoked once, only when all of them are done; until then it prints as `[HELD]`. Each
+ledger rows with `added = true` and `prior_held = false`, in undo order
+(table data, table `MANAGE`, schema, catalog). A shared grant requires the full
+peer set and every dependent table unclaimed, terminal and inside the budget,
+including tables without a grant row. Never widen a one-table call. Each
 `REVOKE` is audited first (`REVOKE_PRIVILEGE`), verified absent with `SHOW GRANTS`, then the ledger
 flips `GRANTED → REVOKED`, and a table's `RESTORE_OWNERSHIP` action closes `DONE` once every
-privilege added for it is revoked. `06_rollback` never revokes.
+privilege added for it is revoked and no legacy lease shares that action.
+An unverified revoke fails the run. `06_rollback` never revokes.
 
-**Legacy ownership restore.** A lease taken before convert authority existed (`op_kind = LEASE`,
-status `LEASED`) is still restored exactly, for `CLEANED` tables, with the legacy `ALTER TABLE ... OWNER TO
-<prior_owner>` (never guessed), verified, `LEASED → RESTORED`. Fails loud, after both sections,
-if a revoke or restore did not verify.
+**Legacy ownership is manual only.** A `LEASED` row lacks an immutable UC table ID.
+`07` never transfers ownership, even if name and owner still match. It leaves the
+lease and action open and records `RESTORE_OWNERSHIP/SKIPPED` for in-scope
+manual reviews with `confirm_execute=true`.
 
-> **PO-skip residual.** A still-PO-owned table whose `VACUUM` is deferred here also defers its
-> revoke / restore. Run with `force_vacuum_po_tables=true`, or use the runbook's exact ledger
-> statements.
+**Installer records:** even with both confirmations false, `07` can publish
+`HANDBACK_READY` and open or reopen `RESTORE_OWNERSHIP` inside the same scope.
+Only the [human installer](../install-and-permissions.md#hand-back-rules-v3) revokes
+installer `MANAGE` and marks the ledger `REVOKED`. The installer never writes
+actions. A later in-scope `07` reconciles the action to `DONE` after rechecking
+the grant and its dependencies. A PO skip leaves `VALIDATED`, not permission to hand back.
 
 **Terminal states produced:** `CLEANED` (terminal, no transitions out).
 
 > **Never run `VACUUM` inside the 14-day rollback window.** This job enforces that; do not
 > work around it.
+
+### HTTP and MCP recovery adapters
+
+Use `GET /api/rollback/impact` with the exact selector for preview, not the
+trigger. `POST /api/jobs/:alias/trigger` accepts only `request_id` and `params`.
+For `rollback`, send the same selector (omit unused keys), `expected_recovery_digest`
+and `reason`. For `cleanup`, send only `full_name`, literal boolean
+`confirm_vacuum=true` and optionally positive integer `max_tables`; no estate or
+permission flags. MCP adds its separate `confirm=true` for mutations. Both use
+strict schemas, operator injection and checked Jobs bindings. AppKit's legacy
+`POST /api/jobs/:alias/run` rejects `convert`, `bulk_convert`, `rollback` and
+`cleanup`, even with valid trigger parameters.
+Invalid parameters or changed review return HTTP 400, an active run 409,
+incomplete impact or unverifiable deployed capability 503. Stop and review again.
+Existing dialogs without the new fields cannot submit; no approval is supplied for them.
 
 ---
 
@@ -673,10 +822,11 @@ Job parameters (all no-op by default): `pin_action` (`none|add|remove|move|clear
 (`08a_focus_pins.py`) first; the `conductor` task then runs with `run_if: ALL_DONE`, depending on
 `gate_pin` (outcome `false`) as well as `pin_decision`, so a run with no pin change is never excluded.
 
-**Side effects:** appends **one** row to `migration_next_actions` containing the recommended
-next step, its exact command, and the operator directive, plus **one row per scope** to
-`migration_next_actions_by_scope` (focus mode: each schema's own next step, commands pinned to the
-wave), same `as_of`. The cockpit, the app and the dashboard read them. Team pins rank after
+**Side effects:** appends **one** `migration_next_actions` estate row (`scope_key='*'`)
+and best-effort `migration_next_actions_by_scope` rows for the same `as_of`,
+`snapshot_id` and plan, including held-only scopes. `exact_command` is for
+preparation, reads or preview only. Read the [current decision](./control-tables.md#migration_next_actions)
+before acting; do not use a previous scope batch. Team pins rank after
 in-flight work (replan → started wave → finish steps → pins → default). A pin change writes an
 `audit_log` row and then a `migration_focus_pins` event; a pin whose schema is fully `DONE` clears
 itself the same way. Nothing else reads the pins.
@@ -686,11 +836,13 @@ itself the same way. Nothing else reads the pins.
 `03c_freeze`, `03d_lease_ownership`, `04_convert`, `05_validate`, `05b_unfreeze_verify`,
 `06_rollback`, `08_reshare`, `08b_enable_compat`, `08c_enable_optimization`, `11b_bulk_freeze`,
 `11_bulk_convert`, `11c_bulk_validate`, and `11d_bulk_unfreeze` (and as the `conductor` tail of
-`02_wave_planner`). So the recommendation moves on after each of those runs, even a failed one.
+`02_wave_planner`). This requests a refresh even after a failure; it cannot
+certify a successful worker or guarantee a fresh recommendation.
 
-The conductor schedules only `READY` and `IN_PROGRESS` waves. A data-ready wave waiting on
-open pre/post-convert actions yields the optional, non-mutating `freeze` / `unfreeze` /
-`actions` step rather than falsely reporting `done`.
+The conductor recommends; it schedules nothing. Read `disposition` and
+`remaining_reasons` alongside `plan_finished`. Interrupted work and unresolved
+manual restoration need review. Streaming opt-out applies to starts only.
+Refresh `08` on stale, absent or incomplete evidence (`UNKNOWN`).
 
 For `convert` steps it also stamps the **advisory** `ready_now_tables` / `min_slack_min`
 (from the next wave's `convert_window_ready` / `convert_window_slack_min` members) and folds a
@@ -886,7 +1038,10 @@ The `11*` family converts a whole **parallel-safe batch** of waves at once (from
 over the batch at `concurrency=${var.bulk_max_parallel}` (default `4`). Every job first runs
 `11_select_batch.py`, which **re-verifies the batch is still conflict-free and fails closed on
 drift** before emitting `wave_targets` / `schema_targets`. Each fanned-out wave still re-asserts
-its own gates at mutation time. Bulk fan-out changes throughput, never the per-wave safety.
+its own gates at mutation time. Compare all member schemas and workspace-aware
+jobs across stream, maintenance and writer roles. Unknown maintenance workspace
+conflicts with the same job ID anywhere. Unverified attribution precludes parallel
+launch. Refresh evidence and replan, or recover serially through `05b` if safe.
 
 **Still SR11: separate, deliberate launches; nothing auto-sequences.** The order is
 `job_11b_bulk_freeze` → (optional `job_03d_lease_ownership` with `batch_id`) →
@@ -897,12 +1052,13 @@ with `batch_id` and each only when a member still owes it. Streaming waves are n
 
 ### `job_11b_bulk_freeze`: freeze a batch (gated-execute)
 
-Fans `03c_freeze` over the batch's waves. `confirm_execute` defaults to dry-run; reversible
-metadata only.
+Fans `03c_freeze` over the batch's waves. Preview first. For ambiguous maintenance
+jobs, review every branch in Jobs and pass the combined digests only after owner
+verification. One branch can fail while another has already acted.
 
 ```bash
 databricks bundle run job_11b_bulk_freeze -t <target> \
-  --params plan_run_id=<id>,batch_id=<id>,confirm_execute=true
+  --params plan_run_id=<id>,batch_id=<id>,confirm_execute=false
 ```
 
 | Parameter | Default | Meaning |
@@ -910,26 +1066,33 @@ databricks bundle run job_11b_bulk_freeze -t <target> \
 | `plan_run_id` | `""` | Plan generation. |
 | `batch_id` | `""` | The `wave_parallel_groups` batch to freeze. |
 | `confirm_execute` | `${var.confirm_execute}` (`false`) | `false` = dry-run. |
+| `confirm_maintenance_workspace` | `""` | Direct Jobs only. Semicolon-separated preview digests for all required obligations, forwarded to each `03c` branch. |
 
 ### `job_11_bulk_convert`: convert a batch (mutating)
 
-Fans `04_convert` `SET MANAGED` over the batch's waves: **the only mutating bulk job**. Requires
-the batch to be frozen first (`04` fails on open blocking `PRE_CONVERT` actions / uncovered
-compaction / stopped-stream gaps). Same gate knobs as `job_04_convert`, applied per wave. A
-re-run **resumes**: the selector fans out only over waves that still have an ELIGIBLE table in
-`DRY_RUN_OK`/`CONVERTING` (and fails if none do), so a finished, already-unfrozen member is never
-re-run into the compaction gate.
+**Review is mandatory, including direct Jobs/CLI and resume.** Copy the plan, batch and
+`batch_digest` from one complete batch review. There is no unreviewed bulk path. The
+selector compares all waves, including completed ones, repeats the workload checks
+and publishes `reviewed_selection` and the remaining `wave_targets` with their
+individual `scope_digest` values. No remaining work is a refusal. Each `04_convert`
+worker verifies its own wave and enforces the `04` gates, including gate 4c. Resolve
+blocking actions and freeze obligations first. Other branches may already have acted
+if one branch fails.
+For each submission, including a resume, a human must explicitly replace `<pause>` and
+`<window>` with `true` only after checking both conditions across the entire batch.
 
 ```bash
 databricks bundle run job_11_bulk_convert -t <target> \
-  --params plan_run_id=<id>,batch_id=<id>,confirm_compaction_paused=true
+  --params plan_run_id=<plan_run_id>,batch_id=<batch_id>,expected_batch_digest=<batch_digest>,confirm_compaction_paused=<pause>,confirm_vacuum_window=<window>
 ```
 
 | Parameter | Default | Meaning |
 |---|---|---|
-| `plan_run_id` | `""` | Plan generation. |
-| `batch_id` | `""` | The batch to convert. |
-| `confirm_compaction_paused` | `false` | Per-wave convert gate. |
+| `plan_run_id` | `""` | Required reviewed generation. |
+| `batch_id` | `""` | Required reviewed batch. |
+| `expected_batch_digest` | `""` | Required `batch_digest` (64 lowercase hex digits, `batch-v1`) covering the whole batch. |
+| `confirm_compaction_paused` | `false` | Required confirmation that compaction is paused across the batch. |
+| `confirm_vacuum_window` | `false` | Separate, required VACUUM attestation for the entire batch, forwarded to each `04` worker. |
 | `convert_max_tables_per_wave` | `300` | Per-wave atomicity cap. |
 | `recent_optimize_minutes` | `120` | Recent-OPTIMIZE block window. |
 | `require_pre_convert_actions_cleared` | `true` | Fail on open blocking `PRE_CONVERT` actions. |
@@ -937,10 +1100,14 @@ databricks bundle run job_11_bulk_convert -t <target> \
 | `require_streams_stopped` | `true` | Require machine-verified stream-stop coverage. |
 | `owning_workspace` / `require_owning_workspace` | `""` / `true` | Owning-workspace guard. |
 
+Each bulk conversion task fixes `require_writers_stopped=true`; it is not a
+bulk run-now parameter.
+
 ### `job_11c_bulk_validate`: validate a batch (read-only)
 
-Fans `05_validate` over the batch's **distinct schemas** (validate is schema-scoped). No freeze
-coupling. Safe to parallelize freely. Run to green before `job_11d_bulk_unfreeze`.
+Fans `05_validate` over the batch's **distinct schemas** after the shared
+selector checks. One failed table fails its schema branch; a mixed result
+is not a green batch. Check the accepted validations before `11d`.
 
 ```bash
 databricks bundle run job_11c_bulk_validate -t <target> \
@@ -954,9 +1121,10 @@ databricks bundle run job_11c_bulk_validate -t <target> \
 
 ### `job_11d_bulk_unfreeze`: unfreeze + verify a batch (gated-execute)
 
-Fans `05b_unfreeze_verify` over the batch's waves, restoring compaction/streaming exactly from
-the `freeze_ledger`. Run **only** after `job_11c` shows the batch fully `VALIDATED`. Dry-run
-default.
+Fans `05b_unfreeze_verify` over the batch's waves with the same forward policy,
+pin checks and verification-only recovery. Normally validate with `11c` first.
+Dry-run by default. For an aborted conversion inspect each branch and use `05b`
+serially when no dependents still need the freeze.
 
 ```bash
 databricks bundle run job_11d_bulk_unfreeze -t <target> \
@@ -972,26 +1140,41 @@ databricks bundle run job_11d_bulk_unfreeze -t <target> \
 ### `job_11e_bulk_cockpit`: app-free bulk cockpit (read-only launcher)
 
 `notebooks/11_bulk_cockpit.py`, deployed as a job, the bulk twin of `09_cockpit`. It reflects
-each batch's readiness (`wave_parallel_groups` ⋈ `wave_status` + open-freeze counts), marks the
-recommended batch (finish the started batch first), and, on `action=advance`, launches the single
+each batch's readiness and global recommendation from
+[`bulk_decisions`](./control-tables.md#bulk_decisions-view). On `action=advance` it
+rereads the decision and, if unchanged and permitted, launches the single
 recommended next step via `jobs.run_now`: a `job_11*` job, or `03d` / `08` / `08b` / `08c` with
-`batch_id`. Its lease count is run_as-aware (falls back to the view's `open_lease` on any failed
-read). It
+`batch_id`. It compares refreshed authority counts with a fresh view read;
+disagreement or missing decision evidence prevents launch. It
 **never** runs `SET MANAGED` itself: the mutation lives in the launched job. Before reading, it
 reconciles the control-plane read views like `08_conductor` (additive manifest columns +
-`CREATE OR REPLACE VIEW`; no data rows).
+`CREATE OR REPLACE VIEW`). It can append `convert_authority` evidence as the convert identity.
+
+Use `action=show` with a selected `batch_id`. When conversion is next, inspect
+`conversion_review` including completed waves, every member and actionable name.
+Copy its plan, batch and digest together. `advance` compares them with a fresh read
+and the scorecard. Both cockpits refuse conversion on a changed, incomplete,
+non-actionable or oversized review (formatted JSON over 1,000,000 UTF-8 bytes),
+or if the child job's capability cannot be verified.
+
+For convert or resume, `09` and `11e` send the compaction confirmation to the job. Verify
+the pause before approving the mutation. A human must explicitly set both `<approval>` and
+`<window>` to `true` after reviewing the scope and the independent VACUUM condition in gate
+4c. `confirm_execute` does not supply either confirmation.
 
 ```bash
 databricks bundle run job_11e_bulk_cockpit -t <target> \
-  --params plan_run_id=<id>,batch_id=<id>,action=advance,confirm_convert=true
+  --params plan_run_id=<plan_run_id>,batch_id=<batch_id>,expected_batch_digest=<batch_digest>,action=advance,confirm_convert=<approval>,confirm_vacuum_window=<window>
 ```
 
 | Parameter | Default | Meaning |
 |---|---|---|
-| `plan_run_id` | `""` | Plan generation. |
-| `batch_id` | `""` | Batch to reflect / advance. |
+| `plan_run_id` | `""` | Blank can discover the current plan for display. Required explicitly to launch conversion. |
+| `batch_id` | `""` | Select one batch for review or advance. |
+| `expected_batch_digest` | `""` | Required on convert/resume; echo `batch_digest` from the selected batch review. |
 | `action` | `show` | `show` \| `advance`. |
 | `confirm_convert` | `false` | Gate for launching the mutating `job_11_bulk_convert` step. |
+| `confirm_vacuum_window` | `false` | Independent human confirmation required for bulk convert or resume. |
 | `confirm_execute` | `false` | Dry-run → execute gate passed to every reversible step it launches (freeze, lease, unfreeze, re-share, Compat, optimize). |
 | `compat_location` | `""` | Forwarded to `08b` for `bulk_compat`. Single-table scope only (a shared location is refused MANUAL). |
 | `compat_location_map` | `""` | JSON `{full_name: path}`, one empty path per table, forwarded to `08b`. A multi-entry map needs the Jobs UI or a `run_now` JSON body (commas collide with `--params`). With both Compat parameters blank, `bulk_compat` launches nothing. |
@@ -1006,6 +1189,18 @@ databricks bundle run job_11e_bulk_cockpit -t <target> \
 [architecture.md](../architecture.md#config-handshake)) and resolves job names by suffix in
 development mode.
 
+`09` checks the published estate or scope decision against the backend's current
+evidence. A newer profile, stale plan or inconsistent decision returns `UNKNOWN`;
+refresh `08` instead of substituting a different step.
+
+When convert is next, use `action=show` to inspect the exact recommended
+wave, its full membership and actionable names. Copy the review pair into the widgets.
+`advance` rereads that wave and sends only its ID as `wave_ids` plus the pair, both
+confirmations and `include_streaming`. Even the estate recommendation cannot launch a
+schema-wide conversion. Missing focus or a changed review refuses launch. In either
+cockpit, clear review fields and reset confirmations before the next `show`. If launch
+was uncertain, check Jobs before considering another submission.
+
 Widgets:
 
 | Widget | Default | Options / meaning |
@@ -1014,9 +1209,12 @@ Widgets:
 | `manifest_schema` | `""` | Blank = auto-resolve. |
 | `bundle_target` | `dev` | Used to resolve job names. |
 | `action` | `show` | `show` \| `advance` \| `advanced`. |
-| `confirm_convert` | `false` | `false` \| `true`: the mutation gate. |
-| `target_schema` | `""` | Override selector (blank = follow the recommendation). |
-| `include_streaming` | `false` | `true` \| `false`. |
+| `expected_plan_run_id` | `""` | Reviewed plan generation, required for convert. |
+| `expected_scope_digest` | `""` | Corresponding `scope_digest`, required for convert. |
+| `confirm_convert` | `false` | Confirm conversion and the compaction pause. |
+| `confirm_vacuum_window` | `false` | Independent human confirmation required for convert (gate 4c). |
+| `target_schema` | `""` | Focus on that scope's recommendation. Blank follows the estate recommendation. |
+| `include_streaming` | `false` | `09` requires explicit `true` for a reviewed streaming wave. |
 | `dashboard_id` | `""` | Blank = auto-resolve. |
 | `confirm_execute` | `false` | `false` \| `true`: the re-share / enable-compat / enable-optimization (`08c`) gate. |
 | `compat_location` | `""` | Default empty external-location path for tables with no map entry. A location shared by more than one table is refused MANUAL by `08b`. |
@@ -1025,9 +1223,10 @@ Widgets:
 | `runbook_volume_path` | `""` | `export_runbook`: UC Volume directory. |
 | `runbook_scope` | `""` | `export_runbook`: `catalog.schema` filter (blank = all in-scope). |
 | `confirm_replan` | `false` | `false` \| `true`: mid-flight replan guard. |
-| `plan_run_id` | `""` | Rollback: plan generation. |
-| `wave_id` | `""` | Rollback: wave. |
-| `reason` | `""` | Rollback: reason. |
+
+`manual=rollback` and `manual=cleanup` only print guidance to open the verified
+Jobs deployment. They do not preview or launch. `make rollback` and `make cleanup`
+also give guidance only and exit nonzero.
 
 `manual=export_runbook` writes the `migration_runbook` contents as `.sql` and `.md` to a UC
 Volume and **never executes**. `manual=digest` prints the opt-in blocker/stale-freeze digest
@@ -1057,17 +1256,29 @@ text**: it reads nothing and triggers nothing; the input shows the current value
 
 ### Convert (`job_04_convert`)
 
+The server requires a complete reviewed selector and literal boolean `true` for both
+`confirm_compaction_paused` and `confirm_vacuum_window` on `convert` and `bulk_convert`.
+The current browser UI does not supply these fields, so its requests are refused.
+Direct Jobs/CLI expert selectors and overrides are not app conversion knobs.
+
 | Knob | What it is | Default & why | How to set it | If you change it |
 |---|---|---|---|---|
-| selector `wave_ids` / `target_schema` / `bucket` | Which waves convert. Exactly one; `wave_ids` is exclusive with `target_schema`/`bucket`. | **none: required.** There is no implicit "convert all"; a selector forces a deliberate scope. | `target_schema=catalog.schema` (safest), an explicit `wave_ids`, or a `bucket`. Guided sets `target_schema` for you. | A selector matching no wave **fails** (typo guard). Broader scope = larger blast radius per run; waves stay atomic. |
-| `include_streaming` | Opt streaming waves into a schema/bucket scope (planner isolates them). | **`false`**: streaming needs the freeze→convert→restart bracket, so it's excluded unless you mean it. | `true` only after you've planned stream restarts (`05b`/`RESTART_STREAM`). | `true` converts isolated streaming waves; the job still requires `streaming_plan` readable and you must restart streams after. |
+| `wave_ids` / `expected_plan_run_id` / `expected_scope_digest` | Bind one reviewed wave. | **Required** together. | Echo the review; streaming requires an explicit wave review. | If anything changes, review again. Never infer or replace the digest. |
 | `confirm_compaction_paused` | Operator **attestation** that compaction is paused. | **`false`**: it's an attestation, not an action; the machine-verified coverage gate is the real check, so you must tick it consciously. | Tick only after a real freeze (`03c`) or a manual pause. | It never pauses anything. Ticking it with compaction still live does **not** bypass safety; `require_compaction_frozen` coverage + recent-compaction still block. |
+| `confirm_vacuum_window` | Independent VACUUM attestation (gate 4c). | **`false`**: never infer it from the review. | Confirm only after checking the lookback and conversion window for every table. | Does not override failed history or maintenance checks. |
+
+The following engine settings explain job behavior; the server's reviewed conversion
+schemas do not accept them as client overrides.
+
+| Setting | What it is | Default & why | How to set it | If you change it |
+|---|---|---|---|---|
 | `recent_optimize_minutes` | Window (min) in which an OPTIMIZE/compaction commit counts as "recent" and **blocks** the table. | **`120`** (2h): covers a typical OPTIMIZE cadence without over-blocking quiet tables. | Raise for schemas with long/late compaction jobs; lower only if you know compaction is truly idle. | Too low can let a table convert right after compaction (risk); too high blocks genuinely quiet tables. Re-checked at convert regardless of the attestation. |
 | `recent_write_minutes` | Symmetric **recent-write** gate (notebook widget; gate 4b). Blocks if a write landed within the window. | **`0` = off**: preserves normal behaviour; only matters for opportunistic "convert into a predicted idle window" runs. | Leave `0` for normal converts; set ≈ table downtime + margin when converting off a predicted window. | `>0` makes an idle-window convert fail safe if a writer is actually active; too large blocks a quiet table. Shares one `DESCRIBE HISTORY` read with the compaction check. |
 | `convert_max_tables_per_wave` | Cap on tables converted per wave (passed as `max_tables`). | **`300`**: matches the planner's `wave_max_tables`, so a planned wave converts whole. | Lower to throttle per-run blast radius. | Keep aligned with the planner cap: waves are **atomic**, so a cap below a wave's size means the wave can't complete in one run. |
 | `require_pre_convert_actions_cleared` | Fail fast on open **blocking** `PRE_CONVERT` actions (path-access, freeze). | **`true`**: papercuts should be cleared before mutating. | Leave `true`. Set `false` only as a deliberate expert bypass. | `false` lets convert attempt tables with unresolved blocking papercuts; use only when you know those actions are genuinely N/A. |
-| `require_compaction_frozen` | Enforce the machine-verified compaction-pause **coverage** gate (`compaction_coverage_gap`). | **`true`**: proves each schedulable compactor has a real `FROZEN` ledger row, rather than trusting an attestation. | Leave `true`. Set `false` only if you accept manual responsibility for pausing. | `false` removes the ledger-coverage guarantee (a JOB/PO compactor could race the convert). The recent-compaction check still applies. |
-| `require_streams_stopped` | Streaming counterpart of `require_compaction_frozen`: assert every **attributed** stream in the wave has a real `STOP_*` (`dry_run=false`) `freeze_ledger` row (`executor.stream_stop_coverage_gap`, gate 6b). | **`true`**: a live stream during `SET MANAGED` risks concurrent writes while the location moves; parity with compaction. | Leave `true`; run `03c_freeze` (execute) for the streaming wave first. | `false` lets a streaming wave convert with a stream possibly still running. The gate is **attributed-only**: unattributed streams (no id / `type=UNKNOWN`) are surfaced loudly but not hard-gated (documented residual). |
+| `require_compaction_frozen` | Check maintenance suspension for each exact table or PO schema. | **`true`**: require verified coverage, a pinned physical claim and live suspension. | Leave `true`. | `false` cannot establish current maintenance suspension for the VACUUM window, so gate 4c blocks conversion. |
+| `require_streams_stopped` | Check attributed stream stops, including origin, verified `STOP_*` rows, pins and live suspension (gate 6b). | **`true`**: a live stream can race conversion. | Leave `true`; preview and execute `03c_freeze` first. | No ID means manual coordination, not proof of a stop. A known ID with unknown or foreign origin is not an unattributed exemption. |
+| `require_writers_stopped` | Check attributed scheduled/event writer stops, including paused launch blocks and no active runs (gate 6c). | **`true`**: a maintenance pause is not a writer stop. | Leave `true`; preview and execute `03c_freeze` first. | Neither a manual pause nor a pending operation establishes verified writer coverage. |
 | `require_ownership_leased` | Enforce the convert **permission** gate (`authority.build_gate_row`, gate 7): every table still to convert is `AUTHORIZED` for `run_as`, read live as that identity. | **`true`**: `SET MANAGED` needs `OWNER` or `MANAGE` plus `SELECT`/`MODIFY` and the usage privileges; the gate proves it before any mutation rather than letting the convert fail with a misleading "not an owner". | Leave `true`; run `job_03d_lease_ownership` (Authorize, execute) for the wave first, or have each table's grantor run the printed grant script. | `false` removes the pre-mutation check (convert fails per table if a privilege is missing). On a gap the gate prints each verdict, the exact `GRANT`s grouped by grantor, and suggests `03d`. |
 
 The per-wave task also receives `parallelism` (parallel converts of *different* tables; keep
@@ -1077,7 +1288,7 @@ conservative) and `allow_restart` (`false`).
 
 | Knob | What it is | Default & why | How to set it | If you change it |
 |---|---|---|---|---|
-| `confirm_execute` | Dry-run ⇄ execute switch for the gated executors. | **`false` = dry-run**: plans and **persists the exact statements** (ledger / action `evidence`) but calls nothing, so you can review before acting. | Flip to `true` only when you've reviewed the planned statements. | `true` mutates **reversible metadata only**: pauses/resumes jobs, disables/enables PO, stops/starts streams (`03c`/`05b`), re-adds share members / sets table properties (`08`/`08b`). Never `SET MANAGED`s, deletes, or `VACUUM`s. |
+| `confirm_execute` | Dry-run ⇄ execute switch for the gated executors. | **`false` = dry-run**: reads are allowed. `03c` may write previews; `05b` audits its preview without altering the ledger. | Set `true` only after reviewing the plan and any separate workspace confirmation. | Execution can pause/resume jobs, disable/restore PO, stop/restart streams (`03c`/`05b`), re-add share members or set table properties (`08`/`08b`). Never converts, deletes or runs VACUUM. |
 | `compat_location` / `compat_location_map` | The **empty** external-location path Compatibility Mode writes to (single default, or per-table JSON). | **`""`**: an empty path is a human storage decision the tool must never invent, so a blank value keeps the table MANUAL rather than guessing. | Supply one real, empty external-location path per table: `{full_name: path}` (`compat_location_map`), or `compat_location` when only one table is in scope. | A placeholder/empty/non-empty-but-wrong path is rejected (`resolve_location`) and the table stays MANUAL; a location that more than one table resolves to is refused (`shared_location`, every such table MANUAL; an executed run fails after persisting state); only a valid empty location unique to its table produces an executable op. |
 
 ### Campaign (`job_10_campaign`, prep: changes no tables)
@@ -1093,8 +1304,8 @@ conservative) and `allow_restart` (`false`).
 
 | Knob | What it is | Default & why | How to set it | If you change it |
 |---|---|---|---|---|
-| `plan_run_id` + `wave_id` | Pin the rollback target (derived from successful convert `audit_log` rows). | **`""`**: required; rollback is deliberate. | Copy from the wave you converted. | Must still be within the **14-day** window (enforced by the job); outside it, `UNSET MANAGED` is impossible. |
-| `reason` | Required audit reason for the `UNSET MANAGED`. | **`""`**: the job refuses an empty reason, forcing an audit trail. | Enter a real reason. | Empty keeps the modal disabled; the text lands in `audit_log`. |
+| `full_name` or `plan_run_id` + `wave_id` | One table or historical wave. | **`""`**: no implicit selector. | Add `recover_operation_id` only for one interrupted table. | A changed selector requires new review. |
+| `expected_recovery_digest` and `reason` | Bind an execution to reviewed impact and record why. | **`""`**: blank digest previews only. | Review every member first. | Missing reason or changed impact refuses execution. |
 
 ### Profiler predictive-window widgets (`00_profiler`, advisory)
 

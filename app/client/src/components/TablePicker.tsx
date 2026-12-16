@@ -92,8 +92,8 @@ export function TablePicker({
           <ChevronsUpDown className="ml-2 size-4 shrink-0 opacity-50" />
         </Button>
       </PopoverTrigger>
-      <PopoverContent className="w-[--radix-popover-trigger-width] p-0" align="start">
-        <Command>
+      <PopoverContent aria-label="Choose a table" className="w-[--radix-popover-trigger-width] p-0" align="start">
+        <Command label="Search by table, catalog, schema">
           <CommandInput placeholder="Search by table, catalog, schema…" />
           <CommandList>
             <CommandEmpty>No matching table.</CommandEmpty>

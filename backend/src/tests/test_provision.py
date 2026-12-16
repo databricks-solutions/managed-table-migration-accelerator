@@ -2,6 +2,7 @@
 
 import json
 import os
+import sqlite3
 from datetime import datetime
 from pathlib import Path
 
@@ -305,6 +306,11 @@ def _ledger(securable="sales.orders", stype="SCHEMA", status=pv.LEDGER_STATUS_GR
     return row
 
 
+def _members(rows):
+    return [dict(r, table_name=f"t{i}", full_name=f"{r['catalog']}.{r['schema']}.t{i}",
+                 operation_id=None, scope_rows=len(rows)) for i, r in enumerate(rows)]
+
+
 def test_installer_ledger_rows_never_reach_07():
     rows = [_ledger()]
     assert own.revoke_plan(rows, ["sales.orders.t1"]) == {"revokes": [], "held_back": []}
@@ -313,21 +319,21 @@ def test_installer_ledger_rows_never_reach_07():
 
 def test_handback_ready_only_when_every_table_terminal():
     rows = [_ledger("sales.orders"), _ledger("sales.returns"), _ledger("hr", "CATALOG")]
-    states = pv.schema_states([
+    states = pv.schema_states(_members([
         {"catalog": "sales", "schema": "orders", "state": "CLEANED"},
         {"catalog": "sales", "schema": "orders", "state": "ROLLED_BACK"},
         {"catalog": "sales", "schema": "returns", "state": "CLEANED"},
         {"catalog": "sales", "schema": "returns", "state": "VALIDATED"},
         {"catalog": "hr", "schema": "pay", "state": "CLEANED"},
-    ])
+    ]))
     assert pv.handback_ready_keys(rows, states) == sorted([rows[0]["ledger_key"], rows[2]["ledger_key"]])
 
 
 def test_handback_plan_default_and_scoped_with_window_refusal():
     ready = _ledger("sales.orders", status=pv.LEDGER_STATUS_HANDBACK_READY)
     busy = _ledger("sales.returns")
-    states = pv.schema_states([{"catalog": "sales", "schema": "orders", "state": "CLEANED"},
-                               {"catalog": "sales", "schema": "returns", "state": "CONVERTED"}])
+    states = pv.schema_states(_members([{"catalog": "sales", "schema": "orders", "state": "CLEANED"},
+                                        {"catalog": "sales", "schema": "returns", "state": "CONVERTED"}]))
     plan = pv.handback_plan([ready, busy], states)
     assert [r["securable"] for r in plan["revokes"]] == ["sales.orders"] and plan["refused"] == []
     assert plan["revokes"][0]["statement"] == f"REVOKE MANAGE ON SCHEMA `sales`.`orders` FROM `{SP}`"
@@ -352,7 +358,7 @@ def test_handback_action_rows_are_schema_scoped_and_survive_regeneration():
 
 def _audit(line, action=pv.AUDIT_INSTALL_GRANT, added=True, at="2026-10-26 12:00:00"):
     return {"action": action, "phase": "SUCCESS", "created_at": at,
-            "detail": pv.audit_detail(line, door="cli", pid="abc123abc123", added=added)}
+            "detail": pv.audit_detail(line, door="cli", pid="abc123abc123", added=added, prior_held=not added)}
 
 
 def test_uninstall_lists_tool_added_grants_in_undo_order_and_refuses_in_window():
@@ -363,7 +369,7 @@ def test_uninstall_lists_tool_added_grants_in_undo_order_and_refuses_in_window()
     revoked = next(ln for ln in lines if ln["privilege"] == "USE SCHEMA" and ln["securable"] == "sales.orders")
     audit = [_audit(usec), _audit(sel), _audit(prior, added=False), _audit(revoked),
              _audit(revoked, action=pv.AUDIT_INSTALL_REVOKE, at="2026-10-27 00:00:00")]
-    plan = pv.uninstall_plan(audit, [_ledger()], {})
+    plan = pv.uninstall_plan(audit, [_ledger()], {"sales.orders": {"ROLLED_BACK": 1}})
     assert plan["refused"] is None
     assert [(r["privilege"], r["securable"]) for r in plan["revokes"]] == [
         ("MANAGE", "sales.orders"), ("SELECT", "sales.orders"), ("USE CATALOG", "sales")]
@@ -374,7 +380,7 @@ def test_uninstall_lists_tool_added_grants_in_undo_order_and_refuses_in_window()
 def test_uninstall_keeps_the_installers_own_records_access():
     rec = next(ln for ln in _plan() if ln["grantee"] == "ann@x.com" and ln["privilege"] == "MODIFY")
     sel = next(ln for ln in _plan() if ln["set"] == pv.SET_READ)
-    plan = pv.uninstall_plan([_audit(rec), _audit(sel)], [], {}, installer="ANN@x.com")
+    plan = pv.uninstall_plan([_audit(rec), _audit(sel)], [], {"sales.orders": {"CLEANED": 1}}, installer="ANN@x.com")
     assert [r["securable"] for r in plan["kept"]] == [rec["securable"]]
     assert rec["securable"] not in [r["securable"] for r in plan["revokes"]]
     assert plan["kept"][0]["statement"].startswith("REVOKE MODIFY ON TABLE")
@@ -398,12 +404,13 @@ def test_jobs_audit_detail_records_the_job_ids():
     assert "job_ids" not in json.loads(pv.audit_detail(_plan()[0], door="cli", pid="p"))
 
 
-def test_audit_insert_has_every_column():
+def test_audit_insert_keeps_the_pre_bootstrap_projection():
     ln = _plan()[0]
     row = pv.install_audit_row(ln, action=pv.AUDIT_INSTALL_GRANT, phase="STARTED", door="notebook",
                                pid="abc123abc123", operator="ann@x.com", now=NOW)
     sql = pv.audit_insert_sql("main", "migration", [row])
     assert sql.startswith("INSERT INTO main.migration.audit_log (audit_id, full_name, action")
+    assert not {"operation_id", "conversion_cycle_id", "uc_table_id"}.intersection(row)
     assert "'INSTALL_GRANT'" in sql and "TIMESTAMP '2026-10-26 12:00:00'" in sql
     assert json.loads(row["detail"])["front_door"] == "notebook"
 
@@ -753,23 +760,41 @@ def _handback_cases() -> list:
     states = {"sales.orders": {"CLEANED": 3}, "finance.billing": {"ROLLED_BACK": 1, "CLEANED": 2},
               "hr.pay": {"CONVERTED": 1}, "ops.x": {"CLEANED": 1}}
     ends = {"hr.pay": "2026-11-09"}
+    change = _change_line("finance", "CATALOG")
+    absent = pv.ledger_row(_change_line("finance.absent"), installer="ann@x.com", door="cli", pid="p",
+                           now=None, added=True, prior_held=False)
+    histories = {
+        "already_revoked": [_audit(change, action=pv.AUDIT_INSTALL_REVOKE)],
+        "conflicting_grant": [_audit(change, added=False)],
+        "ambiguous_history": [_audit(change), _audit(change, action=pv.AUDIT_INSTALL_REVOKE)],
+    }
     out = []
-    for name, scopes in (("ready_only", []), ("named_scopes", ["sales.orders", "hr.pay", "finance.*"])):
-        plan = pv.handback_plan(rows, states, scopes=scopes, window_ends=ends)
+    for name, ledger, evidence, scopes in (
+        ("ready_only", rows, states, []),
+        ("named_scopes", rows, states, ["sales.orders", "hr.pay", "finance.*"]),
+        ("empty_ready", [rows[1]], {}, []),
+        ("held_sibling", [rows[1]], {**states, "finance.extra": {"BLOCKED": 1}}, []),
+        ("missing_member", [rows[1]], {**states, "finance.extra": {}}, ["finance.*"]),
+        ("invalid_count", [rows[0]], {"sales.orders": {"CLEANED": 0}}, ["sales.*"]),
+        ("unknown_prior", [{**rows[0], "prior_held": None}], states, ["sales.orders"]),
+        ("ambiguous_key", [rows[1], rows[1]], states, []),
+        ("ambiguous_grant", [rows[1], {**rows[1], "ledger_key": "INSTALL|bad"}], states, []),
+        ("missing_ledger_schema", [rows[1], absent], states, []),
+        *((key, [rows[1]], states, []) for key in histories),
+    ):
+        plan = pv.handback_plan(ledger, evidence, scopes=scopes, window_ends=ends, audit_rows=histories.get(name, []))
         items = plan["revokes"]
         pid = pv.plan_id([{"set": i.get("set") or pv.SET_CHANGE, "executor": pv.EXECUTOR_INSTALLER, **i}
                           for i in items], revoke=True)
-        out.append({"name": name, "ledger": rows, "states": states, "scopes": scopes, "window_ends": ends,
-                    "plan": plan, "plan_id": pid,
+        out.append({"name": name, "ledger": ledger, "states": evidence, "scopes": scopes, "window_ends": ends,
+                    "plan": plan, "plan_id": pid, "audit": histories.get(name, []),
                     "action_keys": [pv.handback_action_key(i) for i in items]})
-    out.append({"name": "schema_states", "manifest": [
+    manifest = _members([
         {"catalog": "Sales", "schema": "Orders", "state": "CLEANED"},
         {"catalog": "sales", "schema": "orders", "state": "CLEANED"},
-        {"catalog": "hr", "schema": "pay", "state": "CONVERTED"}],
-        "states": pv.schema_states([
-            {"catalog": "Sales", "schema": "Orders", "state": "CLEANED"},
-            {"catalog": "sales", "schema": "orders", "state": "CLEANED"},
-            {"catalog": "hr", "schema": "pay", "state": "CONVERTED"}])})
+        {"catalog": "hr", "schema": "pay", "state": "CONVERTED"}])
+    manifest[1]["operation_id"] = "claimed"
+    out.append({"name": "schema_states", "manifest": manifest, "states": pv.schema_states(manifest)})
     return out
 
 
@@ -804,8 +829,6 @@ def _sql_cases() -> dict:
         "ledger_status": pv.ledger_status_sql("main", "migration", keys, status=pv.LEDGER_STATUS_REVOKED, now=ts,
                                               by="ann@x.com", from_status=(pv.LEDGER_STATUS_GRANTED,
                                                                            pv.LEDGER_STATUS_HANDBACK_READY)),
-        "handback_done": pv.handback_done_sql("main", "migration",
-                                              [pv.handback_action_key(r) for r in ledger], now=ts, by="ann@x.com"),
         "installer_ledger": pv.installer_ledger_sql("main", "migration"),
         "manifest_states": pv.manifest_states_sql("main", "migration"),
         "install_audit": pv.install_audit_sql("main", "migration"),
@@ -884,13 +907,79 @@ def test_deploy_folder_open_reads_the_bundle_root_and_the_users_group():
     assert chk["status"] == pv.WARN and "prod_root_path" in chk["detail"]
 
 
-def test_handback_action_key_matches_the_row_07_opens_and_closes_once():
+def test_handback_action_key_matches_the_row_07_opens():
     for row in (_ledger(), _ledger("hr", "CATALOG")):
         (a,) = pv.handback_action_rows([row], [row["ledger_key"]], now=NOW)
         assert pv.handback_action_key(row) == a["action_key"]
-    sql = pv.handback_done_sql("main", "migration", [pv.handback_action_key(_ledger())], now=NOW, by="ann@x.com")
-    assert sql.startswith("UPDATE main.migration.migration_actions SET status = 'DONE'")
-    assert "status NOT IN ('DONE', 'OBSOLETE')" in sql and "completed_by = 'ann@x.com'" in sql
+
+
+@pytest.mark.parametrize("keys", [[], [""], [None], ["GRANT|sales.orders|MANAGE|runner"]])
+def test_reconciliation_never_builds_an_unscoped_update(keys):
+    with pytest.raises(ValueError):
+        pv.reconcile_handback_actions_sql("main", "migration", keys, now=NOW)
+
+
+@pytest.mark.parametrize("level,target", [("SCHEMA", "sales.orders"), ("CATALOG", "hr")])
+def test_07_reconciles_a_revoked_installer_action_without_another_revoke(level, target):
+    row = dict(_ledger(target, level), status="REVOKED", revoked_at=NOW, restored_by="person")
+    action, = pv.handback_action_rows([row], [row["ledger_key"]], now=NOW)
+    assert pv.handback_plan([row], {})["revokes"] == []
+    assert "migration_actions" not in pv.RECORD_TABLES
+
+    def statement(by="job"):
+        return pv.reconcile_handback_actions_sql("main", "migration", [row["ledger_key"]], now=NOW, by=by).replace(
+            "main.migration.", "").replace("TIMESTAMP '", "'")
+
+    with sqlite3.connect(":memory:") as db:
+        db.row_factory = sqlite3.Row
+
+        def insert(table, values):
+            db.execute(f"CREATE TABLE IF NOT EXISTS {table} ({', '.join(values)})")
+            db.execute(f"INSERT INTO {table} VALUES ({', '.join('?' for _ in values)})",
+                       [str(v) if isinstance(v, datetime) else v for v in values.values()])
+
+        def current():
+            return dict(db.execute("SELECT * FROM migration_actions").fetchone())
+
+        insert("migration_actions", action)
+        for changes in ({"status": "GRANTED"}, {"status": "HANDBACK_READY"}, {"dry_run": True},
+                        {"added": False}, {"prior_held": None}, {"revoked_at": None}, {"grantee": "other"},
+                        {"ledger_key": "INSTALL|bad"}, {"scope": "TABLE"}, {"privilege": "SELECT"}):
+            db.execute("SAVEPOINT invalid")
+            insert("ownership_ledger", {**row, **changes})
+            db.execute(statement())
+            assert current()["status"] == "OPEN"
+            db.execute("ROLLBACK TO invalid")
+            db.execute("RELEASE invalid")
+        insert("ownership_ledger", row)
+        db.execute("SAVEPOINT duplicate")
+        insert("ownership_ledger", {**row, "ledger_key": "INSTALL|conflict", "status": "GRANTED"})
+        db.execute(statement())
+        assert current()["status"] == "OPEN"
+        db.execute("ROLLBACK TO duplicate")
+        db.execute("RELEASE duplicate")
+        for field, value in (("status", "OBSOLETE"), ("action_kind", "UNFREEZE_COMPACTION"),
+                             ("target_id", "MANAGE:other"), ("scope", "TABLE")):
+            db.execute(f"UPDATE migration_actions SET {field} = ?", (value,))
+            before = current()
+            db.execute(statement())
+            assert current() == before
+            db.execute(f"UPDATE migration_actions SET {field} = ?", (action[field],))
+        other = dict(_ledger("unrelated.schema"), status="REVOKED", revoked_at=NOW)
+        insert("ownership_ledger", other)
+        other_action, = pv.handback_action_rows([other], [other["ledger_key"]], now=NOW)
+        insert("migration_actions", other_action)
+        db.execute(statement())
+        assert db.execute("SELECT status FROM migration_actions WHERE action_key = ?",
+                          (other_action["action_key"],)).fetchone()[0] == "OPEN"
+        done = current()
+        assert done["status"] == "DONE" and done["completed_by"] == "job"
+        db.execute(statement("retry"))
+        assert current() == done
+        db.execute("UPDATE migration_actions SET status = 'OPEN'")
+        db.execute("UPDATE ownership_ledger SET status = 'HANDBACK_READY'")
+        db.execute(statement())
+        assert current()["status"] == "OPEN"
 
 
 def test_identity_move_note_and_redeploy_hint():
@@ -922,10 +1011,10 @@ def test_handback_reopen_reopens_only_closed_actions():
 
 def test_handback_reopen_keys_cover_new_and_earlier_ready_rows():
     granted = {**_ledger(), "status": pv.LEDGER_STATUS_GRANTED}
-    earlier = {**_ledger(), "ledger_key": "INSTALL|SCHEMA c.t|MANAGE|sp", "securable_name": "c.t",
-               "status": pv.LEDGER_STATUS_HANDBACK_READY}
-    revoked = {**_ledger(), "ledger_key": "INSTALL|SCHEMA c.u|MANAGE|sp", "securable_name": "c.u",
-               "status": pv.LEDGER_STATUS_REVOKED}
-    keys = pv.handback_reopen_keys([granted, earlier, revoked], [granted["ledger_key"]])
+    earlier = _ledger("c.t", status=pv.LEDGER_STATUS_HANDBACK_READY)
+    revoked = _ledger("c.u", status=pv.LEDGER_STATUS_REVOKED)
+    keys = pv.handback_reopen_keys([granted, earlier, revoked], [granted["ledger_key"]],
+                                   {"sales.orders": {"ROLLED_BACK": 1}, "c.t": {"CLEANED": 1}})
     assert keys == sorted({pv.handback_action_key(granted), pv.handback_action_key(earlier)})
     assert pv.handback_reopen_keys([granted], []) == []
+    assert pv.handback_reopen_keys([earlier], [], {"c.t": {"BLOCKED": 1}}) == []

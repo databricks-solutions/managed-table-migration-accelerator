@@ -1,6 +1,7 @@
 import { useMemo, useState, type ReactNode } from 'react';
 import { Link } from 'react-router';
 import { cn } from '@databricks/appkit-ui/react';
+import { HOW_LABELS } from '../howCopy';
 import {
   DEFAULT_FILTER,
   filterSteps,
@@ -18,7 +19,7 @@ export type { Phase, WorkstreamTrack } from '../workstreams.pure';
 
 /**
  * WorkstreamTimeline — a horizontal axis with CONVERT at the centre. PRE_CONVERT steps sit to
- * the left, POST_CONVERT to the right; blocking steps use destructive tokens, advisory use
+ * the left, POST_CONVERT to the right; queue blockers use destructive tokens, others use
  * info. A filter row (phase / handling / app-can-run) narrows the visible steps via the pure
  * `filterSteps`; `visibleTracks` + `nextSelectedTrack` keep the detail panel coherent.
  *
@@ -79,7 +80,7 @@ const PHASE_OPTIONS: { value: WorkstreamFilter['phase']; label: string }[] = [
 const HANDLING_OPTIONS: { value: WorkstreamFilter['handling']; label: string }[] = [
   { value: 'ALL', label: 'All' },
   { value: 'BLOCKING', label: 'Blocking' },
-  { value: 'ADVISORY', label: 'Advisory' },
+  { value: 'ADVISORY', label: HOW_LABELS.otherSteps },
 ];
 
 function FilterBar({
@@ -178,11 +179,11 @@ function Legend() {
       </span>
       <span className="flex items-center gap-1.5">
         <span className="size-2.5 rounded-sm border border-[var(--info-border)] bg-[var(--info-bg)]" aria-hidden />
-        Advisory — you handle it
+        Other steps — some still required
       </span>
       <span className="flex items-center gap-1.5">
         <span className="size-2.5 rounded-sm border border-border bg-muted" aria-hidden />
-        App can run it (gated)
+        Requires separate approval
       </span>
       <span className="flex items-center gap-1.5">
         <span aria-hidden>⇄</span>
@@ -246,10 +247,10 @@ function TrackDetailPanel({ track }: { track: WorkstreamTrack }) {
     <div className="rounded-xl border border-border bg-background p-4" aria-live="polite">
       <div className="flex flex-wrap items-center gap-2">
         <h4 className="text-sm font-semibold text-foreground">{track.label}</h4>
-        <code className="font-mono text-[10px] text-muted-foreground">{track.signal}</code>
+        <code className="break-all font-mono text-[10px] text-muted-foreground">{track.signal}</code>
         {track.repeatAfterRollback ? (
           <span className="rounded-full bg-[var(--brand)]/10 px-2 py-0.5 text-[10px] font-semibold text-[var(--brand)]">
-            Repeat after rollback
+            {HOW_LABELS.verifyRollback}
           </span>
         ) : null}
       </div>
@@ -315,10 +316,10 @@ function StepCard({ step }: { step: WorkstreamStep }) {
         {step.blocking ? (
           <Badge tone="destructive">Blocking</Badge>
         ) : (
-          <Badge tone="info">Advisory</Badge>
+          <Badge tone="info">{HOW_LABELS.nonBlocking}</Badge>
         )}
         <Badge tone={step.appRole === 'RUNS_GATED' ? 'muted' : 'ghost'}>
-          {step.appRole === 'RUNS_GATED' ? 'App runs (gated)' : 'App advises only'}
+          {step.appRole === 'RUNS_GATED' ? 'Job needs approval' : 'Owner action'}
         </Badge>
         {step.job ? <code className="font-mono text-[10px] text-muted-foreground">{step.job}</code> : null}
         {step.attributedOnly ? <Badge tone="ghost">Attributed-only</Badge> : null}

@@ -1,36 +1,72 @@
 # 10 - Cockpit and conductor
 
-Once the estate is profiled and planned, you drive the whole migration from one place. Three
-additive pieces sit over the engine jobs, none of which ever runs `SET MANAGED`: the
-**conductor** recommends, the **operator** approves, and the **cockpit** (or the app) launches.
+Once the estate is profiled and planned, the **conductor** recommends, the
+**operator** approves, and the **cockpit** launches supported jobs. Only the
+conversion worker runs `SET MANAGED`. For rollback and cleanup, the cockpit
+directs you to Jobs without starting a run.
 This page covers that loop plus the runbook and digest trust surfaces. It also describes the
 **app-free bulk cockpit** for driving a parallel-safe *batch* of waves.
 
-## The conductor: the brain (read-only)
+> **Convert (`09` and `11e`).** Both `confirm_convert` and `confirm_vacuum_window`
+> default to `false`. The cockpit sends the compaction confirmation to the job, so first check
+> that compaction is paused. Separately, confirm the VACUUM window only if, for every selected
+> table across **all clients**, no VACUUM ran during the lookback (default 120 minutes) and
+> none is active or scheduled through conversion. A human must explicitly set both widgets to
+> `true` to launch. This neither runs nor authorizes VACUUM.
+>
+> A GO verdict or printed command cannot replace the scope review or consent. `04` blocks a recorded
+> VACUUM, a history error or an incomplete scan. Even a complete scan with no recorded hit
+> requires verified current maintenance suspension and the human confirmation. The audit
+> records client logging as `UNVERIFIED`.
 
-`backend/src/migration/conductor.py` (run by `job_08_conductor` /
-`backend/notebooks/08_conductor.py`) rolls up estate state and recommends the single next step:
+**Using the app instead?** On a compatible deployment, [review one wave or one
+complete parallel batch](./12-using-the-app.md#conversion-preflight). The browser
+requires its own review and both maintenance confirmations. Cockpit approvals do
+not carry over. Live non-production qualification is still required.
 
-1. `summarize_estate(migration_progress_rows)` rolls up per-schema progress.
-2. `resolve_next_step(estate, wave_status_rows, ...)` is the single decision path. It returns
-   one of the closed set of step kinds (`conductor.ALL_STEP_KINDS`): `STEP_REPLAN` /
-   `STEP_PREP` / `STEP_CONVERT` / `STEP_VALIDATE` / `STEP_RESUME` / `STEP_FREEZE` /
-   `STEP_LEASE` / `STEP_UNFREEZE` / `STEP_RESHARE` / `STEP_COMPAT` / `STEP_OPTIMIZE` /
-   `STEP_ACTIONS` / `STEP_BLOCKED` / `STEP_DONE`.
+## Read the conductor disposition
+
+`job_08_conductor` publishes one estate decision in `migration_next_actions`
+(`scope_key='*'`). Start with the **unique newest** `as_of`, then check its
+`snapshot_id`, `evidence_complete=true`, current `plan_run_id` (null only
+without a plan), membership and inventory. A newer profile or manifest change
+invalidates the recommendation. Missing, tied, stale, legacy, unreadable or
+inconsistent evidence means **`UNKNOWN`**. Stop, inspect the control plane and
+refresh `08`. Never fall back to an older row, command or different scope.
+
+Read `disposition` and **all** `remaining_reasons` (JSON) before `next_step_kind`:
+
+- `NOT_ASSESSED`: profile first, then refresh `08`. `EMPTY`: assessment proved
+  there are no active tables. Neither is a finished migration.
+- `NEEDS_PLAN`: eligible unplanned work needs planning. Held tables alone
+  need review, not repeated planning.
+- `ACTIVE`: review the published step and wave. A recommendation is not approval.
+- `REVIEW`: inspect holds, manual work, rollback, streaming or recovery reasons.
+  Reassess rolled-back tables. For `RECOVERY`, an owner or an interrupted
+  operation, inspect the original run, live state and audit. Never follow a
+  legacy `resume` command or start another job to recover missing evidence.
+- `FINISHED`: only this disposition proves completion for the requested scope.
+  `plan_finished` covers the plan alone: one finished wave and four held tables
+  can mean `plan_finished=true` and estate `REVIEW`. A rounded 100%, `done`,
+  a green job or an empty queue is insufficient.
+
+On [Migration](./12-using-the-app.md#read-the-guided-status), **Refresh status**
+only rereads results. **Recompute recommendation**, when offered, starts `08`
+after confirmation. It neither rescans nor replans. Check **Needs attention**
+for held tables and unresolved work even when the plan is finished.
 
 ### One schema at a time, and team priorities
 
-Each run also writes **one recommendation per schema** (`migration.focus.resolve_scoped_steps` →
-`migration_next_actions_by_scope`, same `as_of`): the same `resolve_next_step` over that schema's
-own waves, with commands pinned to the wave. The cockpit with `target_schema=<catalog.schema>`,
-the app's **Work on another schema** view and Genie Code's `mtm_get_next_step(target=…)` read it,
-so every interface names the same step and wave for the same schema.
+For `09` with `target_schema=<catalog.schema>` or `mtm_get_next_step(target=…)`,
+require exactly one `migration_next_actions_by_scope` row for that `scope_key`
+with its own complete evidence and the estate's **same** `snapshot_id`, `as_of`
+and `plan_run_id` (including matching nulls). A missing focus row means
+`UNKNOWN`, not permission to use the estate pick.
 
 **Team priorities** (`focus.resolve_with_pins`) are an ordered list of pinned schemas. The estate
-pick is: replan → a started wave → a converted wave's finish steps → the first pinned schema whose
-own step is on the happy path → the default pick. With no pins it is exactly `resolve_next_step`.
+pick considers eligible pins after work already in flight. Pins change order, not gates.
 A blocked / held / unplanned / orphaned pin is skipped (its status is on `focus_pins`); a pin clears
-itself when every wave of its schema is `DONE`. Change them with `job_08_conductor`
+itself when its scope finishes. Change them with `job_08_conductor`
 `pin_action=add|remove|move|clear` (one schema per call in `pin_scope`; `add` needs `pin_reason`,
 `move` needs `pin_rank`), from the app's Team priorities panel, or Genie Code's
 `mtm_set_focus_pins`. For example:
@@ -49,49 +85,33 @@ The conductor walks **one wave through its whole journey** before it moves to th
 dry-run → [freeze] → [authorize] → convert → validate → [unfreeze] → [re-share] → [compat] → [optimize] → next wave
 ```
 
-Bracketed steps are recommended only when they apply; otherwise they are skipped silently. The
-precedence in `resolve_next_step` is:
+Bracketed steps apply only when owed. Check unfinished work before starting
+another wave. `include_streaming` controls starting a streaming conversion;
+it never removes outstanding `VALIDATION` or `PENDING_RESTART` work.
 
-1. `STEP_REPLAN` (no plan yet, or no profiled schemas). When nothing is profiled yet
-   (`conductor.needs_profile`: no planned schema and an empty `table_manifest`), the row keeps the
-   kind but names the profiler: **Run the profiler first**, `job_00_profiler`, then plan the waves.
-   This is the row a fresh install writes when its conductor runs before any profile. A normal
-   profile does not re-run the conductor, so the app, the cockpit and Genie Code re-check the
-   manifest and plan the waves once it has tables.
-2. A wave already in flight: the lowest-ordered wave that has started converting is resumed,
-   validated, or converted the rest of the way, even ahead of a lower-ordered READY wave.
-3. The **finishing wave**: `pick_finishing_wave` returns the lowest-ordered fully-migrated wave
-   still in `AWAITING_ACTIONS`, and `post_convert_step` names its next finish step, in order:
-   unfreeze (`05b`) → re-share (`08`) → compat (`08b`) → "Turn on liquid clustering" (`08c`).
-   This preempts a wave that has not started converting, and the `done` verdict.
-4. Otherwise `classify_next_step` picks the next READY / PLANNED wave (`prep`, `freeze`, `lease` (Authorize),
-   `convert`, `actions`, `blocked`, or `done`).
-
-This is **recommendation order only**. No convert gate reads it, and an operator can still start
-the next wave from Waves or Convert. Finish steps are never excluded by `include_streaming`,
+This is **recommendation order only**. No convert gate reads it, and an operator can still select
+another wave in `job_04_convert`. Finish steps are never excluded by `include_streaming`,
 because a converted streaming wave still owes its restarts.
 
 What counts as a finish step:
 
-- `unfreeze` only when a real (`dry_run=false`) freeze left restore work open. A skipped or
-  dry-run-only freeze leaves nothing to unfreeze.
+- `unfreeze` when a real (`dry_run=false`) freeze left restore work open. A preview
+  alone requires no restore. [Inspect pending pauses and restarts](./12-using-the-app.md#inspect-workload-changes)
+  with the workload owner. An empty action queue does not prove a restart.
 - `reshare` / `compat` while an `OPEN` / `IN_PROGRESS` `RESHARE_D2D` / `ENABLE_COMPAT` action is
   open. One the tool cannot close (no attributable share, no Compat location chosen yet) can be
   set aside with `08` / `08b` `finish_action=defer` and a reason: it becomes `DEFERRED`, stops
   holding the wave, stays in `migration_runbook`, and `finish_action=reopen` brings it back.
 - "Turn on liquid clustering" (`08c`, step kind `optimize`) while `wave_status.optimize_pending`
-  (a member's `table_manifest.optimize_run_at` is NULL). An executed `08c` stamps the tables and
-  the wave finishes; a run with `enable_po_on_convert=false` also records `optimize_po_declined`
-  ("operator declined PO"). A dry-run stamps nothing, and `06` rollback clears both columns. See
+  (a member's `table_manifest.optimize_run_at` is NULL). In the app, **Review optimization**
+  presents the choices. A preview does not finish the step. An executed skip records
+  the decision without enabling clustering. Check failures and manual work separately. See
   [Post-convert maintenance policy](./08c-post-convert-maintenance.md).
 
-`ENABLE_*`, `RETIRE_MAINTENANCE_JOB`, and `RESTORE_OWNERSHIP` actions (cleanup's work, after the
-14-day window) never hold a wave. Only `wave_status.open_post_convert_holding` does.
-
-Only `STEP_CONVERT` and `STEP_RESUME` are in `_MUTATING_STEPS`. The bracket, finish, and prep
-steps are optional and non-mutating at the conductor; each job they launch is dry-run by default
-and re-checks its own gates. A fully-converted awaiting wave is never routed to a `PRE_CONVERT`
-step: a pre-convert action still open on it is an orphaned bracket.
+`ENABLE_PREDICTIVE_OPTIMIZATION`, `ENABLE_AUTO_LIQUID`, `RETIRE_MAINTENANCE_JOB`
+and `RESTORE_OWNERSHIP` are non-holding advisories. Valid deferrals remain
+visible in the runbook. Never infer completion
+from `open_post_convert_holding` alone: a restart or optimization may still be owed.
 
 ### Routing a wave that is waiting on actions
 
@@ -108,26 +128,28 @@ whose latest `convert_authority` verdict is not `AUTHORIZED`) recommends `lease`
 The conductor re-checks the verdicts as the convert identity with the same rule the `04_convert`
 gate enforces, so the recommendation matches the gate. When the identity is already authorized,
 `open_lease` is `0` and the conductor recommends `convert` directly; otherwise the directive names
-what is missing. The step is skippable (`require_ownership_leased=false`). See
+what is missing. The app does not offer a `require_ownership_leased=false` override.
+Review the recorded grants and verify the job identity before approving any change. See
 [Convert permissions and Authorize](./07b-convert-permissions.md).
 
 The conductor writes one **append-only** row to `migration_next_actions` carrying the step, its
 full implications (mutation, reversibility, ETA + max downtime, blast radius, post-actions), a
-prior-activity narrative (`build_activity_summary`), and the exact command. It never mutates a
-table. The AI/BI dashboard's **Next action** page renders the latest row as a read-only view of
-the same recommendation.
+prior-activity narrative (`build_activity_summary`), and a command where appropriate.
+There is no executable conversion command. The dashboard's **Next action** page
+is read-only; verify the current decision before acting.
 
 The conductor's schedule is set by the `conductor_schedule_cron` bundle variable (paused by
-default). `cockpit_default_include_streaming` (default `false`) sets whether the conductor and a
-cockpit schema pass fold in streaming waves; streaming stays isolated either way.
+default). `cockpit_default_include_streaming` (default `false`) controls streaming
+recommendations in the deployed conductor. It does not set the interactive `09`
+widget or approve a streaming conversion.
 
 ## The gated campaign: the headless sequencer
 
 `job_10_campaign` prepares **one** `target_schema` and then stops. It chains four tasks:
 `resolve` (turn the schema into dry-run filters), `dry_run` (`03`, advancing passing tables to
 `DRY_RUN_OK`), `conductor` (refresh the recommendation), and `decide`, which prints GO / NO-GO
-plus the exact convert command. It never converts; conversion stays a deliberate operator step.
-Use it for a headless or scheduled "prep the next schema" run, and the cockpit or the app for the
+and a reason. GO means ready for individual review. It never converts or grants approval.
+Use it for a headless or scheduled "prep the next schema" run, and the cockpit for the
 human decide-and-launch step:
 
 |  | `job_10_campaign` | `09_cockpit.py` |
@@ -139,7 +161,7 @@ human decide-and-launch step:
 | Best for | Headless "prep next schema" | Human decide, click, and watch |
 
 The division holds across the control plane: the stage jobs are the only mutators, the conductor
-is the brain, the campaign is the gated sequencer, and the cockpit (or the app) is the launcher.
+is the brain, the campaign is the gated sequencer, and the cockpit is the launcher.
 
 ## The cockpit: the human launcher (interactive)
 
@@ -149,17 +171,22 @@ it and "Run all" to get the briefing, then approve the recommendation:
 - `action=show` (default) shows the briefing only: what has been done, where the estate is, the
   recommended next step and its full implications, and a reference legend.
 - `action=advance` approves the recommendation and launches the matching deployed job via
-  `jobs.run_now` (with a duplicate-trigger guard and a clickable run link). Convert/resume
-  require `confirm_convert=true` (the mutation gate); compat needs a location; optimize sends
-  `enable_po_on_convert=true` and the wave pin. Freeze and unfreeze launch with
-  `confirm_execute=true`; re-share, Compat and optimize honour the cockpit's `confirm_execute`
-  widget (default `false`, a dry-run). When there is
-  no recommendation yet, `advance` launches `job_08_conductor` first to compute one. When the
-  recommendation is the first profile and the manifest is still empty, `advance` launches
-  `job_00_profiler`.
+  `jobs.run_now` (with a duplicate-trigger guard and a clickable run link). Conversion
+  requires the review below. Freeze, Authorize and Unfreeze use the recommended plan and
+  wave, even in estate mode. Like re-share, Compat and optimize, they **default to dry-run**
+  (`confirm_execute=false`). Set `confirm_execute=true` only to execute that reversible
+  step; it never approves conversion. Compat needs a location; optimize sends
+  `enable_po_on_convert=true` and the wave pin. Without a verified, actionable
+  recommendation `advance` launches **nothing**. Run `job_08_conductor`
+  separately. Only a verified `NOT_ASSESSED` recommendation routes to `job_00_profiler`.
 - `action=advanced` with a `manual=` mode covers the rare operations:
   `replan` / `rollback` / `cleanup` / `export_runbook` / `digest`. There is no
-  `manual=conductor` (advance already runs the conductor when needed).
+  `manual=conductor`.
+  **`manual=rollback` and `manual=cleanup` print guidance only.** Neither starts a
+  job, even for preview. Open `job_06_rollback` or `job_07_post_convert_cleanup`
+  in Jobs and verify `mtm_recovery=cycle-v1` and the deployed definition before
+  any run. Follow [Rollback and cleanup](./09-rollback-and-cleanup.md) for the
+  historical impact review or separate VACUUM approval.
 
 The cockpit never runs `SET MANAGED` inline; it only launches deployed jobs. After a launch it
 shows a "Job RUNNING" status with the run link, and an "Active runs" panel echoes any stage
@@ -167,9 +194,28 @@ already in flight. `manual=replan` refuses while a wave is `IN_PROGRESS` / `CONV
 `confirm_replan=true`; that is a courtesy, because the planner itself still refuses while any table
 is `CONVERTING` (see [Wave planning](./06-wave-planning.md#when-to-re-plan)).
 
+### Review and advance one wave
+
+1. Leave `target_schema` blank for the estate recommendation or set it for focus mode.
+   With `action=show`, **Run all**. When convert is next, inspect Cell 7:
+   check the plan, wave, bucket, every member and the actionable tables. A missing
+   focus recommendation never falls back to estate conversion.
+2. Copy `expected_plan_run_id` and `expected_scope_digest` from that display into
+   the two blank widgets. `09` sends the exact recommended ID as `wave_ids` to `04`,
+   never a whole schema. This review cannot approve rollback.
+   For a streaming wave also set `include_streaming=true` (default `false`).
+3. Only after checking the pause and window above, set `confirm_convert=true` and
+   independently `confirm_vacuum_window=true`. Set `action=advance` and **Run all**.
+   `09` rereads the review, verifies the deployed job and checks the widgets again.
+   If anything changed or the review is incomplete, stop and review again.
+4. Check the child run in Jobs, especially after a timeout. Both interactive cockpits
+   consume the window confirmation before attempting launch. Clear the review fields,
+   reset confirmations to `false` and run `action=show` again before the next step.
+   Never replay an uncertain launch.
+
 ### Finding the control tables and ids
 
-Nothing in the cockpit needs a hand-copied value. Cell 1 resolves where the control tables live
+Cell 1 resolves where the control tables live
 before it builds any table name (`bootstrap.resolve_control_schema`), in three layers:
 
 1. **Config handshake.** With `manifest_catalog` / `manifest_schema` left blank, it reads the
@@ -192,14 +238,19 @@ boxes show what the run actually used.
 
 `backend/notebooks/11_bulk_cockpit.py` (deployed as `job_11e_bulk_cockpit`) is the bulk twin
 of `09_cockpit`. Where `09_cockpit` drives one recommended wave, the bulk cockpit reflects
-each parallel-safe batch (`wave_parallel_groups` ⋈ `wave_status`, plus open-freeze counts
-from `freeze_ledger_open`) and, on `action=advance`, launches the single recommended next step
+each batch from the current [`bulk_decisions` view](./14-bulk-convert.md#read-the-batch-decision)
+and, on `action=advance`, launches the selected published step
 (`batch_readiness` → `next_bulk_step`) via `jobs.run_now`: a `job_11*` job, or Authorize
 (`03d`) or a finish step (`08` / `08b` / `08c`) with `batch_id`. With `batch_id` blank it marks
-the recommended batch (`recommended_batch`: finish the started batch first). Like `09_cockpit`, it
+the recommended batch only when the view supplies one. Like `09_cockpit`, it
 is read-only: the mutation lives in the launched job, and each launch is a separate,
-deliberate SR11 step (nothing auto-sequences). It is the app-free path for
-[Bulk convert](./14-bulk-convert.md); the app's `/bulk` screen is its UI peer.
+deliberate SR11 step (nothing auto-sequences).
+
+For [Bulk convert](./14-bulk-convert.md#the-app-free-cockpit), run `action=show`
+with an explicit `batch_id`. Review every wave, including finished ones. Copy
+`plan_run_id`, `batch_id` and `expected_batch_digest` from the same display into
+`advance`. Both `confirm_convert` and `confirm_vacuum_window` must cover the entire
+batch. Neither cockpit offers `allow_unreviewed`.
 
 ## The recommend / approve / launch loop
 
@@ -208,7 +259,7 @@ flowchart LR
   conductor["08 conductor - recommend"]
   nextact["migration_next_actions"]
   operator["Operator approves"]
-  cockpit["09 cockpit or app - launch via run_now"]
+  cockpit["09 cockpit - launch via run_now"]
   job["Stage job runs and enforces gates"]
   tables["Control tables change"]
   conductor --> nextact
@@ -219,17 +270,21 @@ flowchart LR
   tables --> conductor
 ```
 
-Every stage that moves a wave along ends with a read-only `recompute_next_step` task
+These stages include a read-only `recompute_next_step` task
 (`run_job_task` → `job_08_conductor`, `run_if: ALL_DONE`): `03`, `03c`, `03d`, `04`, `05`, `05b`,
 `06`, `08`, `08b`, `08c`, and the bulk `11`, `11b`, `11c`, `11d` (and `02` runs a `conductor` tail).
 `00` runs it only after its path-redirect opt-in task, so a normal profile never launches it.
-So the recommendation moves on to the next finish step, the next wave, or `done` by itself, and
-the loop closes.
+Refresh `08` after profiling. A refresh can run after a failed worker.
+[Activity](./12-using-the-app.md#inspect-a-run) shows Jobs status only. For
+`04`/`11`, `05`/`11c` and `05b`/`11d`, [verify the run](./08-conversion-and-validation.md#verify-a-run)
+including the final `check_outcome` task and operation receipts. `03c`, `11b`
+and `06` have status-only checks. A fresh recommendation is never an operation receipt.
 
 ## The runbook: do it by hand
 
-`backend/src/migration/runbook.py::build_runbook(...)` is the trust surface: anything the tool
-can do, an operator can do by hand. It UNIONs, phase-ordered
+In the app, **Advanced → Do by hand** shows manual instructions. A listed statement
+is not permission to replay an operation or skip a required review.
+`backend/src/migration/runbook.py::build_runbook(...)` combines, in phase order
 `PRE_CONVERT` -> `CONVERT` -> `POST_CONVERT`:
 
 - open `migration_actions` (their `remediation_sql` / `remediation_api`),

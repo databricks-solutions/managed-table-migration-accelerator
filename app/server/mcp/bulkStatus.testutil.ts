@@ -2,6 +2,13 @@
 // a string (or null). Defaults: one READY, unstarted, normal-tier wave in batch_01 of plan p1.
 export function groupRow(over: Record<string, unknown> = {}): Record<string, unknown> {
   return {
+    group_count: '2', plan_wave_count: '2', blocked: '0', dropped: '0', deferred_post_convert: '0',
+    open_pre_convert_auto: '0', open_pre_convert_manual: '0', open_pre_convert_lease_unverified: '0',
+    readers_undecided: '0', readers_fgac_required: '0', rolled_back: '0',
+    batch_decision_version: 'bulk-v1', batch_as_of: '2026-12-13T12:00:00Z', batch_disposition: 'ACTIVE',
+    batch_next_step: 'bulk_convert', batch_rollup: 'READY', batch_remaining_reasons: '',
+    batch_plan_finished: 'false', batch_evidence_complete: 'true', batch_recommended: 'true',
+    batch_explicit_start: 'false', batch_started: 'false', batch_all_validated: 'false', batch_open_freeze: '0',
     plan_run_id: 'p1',
     wave_id: 'w1',
     wave_order: '1',

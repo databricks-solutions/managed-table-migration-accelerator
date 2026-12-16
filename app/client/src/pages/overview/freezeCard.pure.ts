@@ -1,3 +1,8 @@
+import { recordedScope } from '../../components/appliedFreeze.pure';
+import { WORKLOAD_COPY } from '../../components/workloadCopy';
+import type { WorkloadReview } from '../../components/workloadReview.pure';
+import { actionKindLabel, KNOWN_ACTION_KINDS } from './actionCopy.pure';
+
 /**
  * Pure reducers for the guided freeze-step card (northstar Screen 4). Consume the
  * `freeze_plan_for_scope` rows (Phase 0 view) and derive the downtime read, the ordered
@@ -29,6 +34,79 @@ export function parseScopeSelector(
     return { ok: true, scopeCatalog: parts[0], scopeSchema: parts[1], label: selector as string };
   }
   return { ok: false, scopeCatalog: '', scopeSchema: '', label: selector ?? '' };
+}
+
+/** Keep sibling PO rows visible as context. They cannot justify the setting change. */
+export function freezeRowsForWave<T extends FreezePlanRow & { scope_catalog: string; scope_schema: string }>(
+  rows: readonly T[] | null | undefined, members: ReadonlySet<string>, schema: string,
+): T[] | null {
+  if (!loaded(rows) || !members.size || rows.some((r) => !r || `${r.scope_catalog}.${r.scope_schema}` !== schema
+    || !text(r.full_name) || (r.full_name !== schema && !r.full_name.startsWith(`${schema}.`))
+    || !text(r.entity_kind) || !text(r.safety_class))) return null;
+  return rows.filter((r) => r.entity_kind === 'PO' || members.has(r.full_name));
+}
+
+type WorkloadRow = { scope: string; catalog: string; schema: string; full_name: string | null };
+
+function loaded<T>(rows: readonly T[] | null | undefined): rows is readonly T[] {
+  return Array.isArray(rows);
+}
+
+function text(value: unknown): value is string {
+  return typeof value === 'string' && value.length > 0 && value.trim() === value;
+}
+
+/** The wave query keeps *all* schema actions. The estate ledger can include other
+ * generations. Compare current membership, never optional action/ledger wave IDs. */
+export function scopedWorkloadRows<T extends WorkloadRow>(
+  rows: readonly T[] | null | undefined, tables: ReadonlySet<string>, schemas: ReadonlySet<string>,
+): T[] | null {
+  if (!loaded(rows) || !tables.size || !schemas.size) return null;
+  const scoped: T[] = [];
+  for (const row of rows) {
+    const ref = row && recordedScope(row);
+    if (!ref) return null;
+    if (row.scope === 'SCHEMA' ? schemas.has(ref) : tables.has(ref)) scoped.push(row);
+  }
+  return scoped;
+}
+
+export function isRestoreAction(row: { action_kind: string }) {
+  return ['RESTART_STREAM', 'RESTART_WRITER_JOB', 'UNFREEZE_COMPACTION'].includes(row.action_kind);
+}
+
+export function isUnknownAction(row: { action_kind: string }) {
+  return !KNOWN_ACTION_KINDS.includes(row.action_kind);
+}
+
+export function isWorkloadOrManualAction(row: { action_kind: string; phase: string }) {
+  return isUnknownAction(row) || isRestoreAction(row) || (row.phase === 'PRE_CONVERT' && row.action_kind !== 'LEASE_OWNERSHIP');
+}
+
+/** The dialog owns logical identity matching. Overview also needs a positive open
+ * action for each displayed candidate and a consistent description of its impact.
+ * Count obligations, not attribution rows or workspace-local ID strings. */
+export function pauseImpact(review: WorkloadReview) {
+  const actions = review.actions.filter((a) => a.phase === 'PRE_CONVERT');
+  let issue: string | null = null;
+  if (review.kind !== 'ready') issue = review.problems.join(' ') || WORKLOAD_COPY.discrepancy;
+  else if (!actions.length || review.plans.some((p) => !p.contextOnly && !p.has_open_freeze_action)) {
+    issue = WORKLOAD_COPY.discrepancy;
+  }
+  // A reader/writer can be attributed twice. Keep one detail line per
+  // identical observation, without merging roles or inferring job identity.
+  const details = [...new Map(review.plans.map((p) => [JSON.stringify(p), p])).values()].map((p) => ({
+    ...p, entity_name: p.entity_name ?? null, next_scheduled_run_at: p.next_scheduled_run_at ?? null,
+  }));
+  return {
+    issue,
+    details,
+    names: actions.map((a) => a.scope === 'SCHEMA' ? `Predictive Optimization · entire schema ${a.catalog}.${a.schema}`
+      : `${actionKindLabel(a.action_kind)} · ${a.target_kind} ${a.target_id} · ${a.full_name}`),
+    jobs: actions.filter((a) => a.target_kind === 'JOB').length,
+    pipelines: actions.filter((a) => a.target_kind === 'PIPELINE').length,
+    schemas: actions.filter((a) => a.scope === 'SCHEMA').length,
+  };
 }
 
 export function freezeDowntimeSummary(
@@ -140,12 +218,7 @@ export function headsUpNotes(rows: FreezePlanRow[]): string[] {
   return rows.filter((r) => r.safety_class === DOWNTIME).map((r) => r.entity_name ?? r.full_name);
 }
 
-/** Card posture derived from the plan rows: does freezing actually DO anything here?
- *  - FREEZABLE   — ≥1 auto-pausable entity (willPauseAffected > 0): freeze is the real step.
- *  - MANUAL_ONLY — 0 auto-pausable but rows exist (all MANUAL/UNKNOWN): freeze is a no-op; the
- *                  hold is a manual action the operator must resolve, not something freeze pauses.
- *  - EMPTY       — nothing attributed to this scope at all: freezing changes nothing.
- *  Never assume "safe": an UNKNOWN-only scope is MANUAL_ONLY (review), never FREEZABLE (SR7). */
+/** Attribution alone cannot establish that no pause is needed. */
 export type FreezePosture = 'FREEZABLE' | 'MANUAL_ONLY' | 'EMPTY';
 
 export function freezeCardPosture(rows: FreezePlanRow[]): FreezePosture {
@@ -154,32 +227,10 @@ export function freezeCardPosture(rows: FreezePlanRow[]): FreezePosture {
   return 'EMPTY';
 }
 
-/**
- * What the guided Freeze card's PRIMARY CTA should be, by posture. Freeze can only pause
- * auto-pausable actors (jobs / Predictive Optimization / pipelines / streams). When a scope has
- * none, leading with "Freeze anyway" is misleading:
- *   - FREEZABLE   -> lead with the real freeze; not demoted.
- *   - MANUAL_ONLY -> lead with "Resolve open actions" (runbook); freeze stays only as a demoted
- *                    escape hatch (it changes nothing, but the operator may still want it).
- *   - EMPTY       -> lead with "Continue to the convert gate"; do NOT offer freeze at all.
- * Pure so the CTA choice is unit-tested, not buried in JSX.
- */
-export type FreezeCtaPrimary = 'FREEZE' | 'RESOLVE_ACTIONS' | 'CONTINUE';
-
-export interface FreezeCtaModel {
-  primary: FreezeCtaPrimary;
-  showFreeze: boolean; // is the freeze trigger rendered at all?
-  freezeDemoted: boolean; // if shown, is it de-emphasized (ghost/outline) rather than primary?
-}
-
-export function freezeCtaModel(posture: FreezePosture): FreezeCtaModel {
-  if (posture === 'FREEZABLE') {
-    return { primary: 'FREEZE', showFreeze: true, freezeDemoted: false };
-  }
-  if (posture === 'MANUAL_ONLY') {
-    return { primary: 'RESOLVE_ACTIONS', showFreeze: true, freezeDemoted: true };
-  }
-  return { primary: 'CONTINUE', showFreeze: false, freezeDemoted: true };
+export function freezeCtaModel(posture: FreezePosture) {
+  return posture === 'FREEZABLE'
+    ? { primary: 'FREEZE', showFreeze: true }
+    : { primary: 'RESOLVE_ACTIONS', showFreeze: false };
 }
 
 /** Link from the guided freeze card to the Freeze page's PLANNED view, scoped to one

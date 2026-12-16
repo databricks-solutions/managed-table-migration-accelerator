@@ -48,7 +48,7 @@ KNOWLEDGE_FORMAT = "md"
 KNOWLEDGE_DOC_PURPOSES = (
     ("overview_and_glossary", "what the tool does, every term, the lifecycle states"),
     ("stages_and_gates", "stage order, the dry-run checks, managed location, Authorize, validation"),
-    ("job_commands", "the exact command and parameters for every job"),
+    ("job_commands", "job parameters, preparation and review requirements"),
     ("planning_and_eligibility", "waves, buckets, eligibility, blockers, signals, path-based access"),
     ("freeze_streams_and_writers", "the freeze bracket, OPTIMIZE/VACUUM gates, streams, checkpoints"),
     ("finish_steps", "unfreeze, re-share, external readers, Turn on liquid clustering"),
@@ -163,7 +163,7 @@ _SAMPLE_QUESTIONS = [
     ("f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4",
      "Which waves are AWAITING_ACTIONS and what are they waiting on?"),
     ("f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5",
-     "What is currently frozen (PLANNED/FROZEN) in the freeze ledger?"),
+     "Which freezes are previews, verified or still need inspection?"),
     ("f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7",
      "Which tables can't be converted yet and what grant is missing?"),
     ("f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8",
@@ -172,6 +172,16 @@ _SAMPLE_QUESTIONS = [
      "What is the next step for each schema, and which wave does it work on?"),
     ("fafafafafafafafafafafafafafafafa",
      "Which schemas has the team pinned, and why was a pinned schema skipped?"),
+]
+
+# The two publications carry the same decision. Keep commands out of Genie, including
+# commands on historical rows that predate the reviewed-launch contract.
+_DECISION_COLUMNS = [
+    "as_of", "snapshot_id", "plan_run_id", "scope_key", "disposition", "evidence_complete",
+    "plan_finished", "remaining_reasons", "next_step_kind", "next_step_title", "next_wave_id",
+    "next_bucket", "next_group_key", "next_selector", "mutates", "reversible", "directive",
+    "estate_discovered_tables", "estate_ineligible_tables", "estate_remaining_tables",
+    "estate_blocked_tables", "estate_converted", "resume_needed",
 ]
 
 # Per-table column allow-list Genie reads. Keyed by table/view name (relative to the
@@ -185,7 +195,7 @@ _TABLE_COLUMNS = [
         "has_path_based_access", "downstream_consumer_count", "has_below_floor_consumer",
         "min_consumer_dbr", "last_write_at", "last_read_at", "last_compaction_at",
         "has_recurring_compaction", "convert_window_ready", "convert_window_slack_min",
-        "validation_failed",
+        "validation_failed", "updated_at", "operation_id", "optimize_run_at",
     ]),
     ("wave_plan", [
         "full_name", "plan_run_id", "wave_id", "wave_label", "group_key", "bucket",
@@ -204,7 +214,7 @@ _TABLE_COLUMNS = [
     ("wave_status", [
         "plan_run_id", "wave_id", "wave_order", "bucket", "wave_label", "wave_state",
         "total_tables", "dry_run_ok", "converting", "converted", "validated", "cleaned",
-        "blocked", "rolled_back", "migrated_tables", "remaining_tables", "open_actions",
+        "blocked", "rolled_back", "converted_external", "dropped", "remaining_tables", "open_actions",
         "open_blocking", "open_pre_convert", "open_post_convert", "open_post_convert_holding",
         "deferred_post_convert", "open_reshare", "open_compat", "fully_migrated", "optimize_pending", "po_declined_tables", "ready_now_count",
         "recommended_cores", "recommended_warehouse", "plan_stale", "flags_outranking",
@@ -215,8 +225,11 @@ _TABLE_COLUMNS = [
         "action_status", "resolution",
     ]),
     ("audit_log", [
-        "full_name", "action", "phase", "from_state", "to_state", "operator", "end_time",
+        "full_name", "action", "phase", "from_state", "to_state", "operator", "created_at", "start_time", "end_time",
     ]),
+    # A closed or re-opened row can disappear from the open views. Only read the change clocks here.
+    ("migration_actions", ["updated_at"]),
+    ("freeze_ledger", ["updated_at"]),
     ("action_queue_open", [
         "action_key", "action_kind", "full_name", "catalog", "schema", "table_name",
         "scope", "phase", "blocking", "status", "title", "detail", "remediation_sql",
@@ -230,28 +243,25 @@ _TABLE_COLUMNS = [
         "ledger_key", "op_kind", "full_name", "catalog", "schema", "table_name",
         "target_kind", "target_id", "prior_pause_status", "prior_po_enabled",
         "trigger_type", "checkpoint_location", "plan_run_id", "wave_id", "dry_run",
-        "status", "frozen_at",
+        "status", "frozen_at", "verified_at", "restore_started_at", "restore_verified_at", "restart_id",
     ]),
     ("migration_runbook", [
         "phase", "phase_rank", "blocking", "scope", "catalog", "schema", "full_name",
         "source_kind", "item_kind", "title", "statement", "status", "plan_run_id", "wave_id",
     ]),
     ("migration_next_actions", [
-        "as_of", "plan_run_id", "prev_summary", "next_step_kind", "next_step_title",
-        "next_wave_id", "next_bucket", "next_selector", "next_selector_kind", "next_job_alias",
-        "readiness_evaluated", "mutates",
-        "reversible", "eta_copy_min", "max_downtime_min", "recommended_warehouse",
+        *_DECISION_COLUMNS, "prev_summary", "next_selector_kind", "next_job_alias",
+        "readiness_evaluated", "eta_copy_min", "max_downtime_min", "recommended_warehouse",
         "recommended_cores", "remaining_tables", "ready_now_tables", "min_slack_min",
         "downstream_count", "owners", "needs_streaming_restart", "needs_reshare",
-        "needs_compat", "below_floor_consumers", "resume_needed", "blockers_summary",
-        "next_next_preview", "exact_command", "directive", "focus_pins", "pin_applied_scope",
+        "needs_compat", "below_floor_consumers", "blockers_summary",
+        "next_next_preview", "focus_pins", "pin_applied_scope",
     ]),
     ("migration_next_actions_by_scope", [
-        "as_of", "plan_run_id", "scope_key", "scope_status", "next_step_kind", "next_step_title",
-        "next_wave_id", "next_bucket", "wave_index", "wave_count", "held_streaming_waves",
+        *_DECISION_COLUMNS, "scope_status", "wave_index", "wave_count", "held_streaming_waves",
         "rolled_back_waves", "held_review_tables", "held_blocked_tables", "unplanned_tables",
         "plan_stale_waves", "pin_rank", "estate_total_tables", "estate_migrated_tables",
-        "estate_validated_tables", "exact_command", "directive",
+        "estate_validated_tables",
     ]),
     # --- Correctness gates (item 1) ------------------------------------------
     ("validation_results", [
@@ -314,31 +324,44 @@ def _instruction_content(include_metric_view: bool = True) -> list:
         "ROLLED_BACK, CLEANED). blockers is a text list of blocker codes.\n",
         "wave_plan holds ONLY the CURRENT plan generation, identified by plan_run_id (a re-plan overwrites it). ",
         "It sequences tables into waves and stamps per-wave sizing (recommended_cores, recommended_warehouse, ",
-        "max_size_band, planned_table_count, planned_total_bytes). When asked about waves, filter to the single ",
-        "latest plan_run_id unless the user asks otherwise.\n",
+        "max_size_band, planned_table_count, planned_total_bytes). Require one nonblank plan_run_id across ",
+        "ALL plan rows; mixed or missing ids are invalid. An empty plan has NULL identity.\n",
         "migration_progress is a view with one row per catalog.schema. wave_status is a view with one row per ",
         "(plan_run_id, wave_id); its wave_state is one of PLANNED, READY, AWAITING_ACTIONS, IN_PROGRESS, BLOCKED, ",
         "DONE, ROLLED_BACK. AWAITING_ACTIONS means the tables are data-ready but open PRE/POST_CONVERT actions ",
         "remain; a fully-migrated wave (fully_migrated = true) also reads AWAITING_ACTIONS, not DONE, while ",
         "open_post_convert_holding > 0 (restarts / re-share / Compat still owed) or optimize_pending is true. ",
-        "Prefer these views for 'progress' / 'how far along' / 'what remains' questions.\n",
+        "Use these views for plan progress, never to infer completion or select a next step.\n",
         "wave_status.plan_stale (boolean) with flags_outranking (count) is a PLAN-DRIFT signal: true when a ",
         "member's live manifest flag (streaming / compatibility / delta-shared) now outranks the wave's planned ",
-        "bucket, so a re-plan would re-bucket it. Report it as 'plan stale \u2014 re-plan recommended'; it NEVER blocks ",
-        "a conversion (the convert gate re-checks at mutation time).\n",
+        "bucket. Treat this recommendation as UNKNOWN; inspect the drift and refresh the evidence.\n",
         "action_queue_open is the OPEN work queue (papercuts/blockers): action_kind, phase (PRE_CONVERT or ",
         "POST_CONVERT), blocking (true = it gates the convert), status, and owner/assignee. action_summary rolls ",
         "actions up per catalog.schema.action_kind.\n",
         "migration_runbook is the one place that gives the EXACT manual statement to run for each open item, ",
-        "phase-ordered (phase_rank 0 pre, 1 convert, 2 post) and blocking-first. When asked how to clear a blocker ",
-        "or what to run, surface migration_runbook.statement VERBATIM, labeled as read-only guidance a human runs ",
-        "from the deployed jobs \u2014 never claim the Agent executes it.\n",
-        "freeze_ledger_open shows what is PLANNED / FROZEN / FAILED in the freeze bracket right now.\n",
-        "migration_next_actions is the conductor's recommended next step (append-only \u2014 read the row with the ",
-        "latest as_of): next_step_kind, next_step_title, next_selector, mutates, reversible, exact_command, and a ",
-        "full directive. Only convert/resume mutate user tables. A replan row with estate_total_schemas = 0 and ",
-        "estate_discovered_tables = 0 means nothing is profiled yet: its step is the profiler (title 'Run the ",
-        "profiler first', next_job_alias profiler), and the waves are planned after it.\n",
+        "phase-ordered (phase_rank 0 pre, 1 convert, 2 post) and blocking-first. Quote a verified manual remedy ",
+        "VERBATIM as read-only guidance, never as a substitute for a missing recommendation or recovery review.\n",
+        "freeze_ledger_open shows recorded workload obligations. PLANNED is not a pause. FREEZE_PENDING, ",
+        "RESTORE_PENDING, FAILED or unverified effects need inspection, not a retry.\n",
+        "For next steps and completion use ONLY the conductor disposition. Use the example queries: first take ",
+        "the unique latest as_of of migration_next_actions (scope_key='*'), require snapshot_id, ",
+        "evidence_complete=true and the current plan_run_id (NULL only without a plan). Never fall back. ",
+        "For focus, require exactly one migration_next_actions_by_scope row for that scope_key with the same ",
+        "snapshot_id, as_of and null-safe plan_run_id and its own complete evidence. Missing, tied, unreadable, ",
+        "legacy, inconsistent or stale evidence, including later assessments, action or ledger updates, ",
+        "material audits, changed optimization obligations or a missing requested result, ",
+        "means UNKNOWN: refresh Conductor (08). No directive, command, completion claim or inferred step.\n",
+        "Report snapshot_id, plan_run_id, as_of, scope, disposition and ALL remaining_reasons (JSON). ",
+        "NOT_ASSESSED: profile first. ",
+        "EMPTY: assessed, no active tables. NEEDS_PLAN: eligible unplanned work. ACTIVE: explain only the ",
+        "selected directive and wave. REVIEW: explain held/blocked, rolled-back, streaming or other work; ",
+        "no launch. Only FINISHED means complete for that scope; plan_finished alone, done, 100%, a green run ",
+        "or an empty queue never proves it. Keep legitimate advisory deferrals visible but non-holding.\n",
+        "RECOVERY or legacy resume: inspect the operation owner, live state and audit; no automatic resume ",
+        "or relaunch command. Streaming opt-in controls starting conversion, never owed VALIDATION or ",
+        "PENDING_RESTART. Never supply a conversion command or infer approval. A human must review the exact ",
+        "wave and digest, check deployment support and independently confirm maintenance and the VACUUM window. ",
+        "Conversion (including UniForm), rollback and post-window VACUUM require DBR 17.3 LTS+ or Serverless.\n",
         "migration_next_actions.next_job_alias names the app-facing operator job the recommendation targets; a NULL ",
         "alias means navigate-only (there is no job to fire \u2014 e.g. actions/blocked/done), NOT 'unknown'. enable_compat ",
         "is the EXTERNAL READERS step (ENABLE_COMPAT = decide how external readers connect): recommend the UC open ",
@@ -347,16 +370,9 @@ def _instruction_content(include_metric_view: bool = True) -> list:
         f"'{_compat.OPEN_APIS_REASON}'. Compatibility Mode is the fallback only for a reader that cannot use them, ",
         "and it needs a human-supplied compat_location, so treat that path as dry-run-only until a location is ",
         "given. A DEFERRED ENABLE_COMPAT whose resolution is 'deferred: <that reason>' means NOT NEEDED (readers use ",
-        "the open APIs), never pending work. readiness_evaluated (boolean) is PRESENTATIONAL only: when false, lead with 'run ",
-        "the readiness check first' \u2014 it NEVER gates convert (job_04_convert is authoritative).\n",
-        "migration_next_actions_by_scope is FOCUS MODE: one recommendation per schema (scope_key = the plan's ",
-        "group_key, normally catalog.schema) per conductor run, append-only \u2014 read ONLY the rows whose as_of equals ",
-        "MAX(as_of). Each row is the same conductor decision over that schema's own waves: next_step_kind and ",
-        "next_wave_id are what THAT schema does next (wave_index of wave_count; a converted wave finishes before the ",
-        "next starts), and its exact_command is pinned to that wave. In this table the estate_* columns are the ",
-        "SCHEMA's own totals, not the estate's. scope_status: ACTIVE (a step is owed), DONE (every wave finished), ",
-        "HELD_ELSEWHERE (only streaming work left), ROLLED_BACK (re-run the readiness check), NEEDS_REPLAN ",
-        "(unplanned_tables were found after the plan), BLOCKED. Use it for 'what next for schema X'.\n",
+        "the open APIs), never pending work. readiness_evaluated is advisory; job_04_convert checks live gates.\n",
+        "For focus, scope_key is normally catalog.schema. The estate_* totals in that table are scope totals. ",
+        "scope_status, wave_index and wave_count are context, not a disposition.\n",
         "Team priorities: migration_next_actions.focus_pins (JSON array on the latest row) is the team's ordered pin ",
         "list, each {scope_key, rank, status, operator, reason, pinned_at}; status applied = this pin chose the ",
         "recommendation, waiting = work already in flight (or a higher pin) goes first, in_flight = the work in ",
@@ -378,7 +394,7 @@ def _instruction_content(include_metric_view: bool = True) -> list:
         "say these readers have no remedy, and never say Compatibility Mode fixes them. The warning is advisory: ",
         "it never holds a wave and no job gates on it.\n",
         "audit_log is the append-only history of CONVERT/ROLLBACK/CLEANUP/VALIDATE actions and carries plan_run_id ",
-        "and wave_id for conversions. 'Converted' means an audit_log row with action='CONVERT' and phase='SUCCESS'.\n",
+        "and wave_id for conversions. A historical SUCCESS is not proof of current state, validation or restart.\n",
         "Sizes are in bytes; times are in minutes. EPISTEMIC RULE: a NULL or absent signal is never 'safe' or ",
         "'inactive' \u2014 say 'no evidence', never 'no streaming'/'no compaction'/'safe to convert'.\n",
         "validation_results is the per-check POST-CONVERT validation detail (check_num, check_name, status ",
@@ -411,7 +427,8 @@ def _instruction_content(include_metric_view: bool = True) -> list:
         "wave_parallel_groups colors the current plan's waves into parallel-safe batches (batch_id, batch_order, ",
         "parallel_degree, blocked_from_parallel, conflict_reason) for the bulk campaign.\n",
         "stage_run_ledger is the append-only history of convert/campaign RUNS (stage, status, tables_targeted, ",
-        "tables_converted, tables_failed, no_op) \u2014 use it for 'show recent runs'.\n",
+        "tables_converted, tables_failed, no_op). Use it for recent runs, not proof every target passed. ",
+        "Check the original operation receipts; if unavailable say the outcome is unknown.\n",
         "coverage_report is the profiler self-diagnostic: catalogs_visible vs catalogs_scanned (catalogs_unscanned) ",
         "plus coverage_disclaimer \u2014 'no evidence' of coverage is never 'the whole estate was scanned'.\n",
         "For deeper 'what does this mean' / 'what do I do next' / 'why is this stuck' questions, consult the ",
@@ -430,8 +447,146 @@ def _instruction_content(include_metric_view: bool = True) -> list:
     return content
 
 
+def _plan_sql(t):
+    """An empty plan has one NULL identity. A malformed generation returns no row."""
+    return (f"SELECT MIN(plan_run_id) AS plan_run_id FROM {t('wave_plan')}\n"
+            "  HAVING COUNT(*) = 0 OR (COUNT(*) = COUNT(plan_run_id) AND COUNT(DISTINCT plan_run_id) = 1\n"
+            "    AND MIN(plan_run_id) <> '' AND MIN(plan_run_id) = TRIM(MIN(plan_run_id)))")
+
+
+def _decision_filter(alias):
+    """Only relay supported decisions. No row means unknown, not an invitation to infer one."""
+    return f"""{alias}.evidence_complete = TRUE AND {alias}.plan_finished IS NOT NULL
+    AND ({alias}.plan_finished = FALSE OR {alias}.plan_run_id IS NOT NULL)
+    AND {alias}.resume_needed = FALSE AND TRIM({alias}.directive) <> ''
+    AND instr({alias}.remaining_reasons, '"INCOMPLETE_EVIDENCE"') = 0
+    AND instr({alias}.remaining_reasons, '"STALE_MEMBERSHIP"') = 0
+    AND ({alias}.next_wave_id IS NULL OR EXISTS (
+      SELECT 1 FROM plan_waves w WHERE w.wave_id = {alias}.next_wave_id AND w.bucket = {alias}.next_bucket
+        AND w.group_key = {alias}.next_group_key AND w.group_key = {alias}.next_selector))
+    AND ({alias}.next_step_kind <> 'optimize' OR EXISTS (
+      SELECT 1 FROM finish f WHERE f.wave_id = {alias}.next_wave_id AND f.group_key = {alias}.next_group_key
+        AND f.pending AND f.unstamped > 0))
+    AND ({alias}.disposition NOT IN ('FINISHED','EMPTY') OR (
+      ({alias}.scope_key = '*' OR EXISTS (SELECT 1 FROM finish f WHERE f.group_key = {alias}.scope_key))
+      AND NOT EXISTS (SELECT 1 FROM finish f WHERE ({alias}.scope_key = '*' OR f.group_key = {alias}.scope_key)
+        AND (NOT f.complete OR f.unstamped > 0))))
+    AND (
+      ({alias}.disposition = 'REVIEW' AND {alias}.next_step_kind IN ('blocked','actions')
+          AND json_array_length({alias}.remaining_reasons) > 0)
+      OR ({alias}.next_step_kind = 'replan' AND {alias}.next_wave_id IS NULL AND (
+          ({alias}.disposition = 'NOT_ASSESSED' AND {alias}.plan_run_id IS NULL
+              AND {alias}.estate_discovered_tables = 0 AND {alias}.remaining_reasons = '["NOT_ASSESSED"]')
+          OR ({alias}.disposition = 'NEEDS_PLAN' AND json_array_length({alias}.remaining_reasons) > 0
+              AND instr({alias}.remaining_reasons, '"UNPLANNED"') > 0)))
+      OR ({alias}.disposition = 'ACTIVE' AND {alias}.plan_finished = FALSE AND TRIM({alias}.next_wave_id) <> ''
+          AND {alias}.next_step_kind IN ('prep','freeze','lease','convert','validate','unfreeze','reshare','compat','optimize')
+          AND json_array_length({alias}.remaining_reasons) > 0
+          AND instr({alias}.remaining_reasons, '"' || CASE {alias}.next_step_kind
+              WHEN 'validate' THEN 'VALIDATION' WHEN 'unfreeze' THEN 'PENDING_RESTART'
+              WHEN 'lease' THEN 'AUTHORIZE' ELSE upper({alias}.next_step_kind) END || '"') > 0)
+      OR ({alias}.next_step_kind = 'done' AND {alias}.next_wave_id IS NULL AND {alias}.remaining_reasons = '[]'
+          AND {alias}.estate_remaining_tables = 0 AND {alias}.estate_converted = 0
+          AND {alias}.estate_blocked_tables = 0 AND {alias}.estate_ineligible_tables = 0
+          AND (({alias}.disposition = 'EMPTY' AND {alias}.estate_discovered_tables = 0)
+               OR ({alias}.disposition = 'FINISHED' AND {alias}.estate_discovered_tables > 0
+                   AND {alias}.plan_finished = TRUE))))"""
+
+
+def _publication_sql(t):
+    # Filter AFTER choosing the newest observation. No stepping back across a failed run.
+    return f"""WITH generation AS (
+  {_plan_sql(t)}
+), plan_waves AS (
+  SELECT p.plan_run_id, p.wave_id, p.group_key, p.bucket, COUNT(*) AS member_count,
+    COUNT(CASE WHEN m.state = 'DROPPED' THEN 1 END) AS dropped_count,
+    COUNT(CASE WHEN m.state IN ('VALIDATED','CLEANED','CONVERTED_EXTERNAL') THEN 1 END) AS planned_terminal,
+    COUNT(m.state) = COUNT(*) AND COUNT(p.planned_table_count) = COUNT(*)
+      AND MIN(p.planned_table_count) = COUNT(*) AND MAX(p.planned_table_count) = COUNT(*)
+      -- The plan's own catalog/schema must match byte-for-byte; group_key is the catalog or catalog.schema.
+      AND COUNT(CASE WHEN HEX(p.catalog) = HEX(m.catalog) AND HEX(p.`schema`) = HEX(m.`schema`)
+        AND (HEX(p.group_key) = HEX(m.catalog) OR HEX(p.group_key) = HEX(m.catalog || '.' || m.`schema`))
+        THEN 1 END) = COUNT(*) AS intact,
+    COUNT(CASE WHEN m.state <> 'DROPPED' AND m.optimize_run_at IS NULL THEN 1 END) AS unstamped,
+    COUNT(CASE WHEN m.state IN ('VALIDATED','CLEANED','CONVERTED_EXTERNAL','DROPPED')
+      AND m.operation_id IS NULL THEN 1 END) = COUNT(*) AS settled
+  FROM {t('wave_plan')} p LEFT JOIN {t('table_manifest')} m ON p.full_name = m.full_name
+    AND HEX(p.full_name) = HEX(m.full_name)
+  GROUP BY p.plan_run_id, p.wave_id, p.group_key, p.bucket
+), finish AS (
+  SELECT w.wave_id, w.group_key, w.unstamped, v.wave_id AS matched_wave,
+    CASE WHEN w.settled AND v.open_post_convert_holding = 0 AND v.open_reshare = 0 AND v.open_compat = 0
+      AND v.wave_state = 'DONE' AND v.optimize_pending = FALSE THEN TRUE ELSE FALSE END AS complete,
+    w.settled AND v.open_post_convert_holding = 0 AND v.open_reshare = 0 AND v.open_compat = 0
+      AND v.wave_state = 'AWAITING_ACTIONS' AND v.fully_migrated AND v.optimize_pending AS pending
+  FROM plan_waves w LEFT JOIN {t('wave_status')} v
+    ON v.plan_run_id = w.plan_run_id AND v.wave_id = w.wave_id AND v.bucket = w.bucket AND v.plan_stale = FALSE
+    AND w.intact AND w.dropped_count = v.dropped AND w.member_count = v.total_tables + v.dropped
+    AND TRIM(w.wave_id) <> '' AND TRIM(w.group_key) <> '' AND TRIM(w.bucket) <> ''
+), latest AS (
+  SELECT * FROM {t('migration_next_actions')}
+  WHERE as_of IS NULL OR as_of = (SELECT MAX(as_of) FROM {t('migration_next_actions')})
+), manifest_names AS (
+  -- UTF-8 hex of Python strip characters, delimited for exact component-edge checks.
+  SELECT full_name, catalog, `schema`, table_name, state, updated_at, operation_id, optimize_run_at,
+    ' 09 0A 0B 0C 0D 1C 1D 1E 1F 20 C285 C2A0 E19A80 E28080 E28081 E28082 E28083 E28084 E28085 '
+      || 'E28086 E28087 E28088 E28089 E2808A E280A8 E280A9 E280AF E2819F E38080 ' AS whitespace
+  FROM {t('table_manifest')}
+), inventory AS (
+  SELECT COUNT(CASE WHEN state <> 'DROPPED' THEN 1 END) AS active_count, MAX(updated_at) AS last_changed,
+    COUNT(operation_id) AS claims, MAX(optimize_run_at) AS last_optimization,
+    COUNT(CASE WHEN state IN ('VALIDATED','CLEANED','CONVERTED_EXTERNAL') THEN 1 END) AS terminal_count,
+    COUNT(CASE WHEN state IN ('VALIDATED','CLEANED','CONVERTED_EXTERNAL') AND optimize_run_at IS NOT NULL THEN 1 END) AS finished_count
+  FROM manifest_names
+  -- Check even dropped and unplanned identities. Fold case only to detect collisions.
+  HAVING COUNT(state) = COUNT(*) AND COUNT(DISTINCT CASE
+    WHEN HEX(full_name) = HEX(catalog || '.' || `schema` || '.' || table_name)
+      AND catalog <> '' AND `schema` <> '' AND table_name <> ''
+      AND INSTR(catalog, '.') = 0 AND INSTR(`schema`, '.') = 0 AND INSTR(table_name, '.') = 0
+      AND INSTR(whitespace, ' ' || HEX(SUBSTR(catalog, 1, 1)) || ' ') = 0
+      AND INSTR(whitespace, ' ' || HEX(SUBSTR(catalog, -1, 1)) || ' ') = 0
+      AND INSTR(whitespace, ' ' || HEX(SUBSTR(`schema`, 1, 1)) || ' ') = 0
+      AND INSTR(whitespace, ' ' || HEX(SUBSTR(`schema`, -1, 1)) || ' ') = 0
+      AND INSTR(whitespace, ' ' || HEX(SUBSTR(table_name, 1, 1)) || ' ') = 0
+      AND INSTR(whitespace, ' ' || HEX(SUBSTR(table_name, -1, 1)) || ' ') = 0
+    THEN LOWER(full_name) END) = COUNT(*)
+), profiles AS (
+  SELECT MAX(finished_at) AS last_profile FROM {t('coverage_report')}
+), changes AS (
+  SELECT (SELECT MAX(updated_at) FROM {t('migration_actions')}) AS last_action,
+         (SELECT MAX(updated_at) FROM {t('freeze_ledger')}) AS last_freeze,
+         MAX(created_at) AS last_audit, MAX(start_time) AS last_started, MAX(end_time) AS last_ended
+  FROM {t('audit_log')}
+  WHERE action IN ('LIFECYCLE_CLAIM','CONVERT','VALIDATE','ROLLBACK','CLEANUP','RECONCILE',
+    'FREEZE','UNFREEZE','STOP_STREAM','RESTART_STREAM','SKIP_DELETED_JOB','RESHARE','ENABLE_COMPAT',
+    'DEFER_ACTION','REOPEN_ACTION','ENABLE_PREDICTIVE_OPTIMIZATION','ENABLE_AUTO_LIQUID','RETIRE_MAINTENANCE_JOB',
+    'PATH_ACCESS_CLEAN','PATH_REDIRECT_OPT_IN','PATH_REDIRECT_REVOKE','PATH_REDIRECT_OPT_IN_LAPSED',
+    'GRANT_PRIVILEGE','REVOKE_PRIVILEGE','LEASE_OWNERSHIP','RESTORE_OWNERSHIP','PIN_SCOPE','UNPIN_SCOPE','MOVE_PIN','CLEAR_PINS')
+), estate AS (
+  SELECT n.* FROM latest n JOIN generation g ON n.plan_run_id <=> g.plan_run_id
+  CROSS JOIN inventory CROSS JOIN profiles CROSS JOIN changes
+  WHERE (SELECT COUNT(*) FROM latest) = 1 AND n.as_of IS NOT NULL
+    AND n.scope_key = '*' AND TRIM(n.snapshot_id) <> ''
+    AND n.estate_discovered_tables = active_count
+    AND (last_changed IS NULL OR last_changed <= n.as_of)
+    AND (last_profile IS NULL OR last_profile <= n.as_of)
+    AND (last_action IS NULL OR last_action <= n.as_of) AND (last_freeze IS NULL OR last_freeze <= n.as_of)
+    AND (last_optimization IS NULL OR last_optimization <= n.as_of)
+    AND (last_audit IS NULL OR last_audit <= n.as_of) AND (last_started IS NULL OR last_started <= n.as_of)
+    AND (last_ended IS NULL OR last_ended <= n.as_of)
+    AND (n.disposition NOT IN ('FINISHED','EMPTY') OR (claims = 0 AND active_count = finished_count))
+    AND NOT EXISTS (SELECT full_name FROM {t('wave_plan')} GROUP BY full_name HAVING COUNT(*) <> 1)
+    AND (g.plan_run_id IS NULL OR terminal_count = (SELECT SUM(planned_terminal) FROM plan_waves))
+    AND (SELECT COUNT(*) FROM plan_waves) = (SELECT COUNT(*) FROM {t('wave_status')})
+    AND NOT EXISTS (SELECT wave_id FROM finish GROUP BY wave_id HAVING COUNT(*) <> 1 OR COUNT(matched_wave) <> 1)
+    AND {_decision_filter('n')}
+)"""
+
+
 def _example_sqls(t) -> list:
     """Curated example question -> SQL, with identifiers bound to ``t(name)``."""
+    publication = _publication_sql(t)
+    decision = ", ".join(_DECISION_COLUMNS)
     return [
         {
             "id": "07070707070707070707070707070707",
@@ -511,11 +666,10 @@ def _example_sqls(t) -> list:
         },
         {
             "id": "14141414141414141414141414141414",
-            "question": ["What is currently frozen in the freeze ledger?"],
+            "question": ["Which freezes are previews, verified or still need inspection?"],
             "sql": [
-                "SELECT full_name, op_kind, status, trigger_type, frozen_at\n",
+                "SELECT full_name, op_kind, status, dry_run, trigger_type, frozen_at, verified_at, restore_started_at\n",
                 f"FROM {t('freeze_ledger_open')}\n",
-                "WHERE status IN ('PLANNED', 'FROZEN')\n",
                 "ORDER BY status, full_name",
             ],
         },
@@ -523,21 +677,24 @@ def _example_sqls(t) -> list:
             "id": "15151515151515151515151515151515",
             "question": ["What is the recommended next step right now?"],
             "sql": [
-                "SELECT next_step_kind, next_step_title, next_selector, mutates, reversible, ",
-                "exact_command, directive\n",
-                f"FROM {t('migration_next_actions')}\n",
-                "ORDER BY as_of DESC\n",
-                "LIMIT 1",
+                publication, f"\nSELECT {decision} FROM estate",
             ],
         },
         {
             "id": "3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a",
             "question": ["What is the next step for each schema, and which wave does it work on?"],
             "sql": [
-                "SELECT scope_key, scope_status, next_step_kind, next_step_title, next_wave_id, ",
-                "wave_index, wave_count, pin_rank, unplanned_tables, held_streaming_waves\n",
-                f"FROM {t('migration_next_actions_by_scope')}\n",
-                f"WHERE as_of = (SELECT MAX(as_of) FROM {t('migration_next_actions_by_scope')})\n",
+                publication, ", scoped AS (\n",
+                "  SELECT s.*, e.snapshot_id AS estate_snapshot, e.plan_run_id AS estate_plan,\n",
+                "         COUNT(*) OVER (PARTITION BY s.scope_key) AS copies\n",
+                f"  FROM {t('migration_next_actions_by_scope')} s JOIN estate e ON s.as_of = e.as_of\n",
+                ")\n",
+                f"SELECT {decision}, scope_status, wave_index, wave_count, pin_rank, unplanned_tables, held_streaming_waves\n",
+                "FROM scoped r WHERE copies = 1 AND TRIM(scope_key) NOT IN ('', '*')\n",
+                "  AND plan_stale_waves = 0\n",
+                "  AND snapshot_id = estate_snapshot AND (plan_run_id <=> estate_plan)\n",
+                "  AND (next_wave_id IS NULL OR (next_selector = scope_key AND next_group_key = scope_key))\n",
+                f"  AND {_decision_filter('r')}\n",
                 "ORDER BY pin_rank NULLS LAST, scope_key",
             ],
         },
@@ -545,12 +702,12 @@ def _example_sqls(t) -> list:
             "id": "3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b",
             "question": ["Which schemas has the team pinned, and what is each pin's status?"],
             "sql": [
+                publication, "\n",
                 "SELECT p.rank, p.scope_key, p.status, p.operator, p.reason, n.pin_applied_scope\n",
-                f"FROM {t('migration_next_actions')} n\n",
+                "FROM estate n\n",
                 "LATERAL VIEW explode(from_json(n.focus_pins, ",
                 "'array<struct<scope_key:string,rank:int,status:string,operator:string,reason:string,pinned_at:string>>'",
                 ")) x AS p\n",
-                f"WHERE n.as_of = (SELECT MAX(as_of) FROM {t('migration_next_actions')})\n",
                 "ORDER BY p.rank",
             ],
         },
@@ -698,7 +855,7 @@ def _join_specs(t) -> list:
     return sorted(specs, key=lambda s: s["id"])
 
 
-def _sql_snippets() -> object:
+def _sql_snippets(t) -> object:
     """Reusable filters Genie can apply. Sorted by id."""
     filters = [
         {
@@ -708,8 +865,8 @@ def _sql_snippets() -> object:
         },
         {
             "id": "5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e",
-            "display_name": "latest plan only",
-            "sql": ["plan_run_id = (SELECT MAX(plan_run_id) FROM wave_plan)"],
+            "display_name": "current singleton plan only",
+            "sql": [f"plan_run_id = ({_plan_sql(t)})"],
         },
     ]
     return {"filters": sorted(filters, key=lambda s: s["id"])}
@@ -797,7 +954,7 @@ def build_space_dict(
             ],
             "example_question_sqls": sorted(_example_sqls(t), key=lambda s: s["id"]),
             "join_specs": _join_specs(t),
-            "sql_snippets": _sql_snippets(),
+            "sql_snippets": _sql_snippets(t),
         },
         "benchmarks": _benchmarks(t),
     }

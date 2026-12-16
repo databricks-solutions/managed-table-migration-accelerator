@@ -184,7 +184,7 @@ def decide_control_schema(
 # --------------------------------------------------------------------------- #
 
 def ensure_control_plane(spark, manifest_catalog: str, manifest_schema: str) -> dict:
-    """Create EVERY control table + view empty (idempotent). Returns their FQNs.
+    """Create every control table + view (empty except the resource registrar). Return their FQNs.
 
     Ordering matters: the manifest ensure also creates the schema; the two progress
     views JOIN ``wave_plan`` + ``table_manifest`` so those tables must exist first
@@ -207,10 +207,12 @@ def ensure_control_plane(spark, manifest_catalog: str, manifest_schema: str) -> 
     from . import lineage as lin
     from . import locations as loc
     from . import manifest as mf
+    from . import operation_receipts as receipts
     from . import ownership as own
     from . import parallelism as par
     from . import progress as pg
     from . import reconcile as rec
+    from . import resource_claims as rc
     from . import run_ledger as rl
     from . import runbook as rb
     from . import stage_ledger as sl
@@ -231,6 +233,7 @@ def ensure_control_plane(spark, manifest_catalog: str, manifest_schema: str) -> 
     # App/dashboard reads never fail; rewritten by 02_wave_planner after each wave_plan write.
     spark.sql(par.create_wave_parallel_groups_table_sql(manifest_catalog, manifest_schema))
     au.ensure_audit_table(spark, manifest_catalog, manifest_schema)
+    receipts_fqn = receipts.ensure_operation_receipts_table(spark, manifest_catalog, manifest_schema)
     cd.ensure_next_actions_table(spark, manifest_catalog, manifest_schema)
     # Focus mode: per-scope recommendation batches + the team pin event log (both append-only),
     # created empty on deploy so App/MCP/Genie reads never fail before the first conductor run.
@@ -255,6 +258,7 @@ def ensure_control_plane(spark, manifest_catalog: str, manifest_schema: str) -> 
     wr.ensure_writer_sources_table(spark, manifest_catalog, manifest_schema)
     freeze_ledger_fqn = ex.ensure_freeze_ledger_table(spark, manifest_catalog, manifest_schema)
     spark.sql(cc.enable_row_level_concurrency_sql(freeze_ledger_fqn))
+    claims_fqn = rc.ensure_resource_claims_table(spark, manifest_catalog, manifest_schema)
     # Authorize ledger (03d grants / 07 revokes, plus legacy lease restores) — the permission twin
     # of freeze_ledger. Ensured here (before the runbook view, which UNIONs it) and given the same
     # row-level concurrency so parallel bulk waves authorizing disjoint tables don't conflict.
@@ -302,6 +306,7 @@ def ensure_control_plane(spark, manifest_catalog: str, manifest_schema: str) -> 
     ge.ensure_gate_eval_view(spark, manifest_catalog, manifest_schema)
     spark.sql(pg.create_migration_progress_view_sql(manifest_catalog, manifest_schema))
     spark.sql(pg.create_wave_status_view_sql(manifest_catalog, manifest_schema))
+    spark.sql(par.create_bulk_decisions_view_sql(manifest_catalog, manifest_schema))
     # Per-table pre-convert external-reader state (table_manifest + ENABLE_COMPAT actions).
     # Read-only; app preflight, Genie. wave_status inlines the same CASE (no view dependency).
     spark.sql(cm.create_external_reader_readiness_view_sql(manifest_catalog, manifest_schema))
@@ -326,12 +331,14 @@ def ensure_control_plane(spark, manifest_catalog: str, manifest_schema: str) -> 
         "comms_feed": lin.comms_feed_fqn(manifest_catalog, manifest_schema),
         "wave_parallel_groups": par.wave_parallel_groups_fqn(manifest_catalog, manifest_schema),
         "audit_log": au.audit_log_fqn(manifest_catalog, manifest_schema),
+        "operation_receipts": receipts_fqn,
         "next_actions": cd.next_actions_fqn(manifest_catalog, manifest_schema),
         "next_actions_by_scope": fx.by_scope_fqn(manifest_catalog, manifest_schema),
         "focus_pins": fx.pins_fqn(manifest_catalog, manifest_schema),
         "migration_actions": ax.actions_fqn(manifest_catalog, manifest_schema),
         "compaction_sources": cp.compaction_sources_fqn(manifest_catalog, manifest_schema),
         "freeze_ledger": ex.freeze_ledger_fqn(manifest_catalog, manifest_schema),
+        "migration_resource_claims": claims_fqn,
         "ownership_ledger": own.ownership_ledger_fqn(manifest_catalog, manifest_schema),
         "migration_scope": pv.scope_table_fqn(manifest_catalog, manifest_schema),
         "convert_authority": authz.convert_authority_fqn(manifest_catalog, manifest_schema),
@@ -343,6 +350,7 @@ def ensure_control_plane(spark, manifest_catalog: str, manifest_schema: str) -> 
         "coverage_matrix": bd.coverage_matrix_fqn(manifest_catalog, manifest_schema),
         "migration_progress": pg.migration_progress_view_fqn(manifest_catalog, manifest_schema),
         "wave_status": pg.wave_status_view_fqn(manifest_catalog, manifest_schema),
+        "bulk_decisions": par.bulk_decisions_view_fqn(manifest_catalog, manifest_schema),
         "external_reader_readiness": cm.external_reader_readiness_view_fqn(
             manifest_catalog, manifest_schema),
         "action_queue_open": ax.action_queue_open_view_fqn(manifest_catalog, manifest_schema),

@@ -35,11 +35,10 @@ def test_cockpit_resolves_and_launches_08c_for_optimize():
     assert '_launch("08c_enable_optimization", {' in src
     assert '"enable_po_on_convert": "true",' in src
     assert '"confirm_execute": str(CONFIRM_EXECUTE).lower(),' in src
-    # a target_schema override pins the FOCUSED scope's own wave (its by-scope row); without a
-    # scoped row (fallback) the override still suppresses the estate recommendation's wave pin
-    assert "_pinned = (FOCUS_ROW or not TARGET_SCHEMA_OVERRIDE) and" in src
-    # the optimize branch sits before the navigate-only fallbacks
-    assert src.index("elif kind == cd.STEP_OPTIMIZE:") < src.index("elif kind == cd.STEP_ACTIONS:")
+    # Both estate and focused finish steps must use an exact pin without a selector fallback.
+    for job in ("08_reshare", "08b_enable_compat", "08c_enable_optimization"):
+        params = src.split(f'_launch("{job}", {{', 1)[1].split("})", 1)[0]
+        assert "**_wave_pin" in params and "target_schema" not in params
 
 
 def test_bulk_cockpit_reconciles_read_views_before_the_joined_read():
@@ -61,10 +60,10 @@ def test_cockpit_launches_the_profiler_for_a_first_profile_row():
     with open(profiler_job, encoding="utf-8") as fh:
         assert ":: 00 profiler\"" in fh.read()
     assert '"00_profiler": ":: 00 profiler",' in src
-    i_first = src.index(
-        "if kind == cd.STEP_REPLAN and cd.row_needs_profile(NXT) and not _manifest_has_tables():")
+    i_first = src.index("if kind == cd.STEP_REPLAN and cd.row_needs_profile(NXT):")
     i_launch = src.index('_launch("00_profiler")')
     i_replan = src.index("elif kind == cd.STEP_REPLAN:")
     assert i_first < i_launch < i_replan
-    # A later profile filled the manifest: the stale row plans the waves instead.
-    assert src.index('_launch("02_wave_planner")', i_replan) > i_replan
+    # Never substitute planning on a stale first-profile row.
+    assert "_manifest_has_tables" not in src
+    assert src.index("_fresh_decision(NXT)") < src.index("w.jobs.run_now(")

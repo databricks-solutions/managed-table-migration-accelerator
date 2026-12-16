@@ -1,6 +1,7 @@
-import { createBrowserRouter, Navigate, RouterProvider } from 'react-router';
+import { createBrowserRouter, Navigate, RouterProvider, useLocation } from 'react-router';
 import { AppShell } from './components/AppShell';
 import { OverviewPage } from './pages/overview/OverviewPage';
+import { TablesPage } from './pages/tables/TablesPage';
 import { WorkstreamsPage } from './pages/workstreams/WorkstreamsPage';
 import { WorkstreamDetailPage } from './pages/workstreams/WorkstreamDetailPage';
 import { BlockedPage } from './pages/blocked/BlockedPage';
@@ -19,15 +20,19 @@ import { WavesConceptPage } from './pages/how/WavesConceptPage';
 import { DirectPathPage } from './pages/how/DirectPathPage';
 import { SettingsPage } from './pages/settings/SettingsPage';
 
-// All routes render inside AppShell (the sidebar + header chrome). `/` redirects to the
-// Overview. Paths mirror the v4 design's scaffold paths; the WorkstreamDetail route is
-// reached by drilling into a workstream, so it has no sidebar entry.
+function MigrationRedirect() {
+  const { search, hash } = useLocation();
+  return <Navigate to={{ pathname: '/overview', search, hash }} replace />;
+}
+
+// Keep the existing paths (including expert, support and detail links) under one persistent shell.
 const router = createBrowserRouter([
   {
     element: <AppShell />,
     children: [
-      { index: true, element: <Navigate to="/overview" replace /> },
+      { index: true, element: <MigrationRedirect /> },
       { path: 'overview', element: <OverviewPage /> },
+      { path: 'tables', element: <TablesPage /> },
       { path: 'workstreams', element: <WorkstreamsPage /> },
       { path: 'workstreams/:workstream', element: <WorkstreamDetailPage /> },
       { path: 'blocked', element: <BlockedPage /> },
@@ -45,7 +50,7 @@ const router = createBrowserRouter([
       { path: 'how-it-works/waves', element: <WavesConceptPage /> },
       { path: 'how-it-works/direct', element: <DirectPathPage /> },
       { path: 'settings', element: <SettingsPage /> },
-      { path: '*', element: <Navigate to="/overview" replace /> },
+      { path: '*', element: <MigrationRedirect /> },
     ],
   },
 ]);

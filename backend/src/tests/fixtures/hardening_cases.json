@@ -1,0 +1,227 @@
+[
+  {
+    "id": "C01",
+    "inputs": {
+      "seen": {"full_name": "c.s.t", "state": "DRY_RUN_OK", "state_revision": 3, "operation_id": null},
+      "later": [
+        {"full_name": "c.s.t", "state": "CONVERTING", "state_revision": 4, "operation_id": "convert:other"},
+        {"full_name": "c.s.t", "state": "DRY_RUN_OK", "state_revision": 5, "operation_id": null}
+      ]
+    },
+    "decision": "REFUSED",
+    "reason": "stale_lifecycle_snapshot",
+    "allowed_effects": ["audit_refusal"],
+    "forbidden_effects": ["manifest_update", "replace_results", "convert"],
+    "recovery": "refresh_and_review"
+  },
+  {
+    "id": "C02",
+    "inputs": {
+      "seen": {"full_name": "c.s.t", "state": "DRY_RUN_OK", "state_revision": null, "operation_id": null},
+      "sibling": {"full_name": "c.s.u", "state": "DRY_RUN_OK", "state_revision": 1, "operation_id": null}
+    },
+    "decision": "REFUSED",
+    "reason": "incomplete_lifecycle_claim",
+    "allowed_effects": ["audit_refusal", "release_unused_own_claims"],
+    "forbidden_effects": ["convert", "release_other_claims"],
+    "recovery": "inspect_owner"
+  },
+  {
+    "id": "E01",
+    "inputs": {"reads_ok": false, "sources": [], "ledger": [], "source": "04_convert"},
+    "decision": "UNKNOWN",
+    "reason": "required_evidence_unavailable",
+    "allowed_effects": ["audit_refusal"],
+    "forbidden_effects": ["claim", "convert", "report_zero_gaps"],
+    "recovery": "repair_read_and_refresh_discovery"
+  },
+  {
+    "id": "E02",
+    "inputs": {
+      "window_minutes": 120,
+      "newer_commits": 50,
+      "operation": "VACUUM END",
+      "clouds": ["aws_s3", "azure_adls"]
+    },
+    "decision": "REFUSED",
+    "reason": "recent_vacuum_activity",
+    "allowed_effects": ["audit_refusal", "record_blocker"],
+    "forbidden_effects": ["convert", "change_logging_policy"],
+    "recovery": "coordinate_maintenance_and_verify_window"
+  },
+  {
+    "id": "E02_WINDOW",
+    "inputs": {
+      "window_minutes": 120,
+      "history": "NO_RECORDED_ACTIVITY",
+      "client_logging": "UNVERIFIED",
+      "operator_confirmed": true,
+      "maintenance_verified": true
+    },
+    "decision": "ALLOW_WINDOW_ONLY",
+    "reason": "covered_history_pause_and_operator_confirmation",
+    "allowed_effects": ["audit_window", "continue_checked_dispatch"],
+    "forbidden_effects": ["infer_client_logging", "auto_confirm", "authorize_cleanup"],
+    "recovery": "recheck_before_dispatch"
+  },
+  {
+    "id": "W01",
+    "inputs": {"launch": {"continuous": "UNPAUSED"}, "runs": [11, 12]},
+    "decision": "REFUSED",
+    "reason": "active_workload",
+    "allowed_effects": ["preview_freeze"],
+    "forbidden_effects": ["convert", "mark_frozen"],
+    "recovery": "verify_triggers_and_all_runs"
+  },
+  {
+    "id": "W02",
+    "inputs": {"status": "FREEZE_PENDING", "dry_run": false},
+    "decision": "PENDING",
+    "reason": "freeze_verification_pending",
+    "allowed_effects": ["inspect_original_worker", "verify_suspension"],
+    "forbidden_effects": ["repeat_effect", "convert", "overwrite_original"],
+    "recovery": "verify_after_worker_termination"
+  },
+  {
+    "id": "W03",
+    "inputs": {
+      "schemas": ["a", "b"],
+      "ledger": {
+        "op_kind": "DISABLE_PO", "catalog": "c", "schema": "a", "scope": "SCHEMA",
+        "target_id": null, "target_kind": "NONE", "status": "FROZEN", "dry_run": false,
+        "resource_key": "[\"PO\",\"c\",\"a\"]", "operation_id": "freeze:one", "ledger_key": "DISABLE_PO|c.a|-"
+      },
+      "missing": ["c.b.t"]
+    },
+    "decision": "REFUSED",
+    "reason": "missing_schema_pause",
+    "allowed_effects": ["report_gap"],
+    "forbidden_effects": ["convert", "reuse_sibling_pause"],
+    "recovery": "review_missing_schema"
+  },
+  {
+    "id": "W04",
+    "inputs": {
+      "waves": [
+        {"plan_run_id": "p", "wave_id": "w1", "bucket": "normal", "catalog": "c", "schema": "a", "full_name": "c.a.t"},
+        {"plan_run_id": "p", "wave_id": "w2", "bucket": "normal", "catalog": "c", "schema": "b", "full_name": "c.b.t"}
+      ],
+      "compaction": [{"actor_kind": "JOB", "actor_id": "42", "full_name": "c.a.t"}],
+      "writers": [{"writer_class": "SCHEDULED_JOB", "entity_type": "JOB", "entity_id": "42",
+                   "actor_workspace_id": "11", "full_name": "c.b.t"}]
+    },
+    "decision": "SERIAL",
+    "reason": "shared_job:42",
+    "allowed_effects": ["separate_batches"],
+    "forbidden_effects": ["parallel_dispatch", "retire_shared_writer"],
+    "recovery": "restore_before_next_wave"
+  },
+  {
+    "id": "S01",
+    "inputs": {"plan_run_id": "p", "wave_id": "w", "replacement_plan": "next", "replacement_bucket": "streaming"},
+    "decision": "REFUSED",
+    "reason": "reviewed_plan_changed",
+    "allowed_effects": ["record_refusal"],
+    "forbidden_effects": ["publish_wave_targets", "claim", "convert"],
+    "recovery": "review_current_plan"
+  },
+  {
+    "id": "S02",
+    "inputs": {"plan_run_id": "p", "wave_id": "w", "original": "c.s.t", "replacement": "c.s.u"},
+    "decision": "REFUSED",
+    "reason": "reviewed_membership_changed",
+    "allowed_effects": ["record_refusal"],
+    "forbidden_effects": ["convert", "fallback_to_unreviewed"],
+    "recovery": "review_current_membership"
+  },
+  {
+    "id": "R01",
+    "inputs": {"owner": "convert:1", "live": "MANAGED"},
+    "decision": "RECONCILE_CONVERT",
+    "reason": "verified_success_before_interruption",
+    "allowed_effects": ["observe", "publish_original_cycle"],
+    "forbidden_effects": ["convert", "new_deadline"],
+    "recovery": "review_interrupted_operation"
+  },
+  {
+    "id": "R02",
+    "inputs": {"start": "2026-01-01T00:00:00Z", "end": "2026-01-01T00:00:03Z", "now": "2026-01-15T00:00:00Z"},
+    "decision": "HOLD",
+    "reason": "at_deadline",
+    "allowed_effects": ["inspect"],
+    "forbidden_effects": ["rollback", "cleanup"],
+    "recovery": "recheck_after_cleanup_deadline"
+  },
+  {
+    "id": "R03",
+    "inputs": {"plan_run_id": "plan-a", "wave_id": "w", "current_cycle": "b"},
+    "decision": "SUPERSEDED",
+    "reason": "different_current_cycle",
+    "allowed_effects": ["preview"],
+    "forbidden_effects": ["rollback"],
+    "recovery": "review_current_cycle"
+  },
+  {
+    "id": "R04",
+    "inputs": {"owner": "rollback:1", "live": "EXTERNAL"},
+    "decision": "FINISH_ROLLBACK",
+    "reason": "observed_external_after_intent",
+    "allowed_effects": ["observe", "verify_restore"],
+    "forbidden_effects": ["rollback", "invent_success"],
+    "recovery": "review_interrupted_operation"
+  },
+  {
+    "id": "O01",
+    "inputs": {"results": ["SUCCEEDED", "REFUSED"]},
+    "decision": "PARTIAL",
+    "reason": "mixed_conversion",
+    "allowed_effects": ["inspect_results"],
+    "forbidden_effects": ["retry_all", "report_finished"],
+    "recovery": "review_refusals_and_recheck_current_cycle"
+  },
+  {
+    "id": "O02",
+    "inputs": {"rows": [100, 99], "restarts": [false]},
+    "decision": "FAILED",
+    "reason": "rowcount_mismatch",
+    "allowed_effects": ["retain_converted", "inspect_checks"],
+    "forbidden_effects": ["report_validated", "infer_restart"],
+    "recovery": "investigate_rowcount_and_verify_restart_separately"
+  },
+  {
+    "id": "D01",
+    "inputs": {"bucket": "streaming", "wave_state": "IN_PROGRESS", "converting": 1},
+    "decision": "REVIEW",
+    "reason": "RECOVERY",
+    "allowed_effects": ["inspect"],
+    "forbidden_effects": ["resume", "convert", "report_finished"],
+    "recovery": "review_interrupted_operation"
+  },
+  {
+    "id": "D02",
+    "inputs": {"bucket": "normal", "wave_state": "BLOCKED", "total_tables": 3000, "validated": 2999, "blocked": 1},
+    "decision": "REVIEW",
+    "reason": "BLOCKED",
+    "allowed_effects": ["report_blockers"],
+    "forbidden_effects": ["report_finished", "convert"],
+    "recovery": "resolve_blockers_and_reassess"
+  },
+  {
+    "id": "D03",
+    "inputs": {"bucket": "normal", "wave_state": "DONE", "validated": 1, "held": 4},
+    "decision": "REVIEW",
+    "reason": "HELD",
+    "allowed_effects": ["report_plan_finished", "report_held_tables"],
+    "forbidden_effects": ["report_finished", "replan"],
+    "recovery": "review_held_tables"
+  },
+  {
+    "id": "D04",
+    "inputs": {"bucket": "normal", "wave_state": "ROLLED_BACK", "rolled_back": 1},
+    "decision": "REVIEW",
+    "reason": "ROLLED_BACK",
+    "allowed_effects": ["inspect"],
+    "forbidden_effects": ["resume", "convert", "report_finished"],
+    "recovery": "review_and_reassess"
+  }
+]

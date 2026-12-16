@@ -16,14 +16,61 @@ export interface RunInfo {
   job_parameters?: JobParam[];
 }
 
-/** One job's settings, as the permissions and grants views read them (snake_case keys). */
+/** Only the resolved receipt pins, never arbitrary task parameters. Keep int64 task IDs as strings. */
+export interface ReceiptRun extends RunInfo {
+  job_id?: number;
+  job_run_id?: number;
+  partial?: boolean;
+  repairs?: { type?: string; task_run_ids?: string[] }[];
+  tasks?: {
+    task_key?: string;
+    task_run_id?: string;
+    kind?: string;
+    worker_task?: string;
+    worker_key?: string;
+    depends_on?: (string | undefined)[];
+    run_if?: string;
+    result_state?: string;
+    receipt?: {
+      workspace_id?: string;
+      job_id?: string;
+      job_run_id?: string;
+      repair_count?: string;
+      stage?: string;
+      task_key?: string;
+      task_run_id?: string;
+      execution_count?: string;
+    };
+  }[];
+}
+
+/** Only the task wiring needed to identify notebooks and verify a reviewed conversion. */
+export interface JobTaskInfo {
+  task_key?: string;
+  depends_on?: { task_key?: string; outcome?: string }[];
+  run_if?: string;
+  disabled?: boolean;
+  max_retries?: number;
+  retry_on_timeout?: boolean;
+  disable_auto_optimization?: boolean;
+  notebook_task?: { notebook_path?: string; base_parameters?: Record<string, string> };
+  for_each_task?: { inputs?: string; concurrency?: number; task?: JobTaskInfo };
+  /** Keep evidence of overrides without retaining their contents. */
+  run_job_task?: { job_id?: number; has_overrides?: true };
+}
+
+/** One job's settings. Pagination markers must survive projection: a partial graph is not proof. */
 export interface JobInfo {
+  job_id?: number;
+  has_more?: boolean;
+  next_page_token?: string;
   run_as_user_name?: string;
   creator_user_name?: string;
-  /** `run_as` ({ user_name | service_principal_name }) and `tasks[].notebook_task.notebook_path`. */
   settings?: {
     run_as?: Record<string, unknown>;
-    tasks?: { notebook_task?: { notebook_path?: string } }[];
+    tags?: Record<string, string>;
+    parameters?: { name?: string; default?: string }[];
+    tasks?: JobTaskInfo[];
   };
 }
 
@@ -64,6 +111,8 @@ export interface StatementOutcome {
   errorMessage: string | null;
   columns: string[];
   rows: (string | null)[][];
+  /** On success, true if the inline rows are partial or completeness cannot be verified. */
+  truncated?: boolean;
 }
 
 export interface CurrentUser {
@@ -78,7 +127,7 @@ export interface WorkspaceApi {
   /** Completed runs of a job, newest first, fetched `pageSize` at a time. */
   completedRuns(jobId: number, pageSize: number): AsyncIterable<RunInfo>;
   runNow(req: RunNowRequest): Promise<{ run_id?: number }>;
-  getRun(runId: number): Promise<{ run_page_url?: string }>;
+  getRun(runId: number, options?: { receipts: true }): Promise<ReceiptRun>;
   getJob(jobId: number): Promise<JobInfo>;
   /** A job's access-control list (`GET /api/2.0/permissions/jobs/{id}`). */
   jobAcl(jobId: string): Promise<AclEntry[]>;

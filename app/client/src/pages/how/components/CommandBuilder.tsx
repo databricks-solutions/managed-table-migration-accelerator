@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useState, type Dispatch, type SetStateAction } from 'react';
 import { AlertTriangle, TriangleAlert } from 'lucide-react';
 import { cn } from '@databricks/appkit-ui/react';
 import {
@@ -16,28 +16,16 @@ import {
   type StageField,
 } from '../directPath.pure';
 import { CommandBlock } from './CommandBlock';
+import { ReviewLinks } from './ReviewLinks';
+import { HOW_HELP, HOW_LABELS } from '../howCopy';
 
-/**
- * CommandBuilder — the module centerpiece. Pick a stage + fill its selectors/gates and it
- * assembles the exact `databricks bundle run …` command, live-validated against the jobs.md
- * selector rules (via the pure `buildCommand`). It teaches the command; it never runs it.
- */
+/** Static examples only. Reviewed operations have links instead of inputs or copy buttons. */
 export function CommandBuilder() {
-  const [state, setState] = useState<BuilderState>(() => ({
-    bundleKey: 'job_04_convert',
-    target: 'dev',
-    profile: '',
-    params: { target_schema: 'main.sales', confirm_compaction_paused: 'true' },
-  }));
+  const [state, setState] = useState<BuilderState>(PRESETS[0].state);
 
-  const stage = getStage(state.bundleKey) as Stage;
-  const { command, issues } = buildCommand(state);
-  const errors = issues.filter((i) => i.level === 'error');
-  const warnings = issues.filter((i) => i.level === 'warning');
-
+  const stage = getStage(state.bundleKey);
+  if (!stage) return null;
   const selectStage = (bundleKey: string) => setState(defaultState(bundleKey));
-  const setParam = (key: string, value: string) =>
-    setState((s) => ({ ...s, params: { ...s.params, [key]: value } }));
 
   return (
     <div className="flex flex-col gap-4">
@@ -97,17 +85,35 @@ export function CommandBuilder() {
       <div className="rounded-lg border border-border bg-card p-3">
         <div className="flex flex-wrap items-center gap-2">
           <code className="font-mono text-[12px] font-semibold text-foreground">{stage.bundleKey}</code>
-          {stage.mutates ? (
-            <span className="rounded-full bg-[var(--brand)]/10 px-2 py-0.5 text-[10px] font-semibold text-[var(--brand)]">Mutates</span>
-          ) : (
-            <span className="rounded-full bg-muted px-2 py-0.5 text-[10px] font-semibold text-muted-foreground">Read-only</span>
-          )}
+          <span className="rounded-full bg-muted px-2 py-0.5 text-[10px] font-semibold text-muted-foreground">
+            {stage.review ? HOW_LABELS.review : stage.mutates ? HOW_LABELS.preview : HOW_LABELS.example}
+          </span>
           {stage.runtime ? <span className="text-[10px] text-muted-foreground">{stage.runtime}</span> : null}
         </div>
         <p className="mt-1 text-[12px] text-muted-foreground">{stage.purpose}</p>
         {stage.note ? <p className="mt-1 text-[11px] text-[var(--info-foreground)]">{stage.note}</p> : null}
       </div>
 
+      {stage.review ? (
+        <ReviewLinks review={stage.review} />
+      ) : (
+        <PreparationExample stage={stage} state={state} setState={setState} />
+      )}
+    </div>
+  );
+}
+
+function PreparationExample({ stage, state, setState }: {
+  stage: Stage;
+  state: BuilderState;
+  setState: Dispatch<SetStateAction<BuilderState>>;
+}) {
+  const { command, issues } = buildCommand(state);
+  const setParam = (key: string, value: string) =>
+    setState((s) => ({ ...s, params: { ...s.params, [key]: value } }));
+
+  return (
+    <>
       {/* Target + profile */}
       <div className="flex flex-wrap items-end gap-4">
         <div className="flex items-center gap-2">
@@ -148,28 +154,25 @@ export function CommandBuilder() {
             <Field key={f.key} field={f} value={state.params[f.key] ?? ''} onChange={(v) => setParam(f.key, v)} />
           ))}
         </div>
-      ) : (
-        <p className="text-[11px] text-muted-foreground">No run-now parameters — this stage takes none.</p>
-      )}
+      ) : null}
 
       {/* Output */}
       <div className="flex flex-col gap-2">
-        <span className="text-[9px] font-semibold uppercase tracking-[0.12em] text-muted-foreground">Command</span>
-        <CommandBlock command={command} />
+        {command && (
+          <>
+            <p className="text-[11px] text-muted-foreground">{HOW_HELP.example}</p>
+            <CommandBlock key={command} command={command} />
+          </>
+        )}
         {issues.length > 0 ? (
           <ul className="flex flex-col gap-1.5">
-            {errors.map((i) => (
-              <IssueRow key={i.message} issue={i} />
-            ))}
-            {warnings.map((i) => (
+            {issues.map((i) => (
               <IssueRow key={i.message} issue={i} />
             ))}
           </ul>
-        ) : (
-          <p className="text-[11px] text-[var(--success-foreground)]">Valid — ready to run in a terminal with the Databricks CLI.</p>
-        )}
+        ) : null}
       </div>
-    </div>
+    </>
   );
 }
 
@@ -212,7 +215,7 @@ function Field({ field, value, onChange }: { field: StageField; value: string; o
         >
           {(field.options ?? []).map((o) => (
             <option key={o} value={o}>
-              {o === '' ? '(none)' : o}
+              {o === '' ? HOW_LABELS.defaultOption : o}
             </option>
           ))}
         </select>
@@ -225,7 +228,7 @@ function Field({ field, value, onChange }: { field: StageField; value: string; o
           className="rounded-md border border-border bg-background px-2.5 py-1.5 text-[12px] text-foreground placeholder:text-muted-foreground/60"
         />
       )}
-      {field.help && field.kind !== 'enum' ? <span className="text-[10px] text-muted-foreground">{field.help}</span> : null}
+      {field.help ? <span className="text-[10px] text-muted-foreground">{field.help}</span> : null}
     </label>
   );
 }

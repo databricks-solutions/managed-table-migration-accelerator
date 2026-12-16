@@ -68,7 +68,7 @@ export function SchemaPicker({
           role="combobox"
           aria-expanded={open}
           disabled={disabled}
-          className="w-full justify-between font-normal"
+          className="h-auto min-h-9 w-full justify-between text-left font-normal whitespace-normal [overflow-wrap:anywhere]"
         >
           <span className={selected ? undefined : 'text-muted-foreground'}>
             {selected ? selected.label : value || shownPlaceholder}
@@ -76,8 +76,8 @@ export function SchemaPicker({
           <ChevronsUpDown className="ml-2 size-4 shrink-0 opacity-50" />
         </Button>
       </PopoverTrigger>
-      <PopoverContent className="w-[--radix-popover-trigger-width] p-0" align="start">
-        <Command>
+      <PopoverContent aria-label="Choose a schema" className="w-[min(32rem,90vw)] p-0" align="start">
+        <Command label="Search by schema, catalog, pilot">
           <CommandInput placeholder="Search by schema, catalog, pilot…" />
           <CommandList>
             <CommandEmpty>No matching schema.</CommandEmpty>
@@ -95,19 +95,19 @@ export function SchemaPicker({
                   className={`mr-2 size-4 shrink-0 ${o.value === value ? 'opacity-100' : 'opacity-0'}`}
                 />
                 <div className="flex min-w-0 flex-1 flex-col">
-                  <div className="flex items-center gap-2">
-                    <span className="truncate text-sm">{o.label}</span>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-sm [overflow-wrap:anywhere]">{o.label}</span>
                     {o.spansManySchemas ? (
                       <Badge variant="outline" className="shrink-0 text-[10px]">
                         {o.schemaCount} schemas
                       </Badge>
                     ) : null}
-                    <span className="shrink-0 text-[10px] tabular-nums text-muted-foreground">
-                      {o.waveCount} wave{o.waveCount === 1 ? '' : 's'} · {o.tableCount} table
-                      {o.tableCount === 1 ? '' : 's'}
+                    <span className="text-xs tabular-nums text-muted-foreground">
+                      {o.waveCount} wave{o.waveCount === 1 ? '' : 's'} ·{' '}
+                      {o.tableCount === null ? 'Table count unknown' : `${o.tableCount} table${o.tableCount === 1 ? '' : 's'}`}
                     </span>
                   </div>
-                  <span className="truncate font-mono text-[10px] text-muted-foreground">
+                  <span className="font-mono text-xs text-muted-foreground [overflow-wrap:anywhere]">
                     {o.value}
                   </span>
                 </div>

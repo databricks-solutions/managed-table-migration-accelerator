@@ -53,10 +53,10 @@ Every ping carries the product token `uc-ext2managed/<version>` (the SDK adds it
 
 | Key | Source vocabulary |
 |---|---|
-| `e2m.blk.<token>` | Blocker tokens: `locations.DRY_RUN_OWNED_BLOCKERS`, the `BLOCKER_*` constants in `eligibility` / `external_writes` / `reconcile` / `path_access` / `convert`, the literal recency blockers (`recent_vacuum_activity`, `recent_compaction_activity`, `recent_write_activity`, `non_delta_format`) and the failure markers (`VERIFICATION_FAILED`, `ROLLBACK_FAILED`, …) |
+| `e2m.blk.<token>` | Blocker tokens: `locations.DRY_RUN_OWNED_BLOCKERS`, the `BLOCKER_*` constants in `eligibility` / `external_writes` / `reconcile` / `path_access`, `convert.CONVERT_EVIDENCE_BLOCKERS` (including observed activity and unavailable evidence as distinct tokens), `non_delta_format` and the failure markers (`VERIFICATION_FAILED`, `ROLLBACK_FAILED`, …) |
 | `e2m.err.<CLASS>` | The **structured** Databricks error class of a failed convert (`getCondition()` / `getErrorClass()` / `error_code`, e.g. `DELTA_ALTER_TABLE_SET_MANAGED_FAILED.FILE_VALIDATION_FAILED`) or `classify_convert_error`'s class. Never parsed from, and never accompanied by, the message. |
 | `e2m.chk.<n>.<FAIL\|WARN>` | Dry-run check number and status |
-| `e2m.gate.<kind>` | The convert gate that refused: `gate_eval.ALL_GATE_KINDS` plus `RUNTIME`, `PLAN_DRIFT`, `STREAMING_LEAK`, `PRE_CONVERT_ACTIONS`, `MAX_TABLES`, `OWNING_WORKSPACE`, `STREAMING_PLAN_UNAVAILABLE` |
+| `e2m.gate.<kind>` | The convert gate that refused: `gate_eval.ALL_GATE_KINDS` plus `RUNTIME`, `PLAN_DRIFT`, `STREAMING_LEAK`, `PRE_CONVERT_ACTIONS`, `MAX_TABLES`, `OWNING_WORKSPACE`, `STREAMING_PLAN_UNAVAILABLE`, `VACUUM_WINDOW`. The last records a refusal, never the operator's identity or attestation. |
 | `e2m.op.<kind>` | Failed freeze / restore op kinds (`executor.OP_*`, `RESTORE_*`) |
 | `e2m.exc` | The Python exception class name when a stage dies before reporting (e.g. `RuntimeError`) |
 | `e2m.rdr.<state>` · `e2m.wsv.<verdict>` · `e2m.auth.<status>` | External-reader readiness · writer-schedule verdict · convert-permission verdict |
@@ -83,6 +83,13 @@ identified by the control plane that receives the call, so the toolkit never sen
 
 ## Guarantees
 
+- **Not operation evidence.** Usage outcomes are coarse, best-effort signals,
+  independent of [Jobs outcome checks](../contracts/jobs.md#operation-outcomes).
+  Disabling telemetry never disables `operation_receipts`, audit, verification
+  or the read-only `check_outcome` leaf. The checker adds no telemetry stage.
+  Never send receipt IDs, attempt bindings, target sets, digests, check details,
+  restart evidence or recommendation snapshots. A ping cannot certify a
+  complete fan-out, a validated table or a restarted workload.
 - **Never changes a stage.** Every edge is best-effort and never raises; the notebook-side
   aggregation goes through `tm.tally()` / `tm.size()`, which cannot raise either. A telemetry
   failure is logged as one line and swallowed; gates, verdicts and fail-loud raises are untouched.

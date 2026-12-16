@@ -12,23 +12,23 @@ const STEPS: { n: number; title: string; body: string; link?: { href: string; la
   {
     n: 1,
     title: 'Locate',
-    body: 'Run the source scan to find the exact file and line where each table is read or written by storage path.',
+    body: 'Scan accessible code for reads and writes by storage path. Check any gaps with the teams that own the workloads.',
   },
   {
     n: 2,
     title: 'Fix',
     body:
-      'Fix the code at these lines to use the table name (catalog.schema.table), then scan again. The app never edits code. ' +
-      `Can’t change it? Opt in to path-based redirect once every job on the path runs ${PATH_REDIRECT_READ_DBR}+ reads, ${PATH_REDIRECT_WRITE_DBR}+ writes, or serverless. ` +
-      'Redirect adds latency and keeps the old log live. Tools outside Databricks still break.',
+      'Use the table name (catalog.schema.table). The app never edits code. ' +
+      `Redirect requires explicit opt-in and verified Databricks consumers only: ${PATH_REDIRECT_READ_DBR}+ for reads, ${PATH_REDIRECT_WRITE_DBR}+ for writes, or confirmed serverless. ` +
+      'It adds latency and keeps the old log live. External or unknown consumers are not eligible.',
     link: { href: PATH_REDIRECT_DOC_URL, label: 'About path-based redirect' },
   },
   {
     n: 3,
     title: 'Verify',
     body:
-      'Re-run the scan. A table clears once the scan found the path before and no longer does. ' +
-      'Tools outside Databricks clear after 90 days with no path use.',
+      'Scan again. The scan must read every previously located source without finding the path. Zero matches alone do not prove a fix. ' +
+      'External tools cannot be verified this way. Check for path use throughout the 90-day lineage window.',
   },
 ];
 

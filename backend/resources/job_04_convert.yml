@@ -1,11 +1,11 @@
 # Stage 04 — Convert: SET MANAGED, one WAVE at a time, plan-pinned + no partial waves.
 #
 # The `select_waves` task resolves the selector (target_schema / wave_ids / bucket) into an
-# ordered list of {plan_run_id, wave_id} objects and publishes it as a task value. The
+# ordered list of {plan_run_id, wave_id, scope_digest} objects and publishes it as a task value. The
 # `convert_waves` for_each then runs 04_convert.py once PER WAVE (concurrency 1). A wave is
 # atomic: the converter accepts the whole remaining wave or fails before mutating anything.
 # There is NO implicit "convert all" — a selector is required. Serverless runtime satisfies
-# SET MANAGED (17.0+) / TRUNCATE UNIFORM HISTORY (17.2+); no DBR pin needed.
+# SET MANAGED / TRUNCATE UNIFORM HISTORY (DBR 17.3 LTS+); no DBR pin needed.
 resources:
   jobs:
     job_04_convert:
@@ -14,17 +14,26 @@ resources:
       tags:
         project: managed-migration
         stage: "04-convert"
+        mtm_review: scope-v1
       max_concurrent_runs: 1
       parameters:
         - name: target_schema
           default: ""
         - name: wave_ids
           default: ""
+        - name: expected_plan_run_id
+          default: ""
+        - name: expected_scope_digest
+          default: ""
+        - name: allow_unreviewed
+          default: "false"
         - name: bucket
           default: ""
         - name: include_streaming
           default: "false"
         - name: confirm_compaction_paused
+          default: "false"
+        - name: confirm_vacuum_window
           default: "false"
         - name: convert_max_tables_per_wave
           default: "300"
@@ -59,13 +68,26 @@ resources:
           default: ""
       tasks:
         - task_key: select_waves
+          max_retries: 0
+          disable_auto_optimization: true
           notebook_task:
             notebook_path: ../notebooks/04_select_waves.py
             base_parameters:
               manifest_catalog: ${var.manifest_catalog}
               manifest_schema: ${var.manifest_schema}
+              job_id: "{{job.id}}"
+              job_run_id: "{{job.run_id}}"
+              receipt_workspace_id: "{{workspace.id}}"
+              receipt_task_key: "{{task.name}}"
+              receipt_task_run_id: "{{task.run_id}}"
+              receipt_execution_count: "{{task.execution_count}}"
+              receipt_repair_count: "{{job.repair_count}}"
+              receipt_stage: convert
               target_schema: "{{job.parameters.target_schema}}"
               wave_ids: "{{job.parameters.wave_ids}}"
+              expected_plan_run_id: "{{job.parameters.expected_plan_run_id}}"
+              expected_scope_digest: "{{job.parameters.expected_scope_digest}}"
+              allow_unreviewed: "{{job.parameters.allow_unreviewed}}"
               bucket: "{{job.parameters.bucket}}"
               include_streaming: "{{job.parameters.include_streaming}}"
               operator: "{{job.parameters.operator}}"
@@ -90,10 +112,23 @@ resources:
                   manifest_catalog: ${var.manifest_catalog}
                   job_id: "{{job.id}}"
                   job_run_id: "{{job.run_id}}"
+                  receipt_workspace_id: "{{workspace.id}}"
+                  receipt_task_key: "{{task.name}}"
+                  receipt_task_run_id: "{{task.run_id}}"
+                  receipt_execution_count: "{{task.execution_count}}"
+                  receipt_repair_count: "{{job.repair_count}}"
+                  receipt_stage: convert
                   manifest_schema: ${var.manifest_schema}
-                  plan_run_id: "{{input.plan_run_id}}"
-                  wave_id: "{{input.wave_id}}"
+                  wave_ids: "{{job.parameters.wave_ids}}"
+                  expected_plan_run_id: "{{job.parameters.expected_plan_run_id}}"
+                  expected_scope_digest: "{{job.parameters.expected_scope_digest}}"
+                  allow_unreviewed: "{{job.parameters.allow_unreviewed}}"
+                  # Task-only pins: a legacy worker must never receive its old wave_id.
+                  selected_plan_run_id: "{{input.plan_run_id}}"
+                  selected_wave_id: "{{input.wave_id}}"
+                  selected_scope_digest: "{{input.scope_digest}}"
                   confirm_compaction_paused: "{{job.parameters.confirm_compaction_paused}}"
+                  confirm_vacuum_window: "{{job.parameters.confirm_vacuum_window}}"
                   max_tables: "{{job.parameters.convert_max_tables_per_wave}}"
                   recent_optimize_minutes: "{{job.parameters.recent_optimize_minutes}}"
                   require_pre_convert_actions_cleared: "{{job.parameters.require_pre_convert_actions_cleared}}"
@@ -121,3 +156,29 @@ resources:
           run_if: ALL_DONE
           run_job_task:
             job_id: ${resources.jobs.job_08_conductor.id}
+        # A successful refresh cannot turn a failed selector or partial conversion green.
+        - task_key: check_outcome
+          depends_on:
+            - task_key: select_waves
+            - task_key: convert_waves
+            - task_key: recompute_next_step
+          run_if: ALL_DONE
+          max_retries: 0
+          disable_auto_optimization: true
+          notebook_task:
+            notebook_path: ../notebooks/check_outcome.py
+            base_parameters:
+              worker_task: convert_waves
+              selector_result: "{{tasks.select_waves.result_state}}"
+              worker_result: "{{tasks.convert_waves.result_state}}"
+              conductor_result: "{{tasks.recompute_next_step.result_state}}"
+              manifest_catalog: ${var.manifest_catalog}
+              manifest_schema: ${var.manifest_schema}
+              job_id: "{{job.id}}"
+              job_run_id: "{{job.run_id}}"
+              receipt_workspace_id: "{{workspace.id}}"
+              receipt_task_key: "{{task.name}}"
+              receipt_task_run_id: "{{task.run_id}}"
+              receipt_execution_count: "{{task.execution_count}}"
+              receipt_repair_count: "{{job.repair_count}}"
+              receipt_stage: convert

@@ -67,9 +67,49 @@ describe('directGuides — grounded in the tooling', () => {
     expect(positions).toEqual(sorted);
   });
 
-  it('full-run guide gates the convert on the compaction flag and keeps streaming isolated', () => {
+  it('only offers copyable briefing, assessment and preparation examples', () => {
+    const examples = GUIDES.flatMap((g) => g.steps.flatMap((s) => s.code ?? []));
+    expect(examples).toContain('action=show');
+    for (const code of examples) {
+      expect(code).toMatch(/^(action=show\b|databricks bundle run job_(00_profiler|01_source_scan|02_wave_planner|03_dry_run|03b_compaction_scan|08_conductor|10_campaign)\b)/);
+      expect(code).not.toMatch(/confirm_\w+=true|action=advance|job_(04|06|07|11)_/);
+    }
+    expect(examples.find((code) => code.includes('job_03_dry_run'))).toMatch(/catalog_filter=.+,schema_filter=/);
+    expect(examples.find((code) => code.includes('job_01_source_scan'))).toContain('scan_source=true');
+  });
+
+  it('pairs each cockpit review with its exact scope and avoids guessing an action', () => {
+    const text = textOf('cockpit');
+    for (const item of ['expected_plan_run_id', 'expected_scope_digest', 'expected_batch_digest',
+      'confirm_vacuum_window', 'action=show', 'manual=rollback', 'manual=cleanup']) expect(text).toContain(item);
+    expect(text).not.toMatch(/advance runs job_08_conductor|approve.*resume/i);
+  });
+
+  it('teaches both independent confirmations, explicit streaming and verification', () => {
     const text = textOf('notebooks');
-    expect(text).toContain('confirm_compaction_paused=true');
-    expect(text).toContain('bucket=streaming');
+    for (const item of ['17.3 LTS', 'compaction', 'VACUUM', 'all clients', '120 minutes',
+      'isolated streaming', 'checkpoint', 'full refresh', 'schedule', 'Predictive Optimization']) {
+      expect(text).toContain(item);
+    }
+    expect(JSON.stringify(GUIDES)).not.toMatch(/confirm_\w+=true|bucket=streaming|17\.[02]\+|resumable|already on after/i);
+  });
+
+  it('separates historical rollback, interrupted operation handoff and irreversible cleanup', () => {
+    const text = textOf('notebooks');
+    for (const item of ['historical', 'plan_run_id', 'wave_id', 'full_name', 'reason', 'digest',
+      'recover_operation_id', 'original worker', 'before', 'after', '336 hours', 'UTC', 'irreversible']) {
+      expect(text).toContain(item);
+    }
+  });
+
+  it('distinguishes the historical digest from an interrupted operation and one-table cleanup', () => {
+    const review = (name: string) => getGuide('notebooks')?.steps.find(s => s.review === name)?.body ?? '';
+    expect(review('rollback')).toMatch(/expected_recovery_digest/);
+    expect(review('rollback')).toMatch(/historical plan_run_id and wave_id/);
+    expect(review('recovery')).toMatch(/Jobs.*full_name.*recover_operation_id.*no digest/);
+    expect(review('recovery')).toMatch(/same table and operation/i);
+    expect(review('recovery')).toMatch(/original window/);
+    expect(review('cleanup')).toMatch(/no cycle digest/i);
+    expect(textOf('notebooks')).toContain('cycle-v1');
   });
 });

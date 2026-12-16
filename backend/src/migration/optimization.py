@@ -424,21 +424,26 @@ def compensation_statement(name: str, pre_layout: Optional[dict]) -> "Optional[s
     Prior manual keys -> ``CLUSTER BY (those keys)``; no keys and not auto -> ``CLUSTER BY NONE``;
     already auto or an unknown pre-state -> ``None`` (nothing safe to run).
     """
-    if not isinstance(pre_layout, dict) or pre_layout.get("cluster_by_auto") is True:
+    if not isinstance(pre_layout, dict) or pre_layout.get("cluster_by_auto") is not False:
         return None
     keys = pre_layout.get("clustering_columns")
     if keys:
         return build_cluster_by_columns_sql(name, keys)
-    if keys == [] and pre_layout.get("cluster_by_auto") in (False, None):
+    if keys == []:
         return f"ALTER TABLE {name} CLUSTER BY NONE;"
     return None
 
 
 def _error_class(err) -> str:
-    """The ``[ERROR_CLASS]`` a Databricks error message starts with, else the exception type."""
-    import re
-    m = re.search(r"\[([A-Z][A-Z0-9_.]+)\]", str(err))
-    return m.group(1) if m else type(err).__name__
+    """Only typed Spark rejection evidence can authorize a second SQL statement."""
+    try:
+        getter = getattr(err, "getCondition", None) or getattr(err, "getErrorClass", None)
+        condition = getter() if getter else None
+        if isinstance(condition, str) and condition:
+            return condition
+    except Exception:
+        pass
+    return type(err).__name__
 
 
 def execute_auto_liquid_op(op: dict, *, run_sql, read_layout) -> dict:
@@ -448,44 +453,64 @@ def execute_auto_liquid_op(op: dict, *, run_sql, read_layout) -> dict:
     the ZORDER pair: statement 1 rejected (e.g. a key without statistics, which leaves the table
     unchanged) -> fall back to plain ``CLUSTER BY AUTO``, recorded as ``hints_rejected``; statement
     2 failing after statement 1 -> undo with ``compensation_statement`` and report FAILED, with
-    ``compensated`` = whether the re-read layout matches the pre-state. Verified = live
-    ``clusterByAuto`` is true after the run.
+    ``compensated`` = whether the re-read layout matches the pre-state. Each statement,
+    including an undo, requires the exact layout we left behind. A transport error is
+    not a rejection and cannot authorize fallback or compensation.
     """
     res = {"op": op, "status": "CLUSTERED", "verified": False, "error": None, "evidence": None,
            "post_layout": None, "statements_run": [], "fallback": False, "compensated": None}
     statements = list(op.get("statements") or [])
     notes = []
-    try:
-        pre = json.loads(op["pre_layout"]) if op.get("pre_layout") else None
-    except Exception:  # noqa: BLE001
-        pre = None
+    pre = _recorded_state(op.get("pre_layout"))
     pair = op.get("reason") == "zorder_hints" and len(statements) == 2
+    expected = pre
+
+    def apply(statement):
+        try:
+            live = read_layout()
+        except Exception as exc:
+            # A failed probe is not a rejected ALTER. It grants no fallback.
+            raise FinalizeInspection(f"Layout precondition unavailable: {exc}") from exc
+        if not layout_matches(expected, live):
+            raise FinalizeInspection("Unknown or changed live layout before clustering statement")
+        run_sql(statement)
+        res["statements_run"].append(statement)
+
     try:
+        if not _known_layout(pre) or pre["cluster_by_auto"] is not False:
+            raise FinalizeInspection("Incomplete live pre-layout; no clustering change authorized")
+        name = op["full_name"]
+        if (not statements or op["reason"] not in ("clean", "manual_keys_to_auto", "zorder_no_valid_hints", "zorder_hints")
+                or statements != auto_liquid_statements(name, op["reason"], op.get("hints"))
+                or "\n".join(statements) != op.get("statement")):
+            raise FinalizeInspection("Clustering statement differs from intent")
         if pair:
+            if pre["clustering_columns"] or not _known_layout(dict(pre, clustering_columns=op["hints"])):
+                raise FinalizeInspection("Hints require a clean prior layout and valid starting keys")
             try:
-                run_sql(statements[0])
-                res["statements_run"].append(statements[0])
-            except Exception as e1:  # noqa: BLE001 — table unchanged; plain AUTO instead
+                apply(statements[0])
+                expected = dict(pre, clustering_columns=op["hints"])
+            except Exception as e1:  # noqa: BLE001
+                if _error_class(e1) != "DELTA_CLUSTERING_COLUMN_MISSING_STATS":
+                    raise
                 res["fallback"] = True
                 notes.append(f"hints_rejected={_error_class(e1)}")
             try:
-                run_sql(statements[1])
-                res["statements_run"].append(statements[1])
+                apply(statements[1])
             except Exception as e2:  # noqa: BLE001
-                if res["statements_run"]:  # the keys landed but AUTO did not: undo them
-                    undo = compensation_statement(op.get("full_name"), pre)
+                if res["statements_run"] and _error_class(e2) in (
+                        "PARSE_SYNTAX_ERROR", "PERMISSION_DENIED", "INSUFFICIENT_PERMISSIONS",
+                        "DELTA_CLUSTERING_COLUMN_MISSING_STATS"):
+                    undo = compensation_statement(name, pre)
                     res["compensated"] = False
                     if undo:
                         try:
-                            run_sql(undo)
-                            res["statements_run"].append(undo)
+                            apply(undo)
                         except Exception as e3:  # noqa: BLE001
                             notes.append(f"undo_failed={_error_class(e3)}")
-                raise e2
+                raise
         else:
-            for stmt in statements:
-                run_sql(stmt)
-                res["statements_run"].append(stmt)
+            apply(statements[0])
     except Exception as e:  # noqa: BLE001
         res["status"] = "FAILED"
         res["error"] = (str(e)[:380] + (" :: " + "; ".join(notes) if notes else ""))[:400]
@@ -493,14 +518,17 @@ def execute_auto_liquid_op(op: dict, *, run_sql, read_layout) -> dict:
         post = read_layout()
     except Exception:  # noqa: BLE001
         post = None
+    if not isinstance(post, dict):
+        post = None
     res["post_layout"] = post
     cba = (post or {}).get("cluster_by_auto")
     if res["status"] == "FAILED":
-        if res["compensated"] is False and post is not None and pre is not None:
-            res["compensated"] = (post.get("cluster_by_auto") is not True
-                                  and (post.get("clustering_columns") or []) == (pre.get("clustering_columns") or []))
+        if res["compensated"] is False:
+            res["compensated"] = layout_matches(pre, post)
         return res
-    res["verified"] = auto_liquid_verified(cba)
+    res["verified"] = layout_matches(dict(expected, cluster_by_auto=True), post)
+    if not res["verified"]:
+        res.update(status="FAILED", error="Unverified clustering readback; inspect the live layout")
     ev = f"cluster_by_auto={cba!r}"
     if pair:
         ev += f" clustering_columns={(post or {}).get('clustering_columns')!r}"
@@ -554,10 +582,12 @@ def effective_layout(manifest_row: dict, live: Optional[dict]):
     return out, source
 
 
-def layout_state_json(layout: dict, source: str) -> str:
+def layout_state_json(layout: dict, source: str, *, verified=None) -> str:
     """The layout as stable JSON (sorted keys) for the audit ``from_state`` / ``to_state``."""
     body = {f: (layout or {}).get(f) for f in LAYOUT_FIELDS}
     body["source"] = source
+    if verified is not None:
+        body["verified"] = verified is True
     return json.dumps(body, sort_keys=True)
 
 
@@ -579,12 +609,8 @@ def auto_liquid_verified(cluster_by_auto) -> bool:
 
 
 # --------------------------------------------------------------------------- #
-# Finalize reversal (RB-M2) — reverse 08c's one-way deltas on rollback, fail-closed.
-# A converted table returned to EXTERNAL is no longer PO-maintained, so 08c's
-# proactively-enabled PO / auto-liquid should be reversed to the captured pre-migration
-# state — but ONLY where the audit log proves 08c applied it, the live state still shows
-# it on, and (auto-liquid) the manifest pre-migration layout was clean. Metadata-only
-# statements (docs: DISABLE PREDICTIVE OPTIMIZATION / CLUSTER BY NONE never rewrite data).
+# Finalize reversal: a paired intent + positive readback proves a single 08c delta.
+# Never reconstruct ownership from timestamps, the manifest, or a free-text detail.
 # --------------------------------------------------------------------------- #
 
 REVERT = "REVERT"     # executable reversal op
@@ -593,6 +619,144 @@ RV_SKIP = "SKIP"      # no-op / not applicable
 
 REVERSE_PO = "REVERSE_PO"
 REVERSE_AUTO_LIQUID = "REVERSE_AUTO_LIQUID"
+INSPECTION_REQUIRED = "FINALIZE_INSPECTION_REQUIRED"
+
+
+class FinalizeInspection(RuntimeError):
+    """Missing, conflicting or uncertain evidence. Keep ownership for inspection."""
+
+
+def cycle_identity(proof: dict) -> dict:
+    """The exact conversion and UC object shared by 08c and 06 audit rows."""
+    identity = {k: (proof or {}).get(k) for k in ("conversion_cycle_id", "uc_table_id")}
+    if not all(isinstance(v, str) and v.strip() for v in identity.values()):
+        raise FinalizeInspection("Missing conversion cycle or UC table identity")
+    return identity
+
+
+def po_state_json(setting, enabled, *, verified=None) -> str:
+    """Record the explicit override separately from the resolved (possibly inherited) flag."""
+    state = dict(source="live", po_setting=setting, po_enabled=enabled)
+    if verified is not None:
+        state["verified"] = verified is True
+    return json.dumps(state, sort_keys=True)
+
+
+def _known_po(state):
+    if not isinstance(state, dict) or state.get("source") != "live":
+        return False
+    enabled = state.get("po_enabled")
+    return type(enabled) is bool and state.get("po_setting") in ("INHERIT", "ENABLE" if enabled else "DISABLE")
+
+
+def read_table_po(workspace, full_name, proof):
+    """UC edge. DESCRIBE's effective flag cannot distinguish an inherited setting from our ALTER."""
+    from .executor import po_effective_from_api_flag
+
+    try:
+        table = workspace.tables.get(full_name=full_name)
+        if table.full_name != full_name or table.table_id != cycle_identity(proof)["uc_table_id"]:
+            return None
+        raw = table.enable_predictive_optimization
+        state = dict(source="live", po_setting=getattr(raw, "value", raw),
+                     po_enabled=po_effective_from_api_flag(table.effective_predictive_optimization_flag))
+        return state if _known_po(state) else None
+    except Exception:  # unreadable identity, raw setting or effective state is UNKNOWN
+        return None
+
+
+def _known_layout(state):
+    """An unpartitioned live layout with all keys and AUTO known, never a profile fallback."""
+    if not isinstance(state, dict) or state.get("source", "live") != "live":
+        return False
+    keys = state.get("clustering_columns")
+    return (state.get("partition_columns") == [] and type(state.get("cluster_by_auto")) is bool
+            and isinstance(keys, list) and len(keys) <= MAX_CLUSTERING_KEYS
+            and all(isinstance(k, str) and k.strip() for k in keys)
+            and len({k.casefold() for k in keys}) == len(keys))
+
+
+def layout_matches(expected, live):
+    return (_known_layout(expected) and _known_layout(live)
+            and all(live[f] == expected[f] for f in LAYOUT_FIELDS))
+
+
+def _recorded_state(text):
+    if not isinstance(text, str):
+        return None
+    try:
+        body = json.loads(text)
+    except ValueError:
+        return None
+    return body if isinstance(body, dict) and body.get("source") == "live" else None
+
+
+def _verified_change(fn, kind, rows):
+    """No choice of first/last success is safe when multiple writers may have intervened."""
+    pair = {r.get("phase"): r for r in rows}
+    if len(rows) != 2 or set(pair) != {"STARTED", "SUCCESS"}:
+        return {"inspection": "ambiguous_finalize_history"}
+    intent, result = pair["STARTED"], pair["SUCCESS"]
+    operation = result.get("operation_id")
+    if (not isinstance(operation, str) or not operation.startswith("optimize:") or not operation.split(":", 1)[1].strip()
+            or intent.get("operation_id") != operation or result.get("error_class") or result.get("error_message")
+            or intent.get("from_state") != result.get("from_state")):
+        return {"inspection": "conflicting_finalize_operation"}
+    before, after = _recorded_state(result.get("from_state")), _recorded_state(result.get("to_state"))
+    if not before or not after or after.pop("verified", None) is not True:
+        return {"inspection": "unverified_finalize"}
+    sql, planned = result.get("sql_command"), intent.get("sql_command")
+    if kind == REVERSE_PO:
+        if not (_known_po(before) and before["po_enabled"] is False and _known_po(after)
+                and after["po_setting"] == "ENABLE" and sql == planned == build_enable_po_sql(fn)):
+            return {"inspection": "unverified_po_delta"}
+    else:
+        if not (_known_layout(before) and before["cluster_by_auto"] is False
+                and _known_layout(after) and after["cluster_by_auto"] is True):
+            return {"inspection": "unverified_layout_delta"}
+        # A rejected hints statement may legitimately leave just AUTO in the result.
+        auto = build_enable_auto_liquid_sql(fn)
+        prior, keys = before["clustering_columns"], after["clustering_columns"]
+        if prior == keys:
+            valid = sql == auto and (planned == auto or (
+                not prior and isinstance(planned, str) and planned.startswith(f"ALTER TABLE {fn} CLUSTER BY (")
+                and planned.endswith(");\n" + auto)))
+        else:
+            valid = not prior and sql == planned == build_cluster_by_columns_sql(fn, keys) + "\n" + auto
+        if not valid:
+            return {"inspection": "layout_statement_mismatch"}
+    return {"before": before, "after": after, "operation_id": operation}
+
+
+def finalize_facts(audit_rows, proofs: dict) -> dict:
+    """Per table and kind: one verified 08c delta, an inspection reason, or no relevant change."""
+    kinds = {"ENABLE_PREDICTIVE_OPTIMIZATION": REVERSE_PO, "ENABLE_AUTO_LIQUID": REVERSE_AUTO_LIQUID}
+    groups, prior_reversals = {}, set()
+    for row in audit_rows:
+        fn, kind = row.get("full_name"), kinds.get(row.get("action"))
+        if fn not in proofs or row.get("phase") == "SKIPPED":
+            continue
+        identity = cycle_identity(proofs[fn])
+        cycle = row.get("conversion_cycle_id")
+        if isinstance(cycle, str) and cycle.strip() and cycle != identity["conversion_cycle_id"]:
+            continue  # another proven scope, regardless of creation time or plan
+        if kind:
+            groups.setdefault((fn, kind), []).append(row)
+        elif row.get("action") == "ROLLBACK":
+            prior_reversals.add((fn, row.get("sql_command")))
+    facts = {}
+    for (fn, kind), rows in groups.items():
+        identity = cycle_identity(proofs[fn])
+        if any(r.get(k) != v for r in rows for k, v in identity.items()):
+            fact = {"inspection": "unbound_finalize_history"}
+        else:
+            fact = _verified_change(fn, kind, rows)
+            # After an interrupted 06, the old post-state could be a subsequent
+            # operator change. Accept an already-restored table, never replay SQL.
+            if "before" in fact and (fn, reversal_statement(fn, kind, fact["before"])) in prior_reversals:
+                fact["reversal_attempted"] = True
+        facts.setdefault(fn, {})[kind] = fact
+    return facts
 
 
 def build_disable_po_sql(name: str) -> str:
@@ -601,21 +765,22 @@ def build_disable_po_sql(name: str) -> str:
 
 
 def reverse_po_decision(row: dict) -> tuple:
-    """Pure ``(verdict, reason)`` for reversing a PO enable on one rolled-back table.
-
-    ``finalized_po`` = a SUCCESS ``ENABLE_PREDICTIVE_OPTIMIZATION`` audit row exists (08c turned
-    PO on; by 08c construction the pre-migration state was PO-OFF). ``po_live`` = current PO status
-    (``executor.read_po_enabled_for_table``; ``None`` = unreadable). Fail-closed: revert ONLY when
-    finalized AND still live-on; unknown live status stays MANUAL.
-    """
-    if not row.get("finalized_po"):
+    """Restore only an unchanged, explicit table override, not an inherited-on flag."""
+    fact = row.get(REVERSE_PO)
+    if not fact:
         return RV_SKIP, "not_finalized"
+    if fact.get("inspection"):
+        return RV_MANUAL, fact["inspection"]
     live = row.get("po_live")
-    if live is None:
+    if not _known_po(live):
         return RV_MANUAL, "po_unknown"
-    if live is False:
-        return RV_SKIP, "already_off"
-    return REVERT, "revert_to_prior_off"
+    if live == fact["before"]:
+        return RV_SKIP, "already_restored"
+    if fact.get("reversal_attempted"):
+        return RV_MANUAL, "inspect_prior_reversal"
+    if live != fact["after"]:
+        return RV_MANUAL, "po_drift"
+    return REVERT, "restore_prior_po"
 
 
 def po_reversal_verified(po_live) -> bool:
@@ -629,105 +794,23 @@ def build_disable_auto_liquid_sql(name: str) -> str:
     return f"ALTER TABLE {name} CLUSTER BY NONE;"
 
 
-def _parse_layout_state(text) -> Optional[dict]:
-    """A ``layout_state_json`` string back to a dict (``None`` when absent or unreadable)."""
-    if not text:
-        return None
-    try:
-        obj = json.loads(text) if isinstance(text, str) else text
-    except Exception:  # noqa: BLE001
-        return None
-    return obj if isinstance(obj, dict) else None
-
-
-def auto_liquid_rollback_facts(audit_rows, *, since: Optional[dict] = None) -> dict:
-    """Per ``full_name``: what 08c did to the layout, from its ``ENABLE_AUTO_LIQUID`` audit rows.
-
-    Only ``SUCCESS`` / ``FAILED`` rows count (``SKIPPED`` = 08c changed nothing). ``finalized`` = a
-    SUCCESS row exists; ``recorded_pre`` = the ``from_state`` of the earliest row that has one (the
-    layout before 08c first acted; rows from before M1 have none); ``residue`` = a FAILED row whose
-    re-read ``to_state`` shows keys or AUTO that its ``from_state`` did not have (a pair that
-    failed and could not be undone). ``since`` (``full_name`` -> the table's latest convert time)
-    drops rows from an earlier convert cycle, so a rollback never acts on a stale pre-state.
-    """
-    out: dict = {}
-    since = since or {}
-    rows = [r for r in (audit_rows or [])
-            if (r or {}).get("action") == "ENABLE_AUTO_LIQUID" and r.get("phase") in ("SUCCESS", "FAILED")
-            and not (since.get(r.get("full_name")) is not None
-                     and str(r.get("created_at") or "") < str(since[r.get("full_name")]))]
-    rows.sort(key=lambda r: str(r.get("created_at") or ""))
-    for r in rows:
-        fn = r.get("full_name")
-        f = out.setdefault(fn, {"finalized": False, "recorded_pre": None, "residue": False})
-        pre = _parse_layout_state(r.get("from_state"))
-        if f["recorded_pre"] is None and pre is not None:
-            f["recorded_pre"] = pre
-        if r.get("phase") == "SUCCESS":
-            f["finalized"] = True
-        else:
-            post = _parse_layout_state(r.get("to_state"))
-            if post is not None and pre is not None and (
-                    post.get("cluster_by_auto") is True
-                    or (post.get("clustering_columns") or []) != (pre.get("clustering_columns") or [])):
-                f["residue"] = True
-    return out
-
-
 def reverse_auto_liquid_decision(row: dict) -> tuple:
-    """Pure ``(verdict, reason)`` for reversing 08c's clustering change on one rolled-back table.
-
-    ``finalized_auto_liquid`` = a SUCCESS ``ENABLE_AUTO_LIQUID`` audit row exists;
-    ``residue_auto_liquid`` = a FAILED pair left keys or AUTO behind
-    (``auto_liquid_rollback_facts``). ``cluster_by_auto_live`` / ``clustering_columns_live`` =
-    the current layout (``None`` = unreadable). The prior layout is ``recorded_pre_layout`` (what
-    08c saw before acting, from the audit ``from_state``) when present, else the manifest
-    PROFILE-time ``partition_columns`` / ``clustering_columns`` / ``cluster_by_auto`` (rows from
-    before M1). Fail-closed, first match wins:
-
-    - not finalized and no residue -> SKIP ``not_finalized``; live unreadable -> MANUAL ``cba_unknown``;
-    - prior unread -> MANUAL ``layout_unknown``; prior AUTO -> MANUAL ``prior_auto_conflict``;
-      prior partitioned -> MANUAL ``prior_explicit_layout``;
-    - prior manual keys: recorded -> REVERT ``restore_prior_keys`` (``CLUSTER BY (keys)``), or SKIP
-      ``already_restored`` when live already matches; manifest-only -> MANUAL ``prior_explicit_layout``;
-    - prior none: live AUTO or live keys -> REVERT ``revert_to_prior_none`` (``CLUSTER BY NONE``),
-      else SKIP ``already_off``.
-    """
-    if not row.get("finalized_auto_liquid") and not row.get("residue_auto_liquid"):
+    """Require exact live keys, AUTO flag and partitions. A third layout belongs to someone else."""
+    fact = row.get(REVERSE_AUTO_LIQUID)
+    if not fact:
         return RV_SKIP, "not_finalized"
-    live = row.get("cluster_by_auto_live")
-    live_ccs = row.get("clustering_columns_live")
-    if live is None:
-        return RV_MANUAL, "cba_unknown"
-    recorded = row.get("recorded_pre_layout")
-    prior = recorded if isinstance(recorded, dict) else row
-    pcs = prior.get("partition_columns")
-    ccs = prior.get("clustering_columns")
-    if pcs is None or ccs is None:
+    if fact.get("inspection"):
+        return RV_MANUAL, fact["inspection"]
+    live = row.get("layout_live")
+    if not _known_layout(live):
         return RV_MANUAL, "layout_unknown"
-    if prior.get("cluster_by_auto") is True:
-        return RV_MANUAL, "prior_auto_conflict"
-    if pcs:
-        return RV_MANUAL, "prior_explicit_layout"
-    if ccs:
-        if not isinstance(recorded, dict):
-            return RV_MANUAL, "prior_explicit_layout"
-        if live is True:
-            return REVERT, "restore_prior_keys"
-        if live_ccs is None:  # AUTO off but the keys could not be read: never assume them
-            return RV_MANUAL, "layout_unknown"
-        if list(live_ccs) == list(ccs):
-            return RV_SKIP, "already_restored"
-        return REVERT, "restore_prior_keys"
-    if live is True:
-        return REVERT, "revert_to_prior_none"
-    if not isinstance(recorded, dict):
-        return RV_SKIP, "already_off"  # rows from before M1: today's rule, keys 08c never set stay
-    if live_ccs is None:
-        return RV_MANUAL, "layout_unknown"
-    if live_ccs:  # a failed pair left keys behind
-        return REVERT, "revert_to_prior_none"
-    return RV_SKIP, "already_off"
+    if layout_matches(fact["before"], live):
+        return RV_SKIP, "already_restored"
+    if fact.get("reversal_attempted"):
+        return RV_MANUAL, "inspect_prior_reversal"
+    if not layout_matches(fact["after"], live):
+        return RV_MANUAL, "layout_drift"
+    return REVERT, "restore_prior_keys" if fact["before"]["clustering_columns"] else "revert_to_prior_none"
 
 
 def auto_liquid_reversal_verified(cluster_by_auto_live) -> bool:
@@ -739,89 +822,47 @@ def auto_liquid_reversal_verified(cluster_by_auto_live) -> bool:
 def auto_liquid_reversal_verified_layout(op: dict, live_layout: Optional[dict]) -> bool:
     """A reversal is verified when the re-read shows AUTO off AND exactly the expected keys
     (``op["expected_keys"]``: ``[]`` after ``CLUSTER BY NONE``, the prior keys after a restore)."""
-    if not isinstance(live_layout, dict):
-        return False
-    return (live_layout.get("cluster_by_auto") is False
-            and list(live_layout.get("clustering_columns") or []) == list(op.get("expected_keys") or []))
+    keys = op.get("expected_keys")
+    return (isinstance(keys, (tuple, list)) and
+            layout_matches(dict(partition_columns=[], clustering_columns=list(keys), cluster_by_auto=False),
+                           live_layout))
 
 
-def _reverse_op(scope_row: dict, statement: str, reason: str, kind: str) -> dict:
-    """One reversal op: table + the exact statement + passthrough identity + kind/reason."""
-    return {
-        "full_name": scope_row.get("full_name"),
-        "catalog": scope_row.get("catalog"),
-        "schema": scope_row.get("schema"),
-        "plan_run_id": scope_row.get("plan_run_id"),
-        "wave_id": scope_row.get("wave_id"),
-        "kind": kind,
-        "reason": reason,
-        "statement": statement,
-    }
+def reversal_statement(fn, kind, before):
+    """Rebuild from the verified prior state, never from arbitrary recorded SQL."""
+    if kind == REVERSE_PO and _known_po(before) and before["po_enabled"] is False:
+        if before["po_setting"] == "INHERIT":
+            return f"ALTER TABLE {fn} INHERIT PREDICTIVE OPTIMIZATION;"
+        return build_disable_po_sql(fn)
+    if kind == REVERSE_AUTO_LIQUID and _known_layout(before) and before["cluster_by_auto"] is False:
+        keys = before["clustering_columns"]
+        return build_cluster_by_columns_sql(fn, keys) if keys else build_disable_auto_liquid_sql(fn)
+    raise FinalizeInspection("Unknown reversal or prior state")
+
+
+def _plan_reverse(scope_rows, reconcile, kind, decision):
+    ops, manual, skip = [], [], []
+    for r in scope_rows or []:
+        verdict, reason = decision(r) if reconcile else (RV_SKIP, "disabled")
+        if verdict == RV_SKIP:
+            skip.append(r)
+            continue
+        op = dict(full_name=r["full_name"], catalog=r.get("catalog"), schema=r.get("schema"),
+                  kind=kind, reason=reason, statement=None)
+        if verdict != REVERT:
+            manual.append(op)
+            continue
+        before = r[kind]["before"]
+        op["statement"] = reversal_statement(r["full_name"], kind, before)
+        if kind == REVERSE_AUTO_LIQUID:
+            op["expected_keys"] = tuple(before["clustering_columns"])
+        ops.append(op)
+    return ops, manual, skip
 
 
 def plan_reverse_po(scope_rows: Iterable[dict], *, reconcile: bool):
-    """Split rolled-back scope rows into ``(ops, manual, skip)`` for PO reversal.
-
-    **Fail-closed gate**: when ``reconcile`` is False, every row is ``skip`` (reconcile stays
-    opt-out-able; nothing mutating and nothing surfaced). When True: ``REVERT`` -> executable
-    ``ops``; ``RV_MANUAL`` -> ``manual`` (statement surfaced, never auto-run); ``RV_SKIP`` -> ``skip``.
-    """
-    ops: list = []
-    manual: list = []
-    skip: list = []
-    for r in scope_rows or []:
-        if not reconcile:
-            skip.append(r)
-            continue
-        verdict, reason = reverse_po_decision(r)
-        op = _reverse_op(r, build_disable_po_sql(r.get("full_name")), reason, REVERSE_PO)
-        if verdict == REVERT:
-            ops.append(op)
-        elif verdict == RV_MANUAL:
-            manual.append(op)
-        else:
-            skip.append(r)
-    return ops, manual, skip
+    return _plan_reverse(scope_rows, reconcile, REVERSE_PO, reverse_po_decision)
 
 
 def plan_reverse_auto_liquid(scope_rows: Iterable[dict], *, reconcile: bool):
-    """Split rolled-back scope rows into ``(ops, manual, skip)`` for auto-liquid reversal.
-
-    Same fail-closed gate as :func:`plan_reverse_po`: ``reconcile=False`` -> everything ``skip``;
-    ``reconcile=True`` -> ``REVERT`` executable, ``RV_MANUAL`` surfaced, ``RV_SKIP`` skipped.
-    """
-    ops: list = []
-    manual: list = []
-    skip: list = []
-    for r in scope_rows or []:
-        if not reconcile:
-            skip.append(r)
-            continue
-        verdict, reason = reverse_auto_liquid_decision(r)
-        recorded = r.get("recorded_pre_layout") if isinstance(r.get("recorded_pre_layout"), dict) else {}
-        keys = list(recorded.get("clustering_columns") or []) if reason in (
-            "restore_prior_keys", "already_restored") else []
-        stmt = (build_cluster_by_columns_sql(r.get("full_name"), keys) if reason == "restore_prior_keys"
-                else build_disable_auto_liquid_sql(r.get("full_name")))
-        op = _reverse_op(r, stmt, reason, REVERSE_AUTO_LIQUID)
-        op["expected_keys"] = keys
-        if verdict == REVERT:
-            ops.append(op)
-        elif verdict == RV_MANUAL:
-            manual.append(op)
-        else:
-            skip.append(r)
-    return ops, manual, skip
-
-
-def finalized_full_names(audit_rows, *, action: str, success_phase: str = "SUCCESS") -> set:
-    """The set of ``full_name``s with a SUCCESS finalize audit row for ``action`` — durable
-    evidence that 08c actually applied+verified this delta (the fail-closed source of truth for
-    reversal). Pure: the notebook supplies ``row.asDict()`` dicts from ``audit_log``.
-    """
-    out: set = set()
-    for r in audit_rows or []:
-        d = r if isinstance(r, dict) else {}
-        if d.get("action") == action and d.get("phase") == success_phase and d.get("full_name"):
-            out.add(d["full_name"])
-    return out
+    return _plan_reverse(scope_rows, reconcile, REVERSE_AUTO_LIQUID, reverse_auto_liquid_decision)

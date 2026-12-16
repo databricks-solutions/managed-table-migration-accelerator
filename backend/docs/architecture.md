@@ -9,7 +9,7 @@ plus an AI/BI dashboard and a Genie space over the same control tables.
 The tool **builds and tracks** the migration. A human performs each conversion by
 triggering `job_04_convert` (one wave) or, at estate scale, `job_11_bulk_convert` (a
 parallel-safe *batch* of waves at once). There is no unattended convert path: both convert
-jobs require an explicit selector and a confirmation parameter, and the campaign job
+jobs require explicit scope and separate maintenance confirmations, and the campaign job
 (`job_10_campaign`) deliberately stops short of converting. The bulk path is still
 human-driven and SR11: separate, deliberate launches, and nothing auto-sequences (see
 [Parallel-wave bulk convert](#parallel-wave-bulk-convert)).
@@ -23,8 +23,8 @@ There are no hardcoded table lists anywhere. Everything is parameterised off a c
        discover / assess                 plan                    execute (human-triggered)
 ┌──────────────────────────┐   ┌────────────────────────┐   ┌────────────────────────────────────┐
 │ 00 profiler              │   │ 02 wave planner        │   │ 03 dry run → 04 convert → 05       │
-│ 01 source scan (opt)     │──▶│   wave_plan            │──▶│ validate → 07 cleanup (day 14)     │
-│ 03b compaction scan (opt)│   │   comms_feed           │   │ 06 rollback (manual, ≤14 days)     │
+│ 01 source scan (opt)     │──▶│   wave_plan            │──▶│ validate → 07 guarded cleanup      │
+│ 03b compaction scan (opt)│   │   comms_feed           │   │ 06 reviewed rollback or recovery   │
 └──────────────────────────┘   │   wave_parallel_groups │   └────────────────────────────────────┘
              │                 └────────────────────────┘                 │
              ▼                          │                                 ▼
@@ -34,7 +34,7 @@ There are no hardcoded table lists anywhere. Everything is parameterised off a c
 ```
 
 At estate scale the same stages run as a **bulk campaign**: `job_11_bulk_convert` (and its
-freeze/validate/unfreeze siblings) fans the unchanged per-wave stage out over one
+freeze/validate/unfreeze siblings) fans the single-stage workers out over one
 `wave_parallel_groups` batch at `concurrency=bulk_max_parallel`, still SR11 (separate
 launches), with streaming waves isolated to serial singletons.
 
@@ -49,16 +49,54 @@ Every stage:
 | Object | Write pattern | Key |
 |---|---|---|
 | `table_manifest` | `MERGE`: insert new rows, update discovery-owned columns only | `full_name` |
-| `table_manifest` (enrichment) | UPDATE-only `MERGE` of a column subset | `full_name` |
+| `table_manifest` (guarded writes) | Conditional `MERGE` and ownership readback | `full_name`, state, revision, owner and pinned before-image |
 | `migration_actions` | `MERGE`: refresh generator-owned columns only | `action_key` |
-| `freeze_ledger` | `MERGE`: refresh mutable columns only | `ledger_key` |
+| `freeze_ledger` | Conditional publication preserving original state and pending evidence | `ledger_key` |
+| `migration_resource_claims` | Registration, conditional transitions and conversion pins | physical `resource_key` |
 | `wave_plan` / `comms_feed` | full rewrite per plan generation | `plan_run_id` |
 | Detail tables | delete-then-append per in-scope `full_name` | `full_name` |
 | `audit_log` | append-only | n/a |
-| `migration_next_actions` | append-only; consumers read latest `as_of` | n/a |
+| `operation_receipts` | Insert-only `MERGE` with exact readback | deterministic `receipt_id` |
+| `migration_next_actions` and `migration_next_actions_by_scope` | Append-only; require matching fresh snapshots | `snapshot_id`, scope, observation time and generation |
 
-Re-running a stage never clobbers downstream state. `SET MANAGED` itself resumes if
-interrupted, so a re-run of stage 04 picks up `CONVERTING` rows.
+Conditional retries protect control writes only. An external operation and the
+control-plane writes are **not one transaction**. A stale selection, partial claim
+or lost owner cannot authorize another dispatch. Neither elapsed time nor an
+interrupted row authorizes takeover. See [lifecycle exclusion](./contracts/jobs.md#lifecycle-exclusion).
+
+### What authorizes an operation
+
+1. **Review the scope.** A generation and digest bind one wave or a complete
+   batch, including inactive members. Selectors re-resolve membership before
+   publishing it; workers check the request, task values, current plan and
+   selected rows before dispatch. Only direct expert `04` has an explicit
+   unreviewed path. [Deployment capability](./contracts/jobs.md#reviewed-conversion-launches)
+   is checked separately from operator consent.
+2. **Check the evidence.** Producer receipts distinguish successful empty
+   discovery from unavailable or stale data. `03` and `05` accept their own
+   immutable checks through manifest pointers before updating the latest cache.
+   `04` rechecks live evidence and requires both `confirm_compaction_paused`
+   and `confirm_vacuum_window`. A quiet history cannot establish that every
+   client logged maintenance. Schedule hints and reader advice remain advisory.
+3. **Protect shared workloads.** `03c` captures prior state before effects;
+   logical ledger rows share a physical claim for the workspace job, pipeline
+   or schema PO setting. Verified suspension, not an accepted API request, is
+   required. `04` pins resources during conversion. `05b` restores forward;
+   `06` restores the original topology for rollback. Pending or ambiguous
+   effects require inspection, never a second speculative call.
+4. **Bind recovery to the cycle.** Verified command evidence, UC object ID
+   and `conversion_cycle_id` distinguish a conversion from a later observation.
+   A successful command with a lost publication calls for [reviewed recovery](../../docs/09-rollback-and-cleanup.md#recover-an-interrupted-operation).
+   Platform guidance says *within 14 days*. Accelerator policy uses UTC:
+   rollback strictly before earliest proven start + 336 hours; cleanup strictly
+   after latest proven end + 336 hours. Neither at equality, in the gap or
+   without proof. `07` separates `confirm_vacuum` from grant handback.
+5. **Report independent facts.** Jobs status is not an operation verdict.
+   `04`/`11`, `05`/`11c` and `05b`/`11d` publish an exact expected set,
+   per-attempt evidence and a complete `RUN` receipt. The read-only
+   `check_outcome` leaf checks the substantive results after the `ALL_DONE`
+   conductor refresh (`03c`, `11b`, `06`: task status only). A data verdict does not certify
+   restart. See [operation outcomes](./contracts/jobs.md#operation-outcomes).
 
 ### Manifest auto-evolution
 
@@ -88,6 +126,13 @@ truth per object:
 | Module | Owns |
 |---|---|
 | `manifest.py` | `table_manifest` |
+| `lifecycle.py` / `check_publication.py` | Conditional ownership, one-use dispatch and accepted check publication |
+| `producer_evidence.py` / `recency_evidence.py` / `maintenance.py` | Evidence coverage, timing and live maintenance checks |
+| `reviewed_scope.py` / `review_capability.py` | Scope identity and job-definition checks |
+| `resource_claims.py` / `workload_platform.py` / `workload_recovery.py` | Shared workload exclusion, platform observations and pending effects |
+| `cycles.py` / `operation_recovery.py` / `rollback_guard.py` / `cleanup_guard.py` | Conversion history, recovery, rollback and cleanup eligibility |
+| `operation_receipts.py` / `job_outcome.py` | Attempt evidence and final task checks |
+| `recommendations.py` / `bulk_decisions.py` | Outstanding obligations and backend batch decisions |
 | `audit.py` | `audit_log` + the state machine |
 | `actions.py` | `migration_actions` + `action_queue_open` / `action_summary` / `wave_action_status` |
 | `executor.py` | `freeze_ledger` + `freeze_ledger_open`, freeze/restore op derivation |
@@ -118,7 +163,7 @@ without stepping on each other), persisted in the `wave_parallel_groups` control
 `batch_readiness` / `next_bulk_step` functions).
 
 - **Conflict model.** Two waves are kept in different batches if they share a schema, a
-  compaction job / Predictive-Optimization actor, or a stream. Batching happens **only within a
+  maintenance or writer job, Predictive Optimization actor, or a stream. Batching happens **only within a
   single `wave_order` risk tier**, so pilot batches always precede large ones.
 - **Streaming is always isolated** to serial singletons: a streaming wave is never placed in a
   multi-wave batch.
@@ -127,16 +172,16 @@ without stepping on each other), persisted in the `wave_parallel_groups` control
 - **Derived, never re-mapped.** `wave_parallel_groups` is derived metadata; `wave_plan` remains
   the single source of truth for which tables belong to which wave.
 
-A batch is executed by the **`11*` bulk jobs**, each of which fans the *unchanged* single-wave
-stage notebook out over the batch's waves at `concurrency=bulk_max_parallel`:
+A batch is executed by the **`11*` bulk jobs** at `concurrency=bulk_max_parallel`.
+`11c` fans out over distinct schemas; freeze, convert and unfreeze fan out by wave:
 
-- `job_11b_bulk_freeze` → `03c`, `job_11_bulk_convert` → `04` (the only mutating bulk job),
-  `job_11c_bulk_validate` → `05` (read-only), `job_11d_bulk_unfreeze` → `05b`.
-- A batch walks the one-wave journey: freeze → authorize → convert (or resume) → validate →
+- `job_11b_bulk_freeze` → `03c`, `job_11_bulk_convert` → `04` (the only bulk conversion job),
+  `job_11c_bulk_validate` → `05`, `job_11d_bulk_unfreeze` → `05b`.
+- A batch walks the one-wave journey: freeze → authorize → reviewed convert → validate →
   unfreeze → re-share → Compat → optimize. Authorize and the finish steps (re-share, Compat,
   optimize) are the single-wave jobs `03d` / `08` / `08b` / `08c` run with the `batch_id`
   selector, not new bulk jobs. A batch with a rolled-back member first owes `bulk_dry_run`: the
-  per-schema `03` dry run, which moves its still-ELIGIBLE tables back to `DRY_RUN_OK`. It is **still SR11**: one launch per click, never an
+  per-schema `03` reassessment. Interrupted operations require review. It is **still SR11**: one launch per click, never an
   auto-sequenced pipeline.
 - `job_11e_bulk_cockpit` (`notebooks/11_bulk_cockpit.py`) is the app-free reflect+launch cockpit,
   the bulk twin of `09_cockpit`; the app's `/bulk` screen is its UI peer over the same tables.
@@ -151,8 +196,8 @@ parameters and gates, and [contracts/control-tables.md](./contracts/control-tabl
 
 ## Focus mode and team pins (one engine, many readers)
 
-The conductor is the only place the next step is decided. Besides the estate row it writes one
-row per scope (`migration_next_actions_by_scope`) by calling the unchanged `resolve_next_step` on
+The conductor owns estate and focused recommendations. Besides the estate row it writes one
+row per scope (`migration_next_actions_by_scope`) by calling `resolve_next_step` on
 each scope's own `wave_status` rows (`migration.focus`, pure), and it is the only reader and writer
 of the team pin event log (`migration_focus_pins`; pin changes arrive through the gated
 `08a_focus_pins` task of `job_08_conductor`). The app, MCP, the cockpit and Genie only read those
@@ -160,11 +205,19 @@ rows — none re-derives a step. Both tables are append-only because jobs `02` a
 conductor notebook outside the conductor job's queue, and the per-scope write is best-effort so it
 can never fail an estate refresh. Pins are recommendation order only: no gate reads them.
 
+Only a current, complete `FINISHED` publication certifies the named scope.
+`plan_finished` can coexist with held tables. Compare `plan_run_id`, `snapshot_id`,
+`as_of`, `scope_key`, `disposition`, `remaining_reasons` and `evidence_complete`.
+A missing or stale snapshot means unknown, even if the last percentage was 100.
+`bulk_decisions` publishes the batch-specific decision over the full generation;
+batch completion does not imply estate completion.
+
 ## Degrade honestly
 
 System-table and history reads can fail on grants, schema drift, or older runtimes. When
 they do, the stage stamps an accurate note capturing the real error kind (never assuming
-"grants"), leaves prior data untouched, and continues. Concretely:
+"grants") and preserves prior evidence. A preview may continue with unknowns;
+an unavailable required check refuses execution. Concretely:
 
 - `compaction_sources` / manifest compaction columns record `history_unavailable` (read
   failed) or `attribution_unavailable` (runtime lacks the attribution columns) rather than
@@ -209,7 +262,10 @@ space never fail with "table or view does not exist" on a fresh deploy. Both the
 (stage 00) and the setup job (`job_99_setup`) call it first, and each is self-sufficient, which
 is what lets them run in either order. Ordering within the call matters: the action views
 (including `wave_action_status`) must exist before the `wave_status` view, which `LEFT JOIN`s
-them.
+them. `bulk_decisions` follows `wave_status`. Upgrade all writers and their
+readers together after draining work. Reconcile nullable columns in place;
+never invent missing producer receipts or conversion history. See the
+[qualification and rollout procedure](./operations/backend-qualification.md).
 
 It returns a dict of fully-qualified names, which is the authoritative index of the control
 plane. See [integration/control-tables.md](./integration/control-tables.md).

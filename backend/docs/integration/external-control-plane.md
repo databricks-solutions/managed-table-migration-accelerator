@@ -44,8 +44,8 @@ ask the operator. The cockpit applies the same rule.
 
 ## 2. Poll the read surfaces
 
-All of these are read-only views. Poll them on whatever cadence suits you; they are cheap
-aggregates over Delta tables.
+Treat these views and tables as read-only. Use the published decision for the
+requested scope; a progress count alone is not a next step.
 
 ### Estate progress
 
@@ -153,22 +153,15 @@ privileges. Ownership never changes.
 
 ### The recommended next step
 
-```sql
-SELECT *
-FROM <manifest_catalog>.<manifest_schema>.migration_next_actions
-QUALIFY ROW_NUMBER() OVER (ORDER BY as_of DESC) = 1;
-```
+Follow the [estate and scope freshness checks](./control-tables.md#migration_next_actions).
+Do not break a tie by choosing an arbitrary row or mix snapshots. Read
+`disposition`, `remaining_reasons` and `plan_finished` with the proposed step.
+`REVIEW` and `UNKNOWN` mean stop. For batches consume the
+[bulk decision](./control-tables.md#bulk_decisions-view) without re-ranking.
 
-The table is append-only, so always take the row with the latest `as_of`. The fields that
-matter for automation are `next_step_kind`, `next_selector`, `next_selector_kind`, `mutates`,
-`reversible`, `exact_command`, and `directive`.
-
-**Treat `mutates = true` as a hard stop for automation.** Only the `convert` and `resume`
-step kinds set it. Present `exact_command` and `directive` to a human; do not run them.
-
-The remaining step kinds (`replan`, `prep`, `validate`, `blocked`, `done`, `freeze`,
-`lease`, `unfreeze`, `actions`, `reshare`, `compat`, `optimize`) are non-mutating or gated, and are safe to
-surface as suggestions or, for the read-only ones, to trigger.
+**Treat `mutates = true` as a hard stop for automation.** Conversion needs a
+fresh, complete review and human consent. `exact_command` is for preparation,
+reads or preview only; `mutates=false` does not waive execution gates.
 
 ### Audit history
 
@@ -248,8 +241,9 @@ Everything about the queue's semantics is in
 | `audit_log` | Append-only history written by the stages. A forged row corrupts rollback targeting (stage 06 derives targets from `CONVERT` audit rows). |
 | `wave_plan` / `comms_feed` | Fully rewritten by the planner on every run; your write disappears and, worse, may look like plan drift. |
 | `freeze_ledger` | The exact-restore contract. A wrong `prior_pause_status` or `prior_po_enabled` causes the unfreeze to restore the wrong state. |
-| `ownership_ledger` | The exact-restore contract for ownership. A wrong `prior_owner` causes the cleanup restore to hand the table back to the wrong owner. |
-| `migration_next_actions` | Conductor output. Append your own recommendations elsewhere. |
+| `ownership_ledger` | Evidence for scoped grant revocation. Legacy leases lack immutable UC table IDs; `prior_owner` is manual guidance only. Cleanup never transfers ownership. |
+| `migration_next_actions`, `migration_next_actions_by_scope` | Conductor publications. Never synthesize or amend them. |
+| `operation_receipts` | Immutable Jobs evidence retained alongside audit. Never update, delete or backfill from Jobs status. |
 | Any view | Views are recreated by their owning stage. |
 
 ## 4. Trigger stages
@@ -291,11 +285,13 @@ Example job-parameter payloads (see [job-api.md](./job-api.md) for the full para
 
 ### Pinning and drift
 
-`job_04_convert` and `job_06_rollback` pin to an exact `(plan_run_id, wave_id)` and **fail
-before mutating** if the plan has drifted. If your automation caches a `plan_run_id`, re-read
-`wave_status` before acting on it. Note also that **multiple `wave_ids` cannot be passed on the
-CLI**, because the comma is the `--params` delimiter; use the Jobs API `job_parameters`, the
-Jobs UI, or one run per wave.
+Reviewed `job_04_convert` pins one current wave, plan and scope digest. `job_06_rollback`
+instead previews one historical plan/wave pair or one exact table. Never substitute
+the current `wave_status` for historical impact. Execution requires the reviewed
+digest and a reason. Both workers check persisted receipts, cycle, live object
+and applicable authority and workspace guards. The [checked HTTP trigger](job-api.md#http-and-mcp-recovery-adapters)
+is the only app launch route for `convert`, `bulk_convert`, `rollback` and `cleanup`;
+the legacy AppKit `/run` route rejects them.
 
 ## 5. A worked read-only loop
 
@@ -311,14 +307,15 @@ Jobs UI, or one run per wave.
         -> assign, track, and (with approval) run the gated executors
         -> update ONLY the operator-owned columns as work completes
       wave_state = 'READY'
-        -> read the latest migration_next_actions row
-        -> present exact_command + directive to a human. STOP.
+        -> verify the current recommendation and present the complete wave review. STOP.
 6.  After the human runs job_04_convert:
-      trigger job_05_validate                       -> validation_results, VALIDATED
+      inspect exact operation receipts and accepted table changes
+      validate the selected scope; inspect this attempt's checks
       read wave_status again; AWAITING_ACTIONS means post-convert work is owed
         -> job_05b_unfreeze_verify (restart streams, restore PO/jobs)
         -> job_08_reshare / job_08b_enable_compat as the queue indicates
-7.  Day 14+: a human unpauses job_07_post_convert_cleanup. Never VACUUM yourself.
+7.  A human reviews job_07_post_convert_cleanup. Schedule alone authorizes neither
+    estate scope nor VACUUM. Never VACUUM yourself.
 ```
 
 ## 6. Reliability notes for integrators
@@ -333,8 +330,9 @@ Jobs UI, or one run per wave.
 - **Distinguish degraded scans.** `compaction_notes` values `history_unavailable` and
   `attribution_unavailable`, and `location_map.resolution_status = 'ERROR'`, mean the tool
   could not determine the answer. Surface them as unknown, not as clear.
-- **Stages fail loud after persisting state.** A failed run has already written its audit and
-  control rows; re-running resumes. Retry the same invocation rather than compensating.
+- **Never retry from Jobs status alone.** A failed run can have partial effects
+  or incomplete evidence. [Poll the exact run](./job-api.md#polling-an-exact-operation)
+  and inspect its receipts, audit and claims. Never replay a mutation to fill a gap.
 - **Detail tables are keyed by `full_name` only.** `streaming_plan` has no `catalog`/`schema`
   columns; a scope predicate there throws. Filter on `full_name`.
 

@@ -160,6 +160,31 @@ def test_finalize_any_fail_stays_converted():
     assert failed is True
 
 
+def test_external_conversion_does_not_borrow_tooling_snapshots_or_create_a_tooling_state():
+    table = dict(full_name="c.s.t", state=audit.STATE_CONVERTED_EXTERNAL)
+    stale = {"c.s.t": dict(pre_convert_version=99, conversion_cycle_id="superseded")}
+    assert vd.validation_snapshot(table, stale) is None
+    assert vd.finalize_validation([{"status": vd.FAIL}], table["state"]) == (audit.STATE_CONVERTED_EXTERNAL, True)
+    assert vd.finalize_validation([{"status": vd.PASS}], table["state"]) == (audit.STATE_VALIDATED, False)
+
+
+@pytest.mark.parametrize("state", ["CONVERTED", "VALIDATED", "BLOCKED", None])
+def test_unproven_conversion_is_not_an_external_conversion(state):
+    with pytest.raises(RuntimeError):
+        vd.validation_snapshot(dict(full_name="c.s.t", state=state), {})
+
+
+@pytest.mark.parametrize("identity", ["conversion_cycle_id", "uc_table_id"])
+@pytest.mark.parametrize("actual", [None, "other"])
+def test_projected_manifest_identity_must_agree_with_conversion(identity, actual):
+    proof = dict(full_name="c.s.t", conversion_cycle_id="cycle", uc_table_id="table")
+    table = dict(proof, state=audit.STATE_CONVERTED)
+    assert vd.validation_snapshot(table, {"c.s.t": proof}) == proof
+    table[identity] = actual
+    with pytest.raises(RuntimeError):
+        vd.validation_snapshot(table, {"c.s.t": proof})
+
+
 def test_validation_ddl():
     ddl = vd.create_validation_results_sql("main", "migration")
     assert "validation_results" in ddl

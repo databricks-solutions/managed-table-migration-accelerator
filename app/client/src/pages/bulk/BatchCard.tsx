@@ -7,13 +7,16 @@ import {
   CardTitle,
 } from '@databricks/appkit-ui/react';
 import type { QueryRegistry } from '@databricks/appkit-ui/react';
-import { Link } from 'react-router';
+import { Link, useLocation } from 'react-router';
+import { useCatalog } from '../../context/CatalogProvider';
 import { FinishStepCta } from '../../components/FinishStepCta';
 import { JobTriggerDialog } from '../../components/JobTriggerDialog';
-import { DIALOG_COPY, dialogProps, SECTION_COPY } from '../../lib/sectionCopy';
+import { validTriggerParams } from '../../hooks/jobTriggerContract';
+import { DIALOG_COPY, REVIEW_ENTRY, dialogProps } from '../../lib/sectionCopy';
 import { Stepper, type StepperStep, type StepStatus } from '../../components/Stepper';
 import { formatBytes } from '../../lib/bytes';
 import { finishScope } from '../../lib/finishScope.pure';
+import { exactSchemaScope } from '../overview/guidedConvertScope.pure';
 import {
   BulkStep,
   nextBulkStep,
@@ -23,6 +26,9 @@ import {
   type BulkStepValue,
 } from './bulkBatches.pure';
 import { batchGates, remainingToConvert } from './batchGates.pure';
+import { batchReviewTarget } from './batchReview.pure';
+import { BatchReviewDialog } from './BatchReviewDialog';
+import { BATCH_REVIEW_COPY } from './batchReviewCopy';
 import { BulkPrechecksPanel } from './BulkPrechecksPanel';
 import { AUTHORITY_PROVENANCE, leaseCardView } from './bulkLease.pure';
 
@@ -82,6 +88,27 @@ function bracketSteps(rollup: BatchRollup, recommended: BulkStepValue): StepperS
   });
 }
 
+function WarehouseSizing({ members }: { members: BatchMemberRow[] }) {
+  const suggestions = members.map((m) => ({
+    wave: m.wave_id, scope: m.group_key, size: m.recommended_warehouse?.trim(),
+  }));
+  const sizes = new Set(suggestions.map(({ size }) => size).filter(Boolean));
+  if (!sizes.size) return <p>Warehouse size not reported</p>;
+  if (sizes.size === 1 && suggestions.every(({ size }) => size)) {
+    return <p>Suggested warehouse: {suggestions[0].size}</p>;
+  }
+  return (
+    <>
+      <p>{sizes.size > 1 ? 'Warehouse size varies by wave' : 'Warehouse size missing for some waves'}</p>
+      <ul aria-label="Suggested warehouse by wave" className="flex flex-wrap gap-x-4 gap-y-1">
+        {suggestions.map(({ wave, scope, size }) => (
+          <li key={wave}>{scope} ({wave}): {size || 'not reported'}</li>
+        ))}
+      </ul>
+    </>
+  );
+}
+
 /**
  * One card per parallel `batch_id` — the app twin of a `11_bulk_cockpit` scorecard card. It
  * REFLECTS the rollup (readiness, stats, recommended next) and TRIGGERS the four bulk jobs, the
@@ -107,24 +134,34 @@ export function BatchCard({
   const batchId = rollup.batch_id;
   const waveCount = rollup.total_count;
   const memberNames = members.map((m) => m.group_key || m.wave_id);
-  const warehouse = members[0]?.recommended_warehouse ?? '—';
 
-  const planResolved = typeof planRunId === 'string' && planRunId.length > 0;
+  const planResolved = !!planRunId && planRunId === rollup.plan_run_id
+    && members.length === waveCount && members.every((m) => m.plan_run_id === planRunId && m.batch_id === batchId);
   const gates = batchGates(rollup, planResolved);
-  const left = remainingToConvert(members);
+  const target = batchReviewTarget(rollup, members, planRunId);
+  const remaining = target && remainingToConvert(target.rows);
+  const { catalog, schema, user, workspaceHost, workspaceId, refreshToken } = useCatalog();
+  const location = useLocation();
+  // A config refresh can change workspace identity without changing the refresh token.
+  const reviewKey = JSON.stringify(
+    [location.key, catalog, schema, user, workspaceHost, workspaceId, refreshToken, target],
+    (key, value: unknown) => key === 'as_of' || key === 'batch_as_of' ? undefined : value,
+  );
   const isPrimary = (step: BulkStepValue) => recommended === step;
   const rolledBackNote = rolledBackStepNote(rollup);
+  const rechecks = rolledBackNote && isPrimary(BulkStep.DRY_RUN) ? rollup.dry_run_scopes ?? [] : [];
   const readerNote = readerStepNote(rollup);
 
   return (
-    <Card>
+    <Card className="min-w-0 [overflow-wrap:anywhere]">
       <CardHeader>
         <div className="flex flex-wrap items-start justify-between gap-3">
-          <div className="flex flex-col gap-1.5">
+          <div className="flex min-w-0 flex-col gap-1.5">
             <CardTitle className="font-mono">{batchId}</CardTitle>
             <CardDescription>
-              {waveCount} wave{waveCount === 1 ? '' : 's'} · degree {rollup.parallel_degree} (cap{' '}
-              {bulkMaxParallel})
+              {rollup.parallel_degree > 1
+                ? `Planned capacity: Up to ${rollup.parallel_degree} waves in parallel (default limit ${bulkMaxParallel})`
+                : 'One wave at a time'}
             </CardDescription>
           </div>
           <div className="flex flex-wrap items-center gap-2">
@@ -133,7 +170,7 @@ export function BatchCard({
                 variant="outline"
                 className="border-[var(--success-border)] text-[var(--success-foreground)]"
               >
-                Recommended next
+                Suggested batch
               </Badge>
             ) : null}
             <Badge
@@ -150,33 +187,39 @@ export function BatchCard({
           {members.map((m) => {
             const ready = m.wave_state === 'READY';
             return (
-              <Badge key={m.wave_id} variant="outline" className="font-mono text-[11px]">
+              <Badge key={m.wave_id} variant="outline" className="max-w-full font-mono text-[11px] whitespace-normal">
                 {(m.group_key || m.wave_id) + (ready ? ' \u2713' : '')}
               </Badge>
             );
           })}
         </div>
 
-        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
-          <span className="tabular-nums">
-            {rollup.table_count} table{rollup.table_count === 1 ? '' : 's'}
-          </span>
-          <span aria-hidden>·</span>
-          <span className="tabular-nums">{formatBytes(rollup.size_bytes)}</span>
-          <span aria-hidden>·</span>
-          <span className="tabular-nums">~{Math.round(rollup.est_copy_min)} min copy</span>
-          <span aria-hidden>·</span>
-          <span className="tabular-nums">≤{Math.round(rollup.max_downtime_min)} min downtime</span>
-          <span aria-hidden>·</span>
-          <span>{warehouse}</span>
+        <div className="space-y-1 text-xs tabular-nums text-muted-foreground">
+          <p>Batch plan: {BATCH_REVIEW_COPY.tables(rollup.table_count)} · {formatBytes(rollup.size_bytes)} · ~{Math.round(rollup.est_copy_min)} min copy</p>
+          {remaining && (
+            <p>Remaining to convert: {BATCH_REVIEW_COPY.tables(remaining.tables)} in {remaining.waves.length} wave{remaining.waves.length === 1 ? '' : 's'}</p>
+          )}
+          <p>Estimated table switch: {Math.round(rollup.max_downtime_min)} min. Workloads may stay paused longer.</p>
+          <WarehouseSizing members={members} />
         </div>
 
         <div className="flex flex-col gap-1 text-xs">
           <div>
-            <span className="text-muted-foreground">Recommended next: </span>
-            <span className="font-medium text-foreground">{STEP_LABEL[recommended]}</span>
+            <span className="text-muted-foreground">{recommendedBatch ? 'Suggested batch step' : 'Batch step'}: </span>
+            <span className="font-medium text-foreground">{STEP_LABEL[recommended] ?? 'Review outstanding work'}</span>
           </div>
+          {recommended === BulkStep.DONE && (
+            <p>This decision covers this batch only. Check Migration for held tables and Activity for individual runs.</p>
+          )}
           {rolledBackNote ? <p className="text-muted-foreground">{rolledBackNote}</p> : null}
+          {rollup.remaining_reasons && rollup.remaining_reasons !== rolledBackNote && (
+            <p>{rollup.remaining_reasons}</p>
+          )}
+          {!rollup.plan_finished && !!rollup.deferred_post_convert && (
+            <p>{BATCH_REVIEW_COPY.deferred(rollup.deferred_post_convert)}</p>
+          )}
+          {!rollup.next_step && <Link to="/runs" className="underline">Inspect Activity</Link>}
+          {gates.convert.enabled && !target && <p role="status">{BATCH_REVIEW_COPY.unavailable}</p>}
           {readerNote ? (
             <p className="text-[var(--warning-foreground)]">
               {readerNote}{' '}
@@ -192,26 +235,37 @@ export function BatchCard({
           ))}
         </div>
 
+        <p className="text-xs text-muted-foreground">Check marks show reported readiness or step order, not verification of a run.</p>
         <Stepper variant="bracket" steps={bracketSteps(rollup, recommended)} />
 
+        {rechecks.length > 0 && <p className="text-sm">{REVIEW_ENTRY.schemaWarning}</p>}
         <div className="flex flex-wrap items-center gap-2">
-          {rolledBackNote
-            ? (rollup.dry_run_scopes ?? []).map((d) => (
-                <JobTriggerDialog
-                  key={`${d.catalog_filter}.${d.schema_filter}`}
-                  alias="dry_run"
-                  {...dialogProps(DIALOG_COPY.bulkRecheck, {
-                    scope: `${d.catalog_filter}.${d.schema_filter}`,
-                    wave: d.wave_id,
-                  })}
-                  triggerVariant={isPrimary(BulkStep.DRY_RUN) ? 'default' : 'secondary'}
-                  triggerSize="sm"
-                  triggerDisabled={!gates.dryRun.enabled}
-                  disabledReason={gates.dryRun.reason}
-                  params={{ catalog_filter: d.catalog_filter, schema_filter: d.schema_filter }}
-                />
-              ))
-            : null}
+          {rechecks.map((d) => {
+            // The shared rollup trims group keys and expands catalog groups to '*'.
+            // Only launch from an unchanged, named schema in the original wave.
+            const member = members.find((m) => m.wave_id === d.wave_id);
+            const scope = exactSchemaScope(member?.group_key);
+            if (!scope || scope.label !== `${d.catalog_filter}.${d.schema_filter}` || !validTriggerParams('dry_run', scope.params)) {
+              const query = planResolved && planRunId ? new URLSearchParams({ plan: planRunId, wave: d.wave_id }) : null;
+              return (
+                <Link key={d.wave_id} className="text-sm underline" to={query ? `/waves?${query}` : '/waves'}>
+                  Inspect {d.wave_id} and choose individual schemas
+                </Link>
+              );
+            }
+            return (
+              <JobTriggerDialog
+                key={scope.label}
+                alias="dry_run"
+                {...dialogProps(REVIEW_ENTRY.dryRun, { scope: scope.label })}
+                triggerVariant="default"
+                triggerSize="sm"
+                triggerDisabled={!gates.dryRun.enabled}
+                disabledReason={gates.dryRun.reason}
+                params={scope.params}
+              />
+            );
+          })}
           <JobTriggerDialog
             alias="bulk_freeze"
             {...dialogProps(DIALOG_COPY.bulkPausePlan, { scope: batchId })}
@@ -253,37 +307,7 @@ export function BatchCard({
             params={{ plan_run_id: planRunId ?? undefined, batch_id: batchId, confirm_execute: true }}
             confirmText={batchId}
           />
-          <JobTriggerDialog
-            alias="bulk_convert"
-            {...dialogProps(gates.resume ? DIALOG_COPY.bulkResume : DIALOG_COPY.bulkConvert, { scope: batchId })}
-            triggerVariant="destructive"
-            triggerSize="sm"
-            triggerDisabled={!gates.convert.enabled}
-            disabledReason={gates.convert.reason}
-            affected={
-              gates.resume
-                ? { count: left.tables, scope: batchId, names: left.waves }
-                : { count: rollup.table_count, scope: batchId, names: memberNames }
-            }
-            notes={
-              <span>
-                You can undo this for 14 days. After that the old files are removed.
-              </span>
-            }
-            preflightSlot={
-              <BulkPrechecksPanel members={members} resume={gates.resume} cap={bulkMaxParallel} />
-            }
-            params={{
-              plan_run_id: planRunId ?? undefined,
-              batch_id: batchId,
-              confirm_compaction_paused: true,
-            }}
-            confirmText={batchId}
-            confirmVariant="destructive"
-            acknowledgement={
-              (rollup.readers_attention ?? 0) > 0 ? { label: SECTION_COPY.gate.readersAck.subtitle } : undefined
-            }
-          />
+          <BatchReviewDialog key={reviewKey} target={target} reason={gates.convert.reason} />
           <JobTriggerDialog
             alias="bulk_validate"
             {...dialogProps(DIALOG_COPY.bulkCheck, { scope: batchId })}
@@ -313,11 +337,14 @@ export function BatchCard({
             confirmText={batchId}
           />
         </div>
+        {target && (
+          <BulkPrechecksPanel key={reviewKey} members={members} planRunId={target.plan_run_id} cap={bulkMaxParallel} />
+        )}
         {gates.finishKind ? (
           <div className="flex flex-col gap-2 border-t border-border pt-3">
             <span className="text-xs text-muted-foreground">
-              Finish step for the whole batch ({rollup.finish_step ? STEP_LABEL[rollup.finish_step] : 'finish'}). One launch covers every
-              wave; waves that don’t need it are skipped.
+              Finish step for the whole batch ({rollup.finish_step ? STEP_LABEL[rollup.finish_step] : 'finish'}).
+              Review all member waves before confirming.
             </span>
             <FinishStepCta
               kind={gates.finishKind}

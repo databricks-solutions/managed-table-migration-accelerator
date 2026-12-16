@@ -74,7 +74,7 @@ export function WavePicker({
           aria-expanded={open}
           disabled={disabled}
           title={forcedDisabled && disabledHint ? disabledHint : undefined}
-          className="w-full justify-between font-normal"
+          className="h-auto min-h-9 w-full justify-between text-left font-normal whitespace-normal [overflow-wrap:anywhere]"
         >
           <span className={selected ? undefined : 'text-muted-foreground'}>
             {selected
@@ -84,9 +84,9 @@ export function WavePicker({
           <ChevronsUpDown className="ml-2 size-4 shrink-0 opacity-50" />
         </Button>
       </PopoverTrigger>
-      <PopoverContent className="w-[--radix-popover-trigger-width] p-0" align="start">
-        <Command>
-          <CommandInput placeholder="Search by label, id, bucket, state, schema…" />
+      <PopoverContent aria-label="Choose a wave" className="w-[min(32rem,90vw)] p-0" align="start">
+        <Command label="Search waves by label, ID, bucket, state or schema">
+          <CommandInput placeholder="Search waves…" />
           <CommandList>
             <CommandEmpty>No matching wave.</CommandEmpty>
             {groups.map((group) => (
@@ -105,16 +105,16 @@ export function WavePicker({
                       className={`mr-2 size-4 shrink-0 ${o.wave_id === value ? 'opacity-100' : 'opacity-0'}`}
                     />
                     <div className="flex min-w-0 flex-1 flex-col">
-                      <div className="flex items-center gap-2">
-                        <span className="truncate text-sm">{o.wave_label}</span>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="text-sm [overflow-wrap:anywhere]">{o.wave_label}</span>
                         <Badge variant="outline" className="shrink-0 text-[10px]">
                           {o.wave_state}
                         </Badge>
-                        <span className="shrink-0 text-[10px] tabular-nums text-muted-foreground">
-                          {o.total_tables} table{o.total_tables === 1 ? '' : 's'}
+                        <span className="text-xs tabular-nums text-muted-foreground">
+                          {o.total_tables === null ? 'Table count unknown' : `${o.total_tables} table${o.total_tables === 1 ? '' : 's'}`}
                         </span>
                       </div>
-                      <span className="truncate font-mono text-[10px] text-muted-foreground">
+                      <span className="font-mono text-xs text-muted-foreground [overflow-wrap:anywhere]">
                         {o.wave_id}
                         {o.group_key ? ` · ${o.group_key}` : ''}
                       </span>

@@ -1,9 +1,12 @@
-import { Spinner } from '@databricks/appkit-ui/react';
+import { useState } from 'react';
+import { Button, Spinner } from '@databricks/appkit-ui/react';
 import { CircleCheck, Clock, TriangleAlert } from 'lucide-react';
 import { useBulkConvertPreflight } from '../../hooks/useBulkConvertPreflight';
+import { BATCH_REVIEW_COPY } from './batchReviewCopy';
 import {
   bulkPrecheckCopy,
   bulkPreflightTargets,
+  checkedWavePreview,
   rollupBulkPrechecks,
   type BulkPreflightMember,
 } from './bulkPrechecks.pure';
@@ -12,23 +15,29 @@ import {
 // conflict (parallelism.py wave_conflict_edges), so two never share a batch. Same names as BatchCard.
 const memberLabel = (m: BulkPreflightMember) => m.group_key || m.wave_id;
 
-/**
- * Per-member pre-convert checks for a bulk convert (design §8 Q2): the one-wave gate's four facts,
- * one `wave:<id>` preflight per member it converts. Render it only inside the open confirm (its
- * reads fire on mount). A preview — the bulk convert re-checks every gate per member and refuses.
- */
-export function BulkPrechecksPanel({
-  members,
-  resume,
-  cap,
-}: {
+interface Props {
   members: readonly BulkPreflightMember[];
-  resume: boolean;
+  planRunId: string;
   cap: number;
-}) {
-  const { checked, unchecked } = bulkPreflightTargets(members, resume, cap);
+}
+
+/** Wave reads are an explicit, optional inspection. They cannot supply batch consent. */
+export function BulkPrechecksPanel(props: Props) {
+  const [open, setOpen] = useState(false);
+  return (
+    <div>
+      <Button type="button" variant="ghost" size="sm" aria-expanded={open} onClick={() => setOpen(!open)}>
+        {open ? BATCH_REVIEW_COPY.hidePreviews : BATCH_REVIEW_COPY.previews}
+      </Button>
+      {open && <WaveChecks {...props} />}
+    </div>
+  );
+}
+
+function WaveChecks({ members, planRunId, cap }: Props) {
+  const { checked, unchecked } = bulkPreflightTargets(members, cap);
   const results = useBulkConvertPreflight(checked.map((m) => ({ wave_id: m.wave_id, label: memberLabel(m) })));
-  const summary = rollupBulkPrechecks(results);
+  const summary = rollupBulkPrechecks(results.map((m) => checkedWavePreview(planRunId, m)));
 
   return (
     <div className="rounded-lg border border-border p-3">

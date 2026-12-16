@@ -42,6 +42,22 @@ def _docs() -> dict:
     return out
 
 
+def test_knowledge_requires_a_current_publication_and_deliberate_recovery():
+    docs = _docs()
+    for topic in ("reading_the_control_tables", "next_step_and_operations"):
+        for field in ("snapshot_id", "as_of", "plan_run_id", "evidence_complete", "disposition",
+                      "plan_finished", "remaining_reasons", "UNKNOWN"):
+            assert field in docs[topic]
+    for value in ("NOT_ASSESSED", "EMPTY", "NEEDS_PLAN", "ACTIVE", "REVIEW", "FINISHED",
+                  "RECOVERY", "PENDING_RESTART", "VALIDATION"):
+        assert value in docs["next_step_and_operations"]
+    for token in ("expected_plan_run_id", "expected_scope_digest", "expected_batch_digest", "confirm_vacuum_window"):
+        assert token in docs["job_commands"]
+    for text in docs.values():
+        assert not re.search(r"17\.[02]\b|otherwise derive the step|a re-run resumes|or resume it|"
+                             r"confirm_vacuum_window=true|an interrupted (?:run|conversion) resumes", text, re.I)
+
+
 _LINK = re.compile(r"\]\(([^)#\s]+\.md)(?:#[^)]*)?\)")
 
 

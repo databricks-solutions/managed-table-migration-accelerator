@@ -133,25 +133,6 @@ def sql_dicts(statement: str) -> list[dict]:
     return [dict(zip(cols, row)) for row in data]
 
 
-def _to_dt(v):
-    """Coerce a warehouse TIMESTAMP (returned as a STRING by the statement-execution API) to a
-    ``datetime`` so the pure builders — which in the notebooks receive real ``asDict()`` timestamps
-    — get the same shape. ``None``/blank/unparseable → ``None`` (treated as not-stale downstream).
-    """
-    if v is None or isinstance(v, datetime):
-        return v
-    s = str(v).strip().replace("Z", "+00:00")
-    if not s:
-        return None
-    try:
-        return datetime.fromisoformat(s)
-    except ValueError:
-        try:
-            return datetime.fromisoformat(s[:19].replace("T", " "))
-        except ValueError:
-            return None
-
-
 def _scope_pred(scope: str | None, *, cat_col: str = "catalog", sch_col: str = "schema") -> str:
     """A ``catalog.schema`` filter as a leading WHERE clause (blank = all in-scope)."""
     if scope and "." in scope:
@@ -168,9 +149,9 @@ def _read_builder_inputs(scope: str | None, *, runbook: bool = False
     export and the view); the digest keeps the OPEN/IN_PROGRESS ``action_queue_open`` read."""
     pred = _scope_pred(scope)
 
-    def _rows(fqn: str, extra: str = "") -> list[dict]:
+    def _rows(fqn: str, extra: str = "", projection: str = "*") -> list[dict]:
         try:
-            return sql_dicts(f"SELECT * FROM {fqn}{extra}")
+            return sql_dicts(f"SELECT {projection} FROM {fqn}{extra}")
         except Exception as e:  # noqa: BLE001
             warn(f"read {fqn} failed (grants/runtime) — treated as empty", str(e)[:120])
             return []
@@ -181,13 +162,15 @@ def _read_builder_inputs(scope: str | None, *, runbook: bool = False
                     (pred + " AND" if pred else " WHERE") + f" status IN ({act_statuses})")
     else:
         act = _rows(ax.action_queue_open_view_fqn(CATALOG, CONTROL_SCHEMA), pred)
-    led = _rows(ex.freeze_ledger_fqn(CATALOG, CONTROL_SCHEMA), pred)
-    # The stale-freeze age math (digest.freeze_staleness) needs a real datetime, but the
-    # statement-execution API returns TIMESTAMP columns as strings — coerce the freeze timestamps.
-    for lr in led:
-        for col in ("frozen_at", "unfrozen_at", "rolled_back_at"):
-            if col in lr:
-                lr[col] = _to_dt(lr.get(col))
+    # Statement execution delivers strings. Restore Spark's typed inputs before checking proof.
+    led = []
+    for row in _rows(ex.freeze_ledger_fqn(CATALOG, CONTROL_SCHEMA), pred, ", ".join(ex.ledger_projection())):
+        for col, dtype in ex.LEDGER_COLUMNS:
+            if dtype == "TIMESTAMP" and row[f"{col}_us"] is not None:
+                row[f"{col}_us"] = int(row[f"{col}_us"])
+            elif dtype == "BOOLEAN" and row[col] is not None:
+                row[col] = {"true": True, "false": False}[str(row[col]).lower()]
+        led.append(ex.decode_ledger_row(row))
     blk_pred = (pred + " AND" if pred else " WHERE") + " blockers IS NOT NULL"
     blk = _rows(f"{CATALOG}.{CONTROL_SCHEMA}.table_manifest", blk_pred)
     return act, led, blk

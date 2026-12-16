@@ -1,8 +1,10 @@
 import type { IncomingHttpHeaders } from 'node:http';
 import { appSdk } from '../sdk/workspace.js';
-import { migrationJobs, skipsActiveRunGuard } from './job-params.js';
+import { skipsActiveRunGuard, triggerParams } from './job-params.js';
 import { jobIdFor } from './job-registry.js';
 import { applyOperator, resolveOperator } from './operator.js';
+import { supportsReviewedJob } from './review-capability.js';
+import { readRollbackImpact } from '../mcp/rollback-impact.js';
 import { pingTrigger, type TriggerSurface } from '../telemetry/ping.js';
 
 /**
@@ -43,11 +45,20 @@ export type TriggerResult = {
   run_page_url: string | null;
 };
 
+export function requiresJobReview(alias: string): alias is 'convert' | 'bulk_convert' | 'rollback' | 'cleanup' {
+  return alias === 'convert' || alias === 'bulk_convert' || alias === 'rollback' || alias === 'cleanup';
+}
+
+const invalidRecovery = {
+  rollback: 'Invalid rollback parameters. Review the exact historical impact first; supply its expected_recovery_digest, selector and a nonblank reason.',
+  cleanup: 'Cleanup requires one exact full_name and explicit confirm_vacuum=true. Estate cleanup and permission handback are unavailable here.',
+};
+
 /**
  * Shared trigger path for BOTH the HTTP route and the MCP server. Validates against the SAME
  * per-alias Zod schema the UI uses (.strict() + selector .refine()s = the safety authority),
- * guards against a concurrent active run (409), injects the operator server-side, and fires
- * jobs.runNow with the request id as the idempotency token. No behavior change vs. the route.
+ * guards against a concurrent active run (409), injects the operator server-side, verifies
+ * deployed conversion/recovery jobs and fires jobs.runNow with the request id as the idempotency token.
  * After a successful launch it fires a best-effort usage ping (alias + surface only; never the
  * parameters or the operator) that can neither fail nor delay the trigger.
  */
@@ -56,14 +67,14 @@ export async function triggerAlias(
   rawParams: unknown,
   opts: { headers: IncomingHttpHeaders; requestId: string; surface?: TriggerSurface },
 ): Promise<TriggerResult> {
-  const jobCfg = migrationJobs.jobs?.[alias];
-  if (!jobCfg?.params) throw new TriggerError(404, `Unknown job alias: ${alias}`);
+  const schema = triggerParams(alias);
+  if (!schema) throw new TriggerError(404, `Unknown job alias: ${alias}`);
 
-  const parsed = jobCfg.params.safeParse(rawParams ?? {});
+  const parsed = schema.safeParse(rawParams ?? {});
   if (!parsed.success) {
     throw new TriggerError(
       400,
-      'Invalid job parameters',
+      alias === 'rollback' || alias === 'cleanup' ? invalidRecovery[alias] : 'Invalid job parameters',
       parsed.error.issues.map((i: { path: PropertyKey[]; message: string }) => ({
         path: i.path.map(String).join('.'),
         message: i.message,
@@ -71,12 +82,16 @@ export async function triggerAlias(
     );
   }
 
+  const reviewed = requiresJobReview(alias);
   const jobId = jobIdFor(alias);
-  if (jobId == null) throw new TriggerError(500, `No job id configured for ${alias} (set DATABRICKS_JOB_${alias.toUpperCase()})`);
+  if (jobId == null || (reviewed && (jobId <= 0 || !Number.isSafeInteger(jobId)
+    || process.env[`DATABRICKS_JOB_${alias.toUpperCase()}`] !== String(jobId)))) {
+    throw new TriggerError(500, `No valid job id configured for ${alias} (set DATABRICKS_JOB_${alias.toUpperCase()})`);
+  }
 
   const sdk = appSdk();
 
-  // 409 active-run guard (identical to job-trigger.ts): block a fresh trigger while one runs.
+  // 409 active-run guard: block a fresh trigger while one runs.
   // A team-pin change is the one exception: the conductor job queues it (skipsActiveRunGuard).
   if (!skipsActiveRunGuard(alias, parsed.data)) {
     for await (const run of sdk.activeRuns(jobId)) {
@@ -96,6 +111,24 @@ export async function triggerAlias(
   }
   const finalParams = applyOperator(alias, jobParameters, resolveOperator(opts.headers));
 
+  if (alias === 'rollback') {
+    const { reason: _reason, expected_recovery_digest, ...selector } = jobParameters;
+    const impact = await readRollbackImpact(selector);
+    if (!impact.complete) throw new TriggerError(503, impact.reason ?? 'Incomplete historical rollback impact.');
+    if (impact.expected_recovery_digest !== expected_recovery_digest) {
+      // This approval is invalid, not retryable. The client reserves 409 for an active run.
+      throw new TriggerError(400, 'Rollback impact changed or no matching work remains. Stop and review the exact historical selector again.');
+    }
+  }
+
+  // An older job can silently ignore new job parameters. Check the same binding used
+  // below, even if preflight already succeeded, and never retry without its constraints.
+  if (reviewed && !(await supportsReviewedJob(alias, { jobId, sdk }))) {
+    if (alias === 'rollback' || alias === 'cleanup') {
+      throw new TriggerError(503, `Cannot verify the deployed ${alias} job supports cycle-v1. Check the deployment and repeat review.`);
+    }
+    throw new TriggerError(503, `Cannot verify reviewed conversion support for ${alias}. Check the deployed job and repeat preflight.`);
+  }
   const resp = await sdk.runNow({
     job_id: jobId,
     idempotency_token: opts.requestId,

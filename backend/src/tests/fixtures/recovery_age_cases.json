@@ -1,0 +1,77 @@
+[
+  {
+    "id": "R02-second-before",
+    "start": "2026-01-01T00:00:00Z", "end": "2026-01-01T00:00:00Z", "now": "2026-01-14T23:59:59Z",
+    "rollback": true, "cleanup": false, "disposition": "ROLLBACK", "reason": "before_rollback_deadline"
+  },
+  {
+    "id": "R02-exact-1209600-seconds",
+    "start": "2026-01-01T00:00:00Z", "end": "2026-01-01T00:00:00Z", "now": "2026-01-15T00:00:00Z",
+    "rollback": false, "cleanup": false, "disposition": "HOLD", "reason": "at_deadline"
+  },
+  {
+    "id": "R02-second-after",
+    "start": "2026-01-01T00:00:00Z", "end": "2026-01-01T00:00:00Z", "now": "2026-01-15T00:00:01Z",
+    "rollback": false, "cleanup": true, "disposition": "CLEANUP", "reason": "after_cleanup_deadline"
+  },
+  {
+    "id": "R02-microsecond-before-start-cutoff",
+    "start": "2026-01-01T05:30:00.123456+05:30", "end": "2026-01-01T01:00:00.654321Z", "now": "2026-01-15T00:00:00.123455Z",
+    "rollback": true, "cleanup": false, "disposition": "ROLLBACK", "reason": "before_rollback_deadline"
+  },
+  {
+    "id": "R02-at-start-cutoff",
+    "start": "2026-01-01T05:30:00.123456+05:30", "end": "2026-01-01T01:00:00.654321Z", "now": "2026-01-14T19:00:00.123456-05:00",
+    "rollback": false, "cleanup": false, "disposition": "HOLD", "reason": "at_deadline"
+  },
+  {
+    "id": "R02-between-cutoffs",
+    "start": "2026-01-01T00:00:00.123456Z", "end": "2026-01-01T01:00:00.654321Z", "now": "2026-01-15T00:30:00Z",
+    "rollback": false, "cleanup": false, "disposition": "HOLD", "reason": "uncertainty_gap"
+  },
+  {
+    "id": "R02-at-end-cutoff",
+    "start": "2026-01-01T00:00:00.123456Z", "end": "2025-12-31T20:00:00.654321-05:00", "now": "2026-01-15T01:00:00.654321Z",
+    "rollback": false, "cleanup": false, "disposition": "HOLD", "reason": "at_deadline"
+  },
+  {
+    "id": "R02-microsecond-after-end-cutoff",
+    "start": "2026-01-01T00:00:00.123456Z", "end": "2025-12-31T20:00:00.654321-05:00", "now": "2026-01-15T01:00:00.654322Z",
+    "rollback": false, "cleanup": true, "disposition": "CLEANUP", "reason": "after_cleanup_deadline"
+  },
+  {
+    "id": "R02-missing-start",
+    "start": null, "end": "2026-01-01T01:00:00Z", "now": "2026-02-01T00:00:00Z",
+    "rollback": false, "cleanup": false, "disposition": "UNVERIFIABLE", "reason": "invalid_start"
+  },
+  {
+    "id": "R02-missing-end",
+    "start": "2026-01-01T00:00:00Z", "end": null, "now": "2026-01-02T00:00:00Z",
+    "rollback": false, "cleanup": false, "disposition": "UNVERIFIABLE", "reason": "invalid_end"
+  },
+  {
+    "id": "R02-missing-clock",
+    "start": "2026-01-01T00:00:00Z", "end": "2026-01-01T01:00:00Z", "now": null,
+    "rollback": false, "cleanup": false, "disposition": "UNVERIFIABLE", "reason": "invalid_now"
+  },
+  {
+    "id": "R02-future-end",
+    "start": "2026-01-01T00:00:00Z", "end": "2026-01-01T01:00:00.000001Z", "now": "2026-01-01T01:00:00Z",
+    "rollback": false, "cleanup": false, "disposition": "UNVERIFIABLE", "reason": "future_conversion"
+  },
+  {
+    "id": "R02-reversed-in-utc",
+    "start": "2026-01-01T00:00:00-02:00", "end": "2026-01-01T01:00:00Z", "now": "2026-01-02T00:00:00Z",
+    "rollback": false, "cleanup": false, "disposition": "UNVERIFIABLE", "reason": "reversed_bounds"
+  },
+  {
+    "id": "R02-unproven-zone",
+    "start": "2026-01-01 00:00:00", "end": "2026-01-01T01:00:00Z", "now": "2026-01-02T00:00:00Z",
+    "rollback": false, "cleanup": false, "disposition": "UNVERIFIABLE", "reason": "invalid_start"
+  },
+  {
+    "id": "R02-malformed",
+    "start": "2026-01-01T00:00:00Z", "end": "2026-02-30T00:00:00Z", "now": "2026-04-01T00:00:00Z",
+    "rollback": false, "cleanup": false, "disposition": "UNVERIFIABLE", "reason": "invalid_end"
+  }
+]

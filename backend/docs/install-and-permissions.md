@@ -339,16 +339,62 @@ carries the same advice: [Recommended installer](../../docs/00-installation.md#r
    still needs; the convert runs.
 6. **Cleanup, then a person takes `MANAGE` back.** The second test in section 3 rules out the jobs'
    identity revoking its own schema `MANAGE`. So:
-   - `07`, as the jobs' identity, revokes what Authorize added (table-level `MODIFY`, and any
-     table-level `MANAGE`), which works because schema `MANAGE` covers the tables below it.
-   - Once the schema's last table is `CLEANED` or `ROLLED_BACK` (after the 14-day window, because
-     `UNSET MANAGED` needs the same rights), `07` marks that schema's `MANAGE` row ready to hand
-     back and opens the existing `RESTORE_OWNERSHIP` action with the exact `REVOKE`. That kind is
-     already the post-convert partner of `LEASE_OWNERSHIP` and never holds a wave.
-   - The installer runs `action=revoke_convert`, from any front door. It revokes every still-held
-     `added` row for the ready schemas, in undo order (table privileges, then schema `MANAGE`),
-     reads each back, stamps `revoked_at`, and closes the action. In the app this is one button
-     on the open `RESTORE_OWNERSHIP` item.
+   - `07`, as the jobs' identity, uses `confirm_execute=true` to revoke verified
+     additions by Authorize only. Legacy leases have no immutable UC table ID:
+     review them manually. `07` never transfers ownership. `confirm_vacuum=true`
+     is a separate approval for post-window VACUUM, never a permission approval.
+   - Even with both flags false, `07` can mark an installer `MANAGE` grant
+     `HANDBACK_READY` and open or reopen a nonblocking `RESTORE_OWNERSHIP`
+     action with the exact `REVOKE`. It does not revoke that grant.
+   - The installer previews `action=revoke_convert` and approves the matching
+     hand-back plan. The revoke runs as the person, not the app or job identity.
+
+### Hand-back rules v3
+
+`PLAN_RULES_VERSION = "3"` applies to Python and the app mirror, including MCP.
+Discard old previews. `plan_id` is the first 12 hex digits of SHA-256 over
+the rules version and sorted, distinct installer lines. Grants and revokes use
+different keys. Notebook and CLI allow an optional pin with `confirm_grants`;
+app and MCP apply require the matching ID. For hand-back use `handback.plan_id`,
+not the grant plan ID. This change does not alter install/check scope expansion.
+
+- **Select, then verify.** With no scopes, `revoke_convert` considers only rows
+  marked ready; other held grants wait. Naming a scope can select an active
+  `GRANTED` row but cannot establish readiness. A schema cannot select its
+  parent catalog grant. Require one consistent installer ledger key per physical
+  grant, real `MANAGE`, `added=true`, `prior_held=false` and no conflicting
+  successful installer history. Unknown prior rights are never treated as added.
+- **Read all dependencies.** Check counts on stored scopes, ledger, installer
+  history and manifest reads. Every covered schema needs a nonempty set of
+  unique, unclaimed `CLEANED` or `ROLLED_BACK` members. Include missing table
+  dependencies from held grants/leases and schemas known only from stored scopes
+  or held schema grants. A missing, truncated, ambiguous or denied read cannot
+  authorize a revoke. A window estimate is advisory; time alone, PO skip,
+  a stale ready flag or a `DROPPED` table is not terminal proof.
+- **Respect the job scope.** `07` evaluates dependencies before applying its
+  shared table cap. A run-now call selects one exact `full_name`; it cannot
+  release a multi-table grant even when all members are terminal. Estate scope
+  requires explicit opt-in and a verified scheduled run. See the
+  [cleanup contract](./contracts/jobs.md#11-job_07_post_convert_cleanup).
+- **Recheck each item.** Append `INSTALL_REVOKE/STARTED`, reread dependencies,
+  and issue only a still-approved statement. Record success or failure; after
+  success mark the ledger `REVOKED`. Check individual
+  outcomes: this is not an atomic batch. Unlike `07`'s Authorize revocation,
+  installer hand-back does not independently verify absence with `SHOW GRANTS`.
+- **Reconcile the reminder separately.** No installer entry point writes
+  `migration_actions`. A later `07` closes a matching pending action only when
+  the complete, unchanged terminal membership fits its scope and budget and the
+  ledger still uniquely proves revocation. This works with both approvals off,
+  even without newly ready grants. A stale reminder is not a reason to revoke again.
+
+**Upgrade compatibility.** The installer can run before stage bootstrap. Its SQL
+uses the historical 25 named `audit_log` fields, omitting `operation_id`,
+`conversion_cycle_id` and `uc_table_id`. Those remain NULL on installer events.
+This does not make old tables recovery-ready: hand-back needs manifest owner
+visibility, and cycle reads require the new columns and actual evidence. Run
+compatible setup/bootstrap to reconcile existing tables in place; never backfill
+proof from a name or timestamp. Mixed-version installs, live grants and concurrent
+changes still require workspace qualification.
 
 **Stricter option: convert rights per wave** (`convert_rights=per_wave`). Step 3 grants Control,
 Look and Read only. Before each wave converts, the installer runs `action=grant_convert` with the
@@ -357,15 +403,15 @@ stops before any grant) and the latest `convert_authority` verdicts, and plans `
 schema still missing it: one dry run, one confirm, recorded with the `wave_id` and handed back the
 same way. The app's convert-permission panel offers the same step as a button.
 
-**Changing your mind at any time.** Convert rights are not a stored setting; they are grants, and
+**Changing the policy for later waves.** Convert rights are not a stored setting; they are grants, and
 every gate reads them live (`convert_authority` is refreshed by the dry run, and `04` re-checks it
-before any mutation). So the customer can move between the two whenever they like:
+before any mutation). Existing grants remain subject to the hand-back rules:
 
 | You want | Do this | What the tool does with it |
 |---|---|---|
 | All at once from now on | Re-run the installer (any door) with `convert_rights=all_at_once` | Grants `MANAGE` on every scope not yet covered; recorded, so it is handed back at the end |
 | All at once, granted your own way | Run `GRANT MANAGE ON SCHEMA …` (or `ON CATALOG …`) yourself | Counts immediately. Not in `ownership_ledger`, so it is treated as held before and never revoked: your standing choice |
-| Per wave from now on | Run `action=revoke_convert` for the schemas with no convert in progress, then use `grant_convert` per wave | Revokes only what the tool granted. It refuses a schema with a table still inside its 14-day rollback window, because rollback needs those rights |
+| Per wave from now on | Use `grant_convert` per wave; preview `revoke_convert` for completed scopes | Only complete, unclaimed terminal scopes qualify. No running conversion is not enough. |
 | One more wave now | `action=grant_convert` with the wave | As the per-wave option |
 
 A grant made outside the tool can never be revoked by it: `07` and `revoke_convert` touch only rows
@@ -740,8 +786,8 @@ implemented, the docs must **show** each step, not only describe it.
 | 10 | How do the doors share state? | The `migration_scope` control table holds the chosen scopes; `ownership_ledger` and `audit_log` hold what was granted. Any door can pick up where another stopped. |
 | 11 | Can the UI change who the jobs run as? | No. The bundle owns `run_as`, so the app shows the identity and generates the change; the installer applies it with a redeploy (section 5). |
 | 12 | Who may write the install records? | Members of `installer_group`, granted by setup (section 19.4). Blank falls back to the installer granting themselves the access. Only members can **Grant** in the app. |
-| 13 | How is an approved plan pinned? | An optional `plan_id` fingerprint over the intended grants at every door; a manual grant after review does not invalidate it (CUJ-5). |
-| 14 | How is the tool uninstalled? | `action=uninstall`, notebook and CLI only: dry run first, revokes only what the tool recorded as added, refused inside any 14-day window, never touches data; then `bundle destroy` (CUJ-12). |
+| 13 | How is an approved plan pinned? | Rules v3 `plan_id`: optional notebook/CLI, required app/MCP apply. A manual grant after review does not change the intended grants (CUJ-5). |
+| 14 | How is the tool uninstalled? | `action=uninstall`, notebook and CLI only: preview first, require a complete terminal estate, revoke proven additions only, never touch data (CUJ-12). |
 
 ## 14. Contract and doc changes this implies
 
@@ -956,7 +1002,7 @@ or `--output json`. Each line carries its set (Control, Look, Read, Change), gra
 privilege and reason, and the plan has a fingerprint (`plan_id`). The fingerprint covers the
 **intended** grants, before already-present ones are subtracted, so a grant someone makes by hand
 after the review does not invalidate it; it is simply skipped as present. The reviewer approves
-that fingerprint. Applying with `plan_id` (optional at every door) refuses to run if the intended
+that fingerprint. Applying with `plan_id` (optional only in the notebook and CLI) refuses to run if the intended
 grants changed since (a new scope, a changed jobs' identity, a release that changes the plan
 rules) and prints the difference. After
 applying, `audit_log` holds one `INSTALL_GRANT` row per statement with who ran it, through which
@@ -980,10 +1026,9 @@ re-checks every table.
 
 ### CUJ-8 · Hand convert rights back at the end
 
-As each schema's last table reaches `CLEANED` or `ROLLED_BACK`, `07` opens a `RESTORE_OWNERSHIP`
-item. **Do by hand** lists them with **Hand back** (or `--action revoke_convert`). The revoke runs as
-the signed-in installer, is read back, and closes the item. A schema with a table still inside its
-14-day rollback window is refused with that reason and the date it becomes possible.
+Review installer `MANAGE` items with **Hand back** or `--action revoke_convert`.
+The signed-in installer rechecks [all dependencies](#hand-back-rules-v3) before each
+revoke. A displayed window estimate is not a promise that a scope will be ready then.
 
 ### CUJ-9 · Move production off the app's service principal
 
@@ -1020,9 +1065,12 @@ Everything else in the app works as before.
 
 ### CUJ-12 · Uninstall
 
-`action=uninstall` (notebook or CLI only) dry-runs a list of every grant the tool made that is still
-held, from `audit_log` and `ownership_ledger`, and revokes them on confirm. It refuses while any
-table is inside its 14-day rollback window. It does not touch data: converted tables stay MANAGED,
+`action=uninstall` (notebook or CLI only) previews proven installer SQL grants from
+`audit_log` and `ownership_ledger`. It refuses an empty, incomplete, claimed or
+nonterminal estate, ambiguous grant history or unproven prior rights. It keeps the
+installer's own record access for audit and lists those statements for a human to
+review last. Job and folder permissions are not SQL revokes. Inspect partial
+results before teardown. It does not touch data: converted tables stay MANAGED,
 and the control schema stays until someone drops it. Then `databricks bundle destroy` removes the
 jobs, dashboard and app (and with the app, its service principal).
 
@@ -1054,7 +1102,7 @@ Every row runs as the jobs' identity.
 | Authorize (`03d`) | Grants | `GRANT` on in-scope tables | None | Change |
 | Convert, rollback (`04`, `06`) | Tables | `SET MANAGED`, `UNSET MANAGED` | None | Read + Change |
 | Validate (`05`) | Tables | Control tables only | None | Read |
-| Cleanup (`07`) | Ledger | `REVOKE` of Authorize's grants; post-window `VACUUM` when PO is off | None | Change |
+| Cleanup (`07`) | Ledger | Separately approved Authorize revoke and post-window VACUUM with live PO off; manual legacy lease review | None | Change |
 | Re-share, Compatibility Mode, optimize (`08`, `08b`, `08c`) | Shares, table properties | `ALTER SHARE`, table properties, clustering | Jobs API (retire checks) | Change; share ownership, else MANUAL |
 | Get-started, campaign, bulk, cockpits (`09`, `10`, `11`–`11e`) | Control tables | Nothing directly | Launches other jobs (`run_now`, `run_job_task`) | Run permission on the bundle's jobs (19.4) |
 | Setup (`99`) | Control tables | Creates the control schema and tables, the Genie space; grants Control to the app's service principal | Genie API | `CREATE SCHEMA` on the control catalog; `CAN_USE` on the warehouse |
@@ -1341,11 +1389,11 @@ workspace, and each is covered by a test or a live check.
 | Convert gate after a grant | Shows the new rights at once | The convert gate shows the stored `convert_authority` verdict, which the jobs write. The app grants, but it never writes a verdict, so the gate updates on the next dry run, Authorize, or Refresh the next step. |
 | Folder and jobs permission lines | Read back like the SQL grants | The app cannot read workspace permissions for you, so those two lines read "not checked" in Settings and name who can grant them. The notebook and CLI read them back. |
 | Jobs count in the rights check | "all N jobs agree" | The app counts the jobs it is bound to (19), the notebook and CLI count every job of the deployment (24). Both check the same identity. |
-| Hand-back plan id | One plan id format | A hand-back or uninstall plan has its own fingerprint (`revoke=True`), so a grant plan id can never apply a revoke. |
-| Hand-back with no scopes | Revokes what cleanup marked ready | As designed, and an empty plan now says which grants are still held and why ("Still held, not ready yet … name it in scopes"). Settings shows the same reason in one line. |
+| Hand-back plan id | One plan id format | Rules v3 invalidates v2 previews. A hand-back or uninstall plan uses `revoke=True`, distinct from a grant plan. |
+| Hand-back with no scopes | Revokes what cleanup marked ready | Only still-eligible ready grants are offered. Other held grants wait; naming one never waives terminal membership. |
 | Re-running cleanup | Marks ready schemas once | `07` also reopens a closed hand-back action when a schema is ready again (a grant re-added after a hand-back). |
 | Re-installing over a held grant | Recorded once | A re-install keeps `added = true` on a grant the tool already added, so the hand-back still revokes it. |
-| Runbook Hand back | Shows "Handed back" | The refresh closes the action and its row leaves the list, so the confirmation goes with it. The audit row and the ledger record the revoke. |
+| Runbook Hand back | Shows "Handed back" | The audit and ledger record the revoke. The item can remain visible until an in-scope `07` reconciles it. Refreshing alone does not close it. |
 | After a deploy | The app is ready | `bundle deploy` can finish while the app is still starting. Check `databricks apps get` for `RUNNING` and an active deployment before using it. |
 | Default scopes | Named scopes; a blank value offered a list to pick from | `scopes=all` when nothing is named or stored: the installer's grantable catalogs as `catalog.*` (else the grantable schemas), never `system`, `hive_metastore`, `samples` or a shared or foreign catalog (types read from the catalogs API; an unreadable read says so and applies the name rule only). The CLI still offers the picker on a terminal; the notebook no longer asks for a pasted list; Settings seeds the rows. `PLAN_RULES_VERSION` became `2`. |
 | Production identity | A service principal variable on `prod` | The deployer on every target. The person is named on the jobs' identity line and in the plan header, and a change of identity after install is NO-GO (`identity_drift`) rather than a second grantee. |

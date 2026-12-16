@@ -174,6 +174,41 @@ export function countUnverifiedLeases(actionRows: Record<string, unknown>[], inS
     && str(r.phase) === 'PRE_CONVERT' && inScope.has(str(r.full_name))).length;
 }
 
+type Row = Record<string, unknown>;
+const basis = new Set(['TABLE_OWNER', 'SCHEMA_OWNER', 'CATALOG_OWNER', 'MANAGE_TABLE', 'MANAGE_SCHEMA', 'MANAGE_CATALOG']);
+
+/** Check the stored evidence, not privileges. A missing/ambiguous join must not turn
+ * into zero missing grants or a green legacy permission panel. */
+export function checkedAuthority(scope: Row[], rows: Row[]): { complete: boolean; rows: Row[] } {
+  const expected = scope.filter((m) => isToConvert(m.state));
+  const byName = new Map<unknown, Row | null>();
+  for (const r of rows) byName.set(r.full_name, byName.has(r.full_name) ? null : r);
+  const aligned = expected.map((m) => {
+    const r = byName.get(m.full_name);
+    return r && r.plan_run_id === m.plan_run_id && r.wave_id === m.wave_id && r.state === m.state
+      && r.state_revision === m.state_revision ? r : null;
+  });
+  const complete = rows.length === expected.length && byName.size === rows.length
+    && new Set(rows.map((r) => r.actor)).size <= 1
+    && aligned.every((r) => {
+      if (!r || typeof r.actor !== 'string' || !r.actor.trim()
+        || typeof r.evaluated_at !== 'string' || !Number.isFinite(Date.parse(r.evaluated_at))
+        || (r.reads_ok !== true && r.reads_ok !== 'true')) return false;
+      if (r.status !== STATUS_AUTHORIZED) return r.status === STATUS_NEEDS_GRANT || r.status === STATUS_SELF_AUTHORIZABLE;
+      // Mirrors authority._validate_live_verdicts' consistency checks for a stored AUTHORIZED.
+      return typeof r.basis === 'string' && basis.has(r.basis)
+        && [r.missing_json, r.grant_requests_json, r.grant_sql_json].every((v) => v === '[]');
+    });
+  if (complete) return { complete, rows };
+  // Preserve attributable negative evidence and the backend's verbatim advice.
+  const unknown = expected.map(({ full_name, state, wave_id }, i) => {
+    const r = aligned[i];
+    if (r && (r.status === STATUS_NEEDS_GRANT || r.status === STATUS_UNKNOWN)) return r;
+    return { full_name, state, wave_id, status: null };
+  });
+  return { complete, rows: unknown };
+}
+
 /**
  * The `authority` block from convert_authority_for_wave rows (every member still to convert, with
  * its latest stored verdict or none). Counts mirror authority.apply_authority_to_waves (pinned by

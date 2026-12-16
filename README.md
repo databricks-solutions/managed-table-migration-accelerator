@@ -188,39 +188,33 @@ and uninstalling: [Installation](./docs/00-installation.md).
 
 ## Your first migration
 
-Start with one small **pilot** schema. The app's Overview page always shows the one step it
-recommends next; following it walks you through these steps in order.
+Open **Connection & policy** (`/settings`) from the installer and check the control schema
+and access. The default `data_mode=real` already profiles, plans and recommends a next
+step. If a current plan is available, even one prepared by a teammate, choose **Continue
+migration**. This opens **Migration** (`/overview`) without starting another job.
 
-1. **Profile the estate.** Click **Rescan estate**, or run `job_00_profiler`. It finds every
-   external table and marks each one eligible, blocked, or needing review.
-2. **Plan waves.** `job_02_wave_planner` groups tables into waves and picks a pilot schema of up to
-   15 tables. Streaming tables always get their own waves.
-3. **Clear what blocks.** The **Workstreams** page groups the problems (streams, path-based
-   readers, external engines, missing privileges), each with the steps that fix it.
-4. **Dry run.** `job_03_dry_run` gives a go or no-go for the schema and changes nothing.
-5. **Freeze and authorize, if recommended.** `job_03c_freeze` pauses compaction jobs and stops
-   streams for the wave; `job_03d_lease_ownership` (Authorize) grants any missing privilege. Both
-   default to a dry run until you set `confirm_execute=true`.
-6. **Convert.** `job_04_convert` converts the schema's ready tables. It refuses to start while
-   anything unsafe is still open.
-7. **Validate and finish.** `job_05_validate` checks every converted table and
-   `job_05b_unfreeze_verify` restarts what the freeze stopped. Then re-share Delta shares, set up
-   external readers, and turn on optimization if the app recommends it.
+Still setting up? [Preview permissions for one small schema](./docs/00-installation.md#install-from-the-workspace-recommended-no-local-cli)
+with `action=check`. The `scopes` setting controls grants, not discovery. To narrow the
+first assessment, choose `data_mode=none` before applying, then [filter the profiler](./docs/00-installation.md#assess-one-schema).
+The shared plan can still include other schemas. The pilot draws up to 15 tables from
+one schema by default. Streaming tables get separate groups.
+
+1. **Start with one group (wave).** Check the recommendation or open **Waves**. Use
+   **Needs attention** to investigate holds. If the status is unclear or a run was interrupted,
+   inspect **Activity** and **Workload inspection** before launching anything.
+2. **Prepare.** Review the schema dry run, which can cover more than one group. Confirm any
+   required workload pauses and missing permissions separately. Ownership stays unchanged.
+3. **Review conversion of N tables.** Check the exact group, targets, exclusions and warnings.
+   Confirm the compaction pause and the all-client VACUUM window independently. Only then
+   [approve that review](./docs/12-using-the-app.md#conversion-preflight).
+4. **Verify and finish.** Check the operation result and table validation separately. Restart
+   and verify every affected stream from its checkpoint. Review outstanding workload changes,
+   re-sharing, external readers and optimization before moving on.
 
 ![The Workstreams page: one card per kind of problem that can stop a table converting, each with a count and a link to its fix](docs/images/workstreams.png)
 
-The same steps from the CLI:
-
-```bash
-databricks bundle run job_00_profiler     -t dev --profile <profile>
-databricks bundle run job_02_wave_planner -t dev --profile <profile>
-databricks bundle run job_03_dry_run      -t dev --profile <profile> \
-  --params catalog_filter=<catalog>,schema_filter=<schema>
-databricks bundle run job_04_convert      -t dev --profile <profile> \
-  --params target_schema=<catalog.schema>,confirm_compaction_paused=true
-databricks bundle run job_05_validate     -t dev --profile <profile> \
-  --params catalog_filter=<catalog>,schema_filter=<schema>
-```
+Using Jobs or the CLI? Follow the [reviewed conversion steps](./docs/08-conversion-and-validation.md#review-the-conversion-scope).
+A schema name alone does not identify the group you reviewed.
 
 After the pilot, scale out wave by wave, or convert several non-conflicting waves at once with
 [Bulk convert](./docs/14-bulk-convert.md). The end-to-end runbook is the

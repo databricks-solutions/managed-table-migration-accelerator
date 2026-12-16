@@ -23,6 +23,20 @@
 > (c) `mtm_convert` gate-knob omission made concrete via shared building blocks (§5.4); plus an
 > **authentication evaluation** grounded in Genie Code's per-user OAuth + Unity Gateway model (§5.5).
 
+> **Conversion compatibility.** An MCP launch requires one reviewed wave, its exact plan
+> and digest, and three explicit human confirmations (§5.2c). Legacy callers and deployments
+> that cannot enforce the review are refused, including conversion requests from the current
+> React UI. This release is not qualified.
+
+> **Freeze handoff.** Neither the app nor MCP accepts `confirm_maintenance_workspace`.
+> A history job ID is workspace-local. A positive single-workspace inventory requires
+> no extra approval. With multiple or unknown workspaces, hand off to a human to
+> preview `job_03c_freeze` or `job_11b_bulk_freeze` **directly in Jobs**, verify each
+> maintenance job belongs here, and supply the [scoped digests](../contracts/jobs.md#maintenance-workspace-confirmation)
+> on execution. Never infer consent from `confirm`, `confirm_execute`, `owning_workspace`,
+> `confirm_vacuum_window`, a local lookup or a suggested tool call. A foreign or
+> ambiguous attributed writer/stream blocks local action; coordinate with its owner.
+
 Read first (the contracts this design binds to):
 [control-tables.md](./control-tables.md) (data contract),
 [job-api.md](./job-api.md) (invoke surface), and the app's own trigger layer
@@ -81,8 +95,8 @@ Requirements from the custom-MCP docs:
 
 **Why Option A** (add `/mcp` to the existing app) over a separate `mcp-*` app: the Express server
 already holds `job-params.ts`, the job registry, operator attribution, and the control reads. One
-deploy, one contract, zero drift — the MCP surface *cannot* be more permissive than the UI because
-it runs the same code. A separate app is worth revisiting only if the 20-resource binding cap
+deploy, one server-side validation contract for MCP and app requests. A separate app is worth
+revisiting only if the 20-resource binding cap
 (design-delta B1) or independent auth on the MCP surface forces it.
 
 ---
@@ -108,8 +122,8 @@ tools *and* auto-attaches the v2-only guardrails (they key off the same list), s
 definition set and cannot drift.
 
 - **v1** = reads + non-mutating stages (`profiler`, `wave_planner`, `dry_run`, `validate`,
-  `conductor`). The agent can do all assessment and reporting; humans still click convert/rollback in
-  the app.
+  `conductor`). The agent can do all assessment and reporting; hand conversion to a human
+  using `job_04_convert` or the `09` cockpit.
 - **v2** = also the mutating stages, each behind a mandatory confirmation + (optionally) Unity
   Gateway approval.
 
@@ -125,10 +139,11 @@ a read at an arbitrary catalog.
 
 | Tool | Backing query / route | Description |
 |---|---|---|
-| `mtm_conversion_preflight` | composite (see §5) | **The guidance tool.** Given a requested `target` (a table `full_name` or a `catalog.schema`), returns the ordered, gated path to convert it safely — current state, blast radius, what's missing, and the exact next tool to call — or explains why the request is unreasonable and what to do instead. Read-only; triggers nothing. **The agent's first move for any convert request.** |
-| `mtm_get_next_step` | `migration_next_actions.sql`; with a schema `target`: `schema_steps.sql` + the preflight | The conductor's single recommended next step for the whole estate (kind, scope, ETA, blockers, reversibility). **Focus mode:** with a schema (or catalog-grain) `target` that has a row in the latest per-scope batch, the conductor picks the wave (`migration_next_actions_by_scope.next_wave_id`) and the answer is the preflight of `wave:<id>` (same verdicts, `next_step`, gates), plus a `focus` block (scope status, wave i of n, held work, drift, team pin rank) and a suggestion when the planned step and the live verdict disagree (`focusNextStep.pure.ts`). A table / `wave:` target, an unplanned schema, or an unreadable batch is answered by the preflight as before. **First profile:** an estate `replan` row with nothing profiled (`rowNeedsProfile`, `estate_total_schemas` and `estate_discovered_tables` both 0) recommends `mtm_run_profiler({})` (non-mutating), not `mtm_plan_waves`; the handler re-reads `estate_discovery.sql` first and plans the waves instead once the manifest has tables (a normal profile does not refresh the conductor). |
+| `mtm_conversion_preflight` | composite (see §5) | **The agent's first move for any convert request.** Supply a table, `catalog.schema` or `wave:<id>`. Returns the gated next step or explains what's missing. Only a complete single-wave review can propose the exact plan, wave and digest for conversion. Read-only; triggers nothing. |
+| `mtm_get_rollback_impact` | `rollback_impact.sql` + `rollback-impact.ts`; same as `GET /api/rollback/impact` | Historical review for `full_name` (optional `recover_operation_id`) **or** `plan_run_id` and `wave_id`. Returns `complete`, `selector`, `members`, optional `reason` and `expected_recovery_digest`. Triggers nothing. |
+| `mtm_get_next_step` | `migration_next_actions.sql`; focus also reads `migration_next_actions_by_scope.sql` | Relay the backend decision, `disposition`, `remaining_reasons` and any `focus` context. `NOT_ASSESSED` recommends the profiler, `NEEDS_PLAN` the planner. `REVIEW` or `UNKNOWN` proposes no launch. A schema requires its matching snapshot; missing or stale focus never falls back to estate advice or a wider preflight. Only explicit table and `wave:` targets go straight to preflight. |
 | `mtm_get_estate_status` | `migration_progress.sql` + `estate_discovery.sql` | Per-`catalog.schema` progress + estate totals. — optional `schema`/`catalog` scope |
-| `mtm_list_schema_steps` | `schema_steps.sql` (latest `migration_next_actions_by_scope` batch, slim) | Every schema in the plan with its own next step: status, the wave it works on next, held work, drift, team pin rank. No args. |
+| `mtm_list_schema_steps` | `schema_steps.sql` | Slim scope listing: status, wave position, held work, drift and team pin rank. No args. For a current recommendation use `mtm_get_next_step` with an explicit scope. |
 | `mtm_list_waves` | `wave_plan_status.sql` | Every wave with state counts, bucket, planned bytes, staleness. — optional `schema`/`catalog` scope |
 | `mtm_get_wave_members` | `wave_members.sql` | Tables in one wave (arg `wave_id`) with live flags + drift. |
 | `mtm_list_blockers` | `blocked_and_review.sql` | `BLOCKED`/`NEEDS_REVIEW` tables with blocker token + note. — optional `schema`/`catalog` scope |
@@ -139,7 +154,8 @@ a read at an arbitrary catalog.
 | `mtm_get_convert_permissions` | `convert_authority_for_plan.sql` (`blocked_only='true'`), shaped by `convertPermissions.pure.ts` | Tables still to convert that the convert identity is not yet authorized for: the stored `convert_authority` verdict per table (status, missing privileges, `reason`), each grant request's `ask_text` naming who can grant it (relayed verbatim), a `grant_script` sectioned by grantor, and `authorize_can_close`. Optional `wave_id` / `plan_run_id` (no `batch_id` while bulk is withheld). The deprecated name `mtm_get_ownership_gap` still dispatches here for one release (`DEPRECATED_TOOL_ALIASES`, not on `tools/list`). Read-only. |
 | `mtm_get_path_access` | `path_access_status.sql` (manifest path lane + `path_access_locations` aggregated per table), shaped by `pathAccess.pure.ts` | Per path-held table: located usages (entity, source path, cell/line, matched path), the Verify verdict, the Databricks jobs on the path with their runtimes, redirect eligibility with the backend reason tokens (`redirectReasons` mirrors `path_access.redirect_eligibility`; parity-tested), the opt-in (status/by/at/reason), `can_opt_in` / `can_revoke`, and one `next` that always leads with name-based access. Reuses the Path-based access page's pure helpers. — optional `schema`/`catalog`/`table` scope |
 | `mtm_get_permissions` | `GET /api/permissions` engine (`routes/permissions.ts` `permissionsView`, shaped by `mcp/permissions-tools.ts`) | The install permissions **read as the caller** (their forwarded token, never the app's identity): your rights and who to ask, who the jobs run as (a person-run install says so, and an identity other than the one holding this install's grants reads NO-GO), the scopes with `scopes_from` (`option` / `stored` / `all` / `none`) and `scope_note` (how to narrow a catalog-level scope; the model relays it), how convert rights are given, the grant plan with each line's status and grantor, and its `plan_id`; `action=revoke_convert` adds `handback`. Pending lines are counted as `missing` and `unchecked` (an unread line, never reported as missing), with `check_command`, a dry-run CLI check that reads them as the caller. The jobs line carries `evidence` (`live`, `recorded` with its door and time, or `deployer`) when it reads as held. Adds `request` (the SQL for someone else to run, missing lines only) and `next`. With no forwarded sign-in it returns `state=cannot_act` and the `cli_command`, never an app-identity fallback. v1 and v2. |
-| `mtm_get_bulk_status` | composite: `current_plan` + `wave_parallel_groups` + `freeze_ledger_open` (`bulk-status.ts`; the Authorize step reads `wave_status.open_lease`, which comes from the stored `convert_authority` verdicts) | **Withheld** (`MCP_HIDDEN_TOOLS`, see §3.3). The Bulk Convert rollup per parallel batch, the recommended batch (the started one first), and its ONE next step with exact args; optional `batch_id`. Computed by the Bulk Convert page's own pure modules (`bulkStatus.pure.ts`), so the two cannot disagree. `next_step.exposed_over_mcp=false` names a tool this endpoint does not list and routes the launch to the app or `job_11e_bulk_cockpit`. A batch with a rolled-back member reads `ROLLED_BACK`, names the wave in the recommendation, and returns `bulk_dry_run` → `mtm_dry_run` with the first rolled-back schema's `catalog_filter` / `schema_filter` (no batch selector; any further schemas are named, and every one is in `batches[].dry_run_scopes`, beside `rolled_back_wave_ids` / `rolled_back_tables`). Read-only. |
+| `mtm_get_bulk_status` | `current_plan`, `wave_parallel_groups` (the `bulk_decisions` projection), `freeze_ledger_open` completeness check and per-wave review reads | **Withheld** (`MCP_HIDDEN_TOOLS`, see §3.3). The backend publishes one decision per batch and ranks before filtering. The extra ledger read can flag incomplete evidence, never recompute the step. Readiness is not a reviewed batch digest (§5.4). |
+| `mtm_get_run_status` | Jobs SDK; exact receipt stages also read `run_receipts.sql` | With `alias` and `run_id`: exact `jobs`, `operation` and `summary`. Without `run_id`: Jobs-only `active`, `recent` and `summary`, optionally filtered by alias. Read-only in both tiers. |
 | `mtm_list_recent_runs` | `GET /api/jobs/history` | Latest completed runs across all stages. |
 | `mtm_get_active_runs` | `GET /api/jobs/active` | Runs in flight now (feeds the 409 dedup). |
 | `mtm_get_grants_plan` | `GET /api/grants/plan` | Tier 1/2 grant SQL the App SP needs, plus `authority_summary` (convert-permission counts; `profiled` = tables the profiler has listed, so `profiled=0` means run the profiler, while `total=0` with tables profiled means nothing is left to convert). Generate-only. |
@@ -147,6 +163,45 @@ a read at an arbitrary catalog.
 The remaining `config/queries/*.sql` (`coverage_report`, `reconciled_manifest`,
 `burndown_from_audit_log`, `wave_convert_windows`, `comms_feed`, `path_access_locations`,
 `stale_manifest`, …) are trivially added as more `mtm_get_*` tools with the same pattern.
+
+**Focus evidence.** Require one current estate row and one corresponding scope
+row with the same plan, snapshot and observation time. An `ACTIVE` decision must
+match the current wave. Only a focus `convert` proceeds to preflight of that
+exact wave. For direct table or wave targets, `ALREADY_DONE` or `NEEDS_PLAN`
+from preflight alone is `UNKNOWN` for next-step advice: neither establishes
+inventory coverage or pending restores.
+
+**Exact run evidence.** Keep the returned parent `run_id` and its bound alias.
+The SDK requests `includeHistory` and `includeResolvedValues` on `getRun`,
+preserves task IDs, resolved notebook parameters, repair membership and partial
+responses, and checks the job/run binding. No recent-run fallback. The
+resolved selector and `check_outcome` must identify the same workspace, job,
+run, repair and stage. A nonterminal, inaccessible, mismatched, incomplete or
+legacy run leaves `operation.outcome=UNKNOWN`, even if Jobs state is available.
+
+If the parent or loop omits resolved values, the reader uses
+[Jobs Get Run](https://docs.databricks.com/api/workspace/jobs/getrun) on the
+listed task run IDs. Each response must match the job, parent, task, result
+and resolved attempt. An `ORIGINAL` history entry may list only the top-level
+tasks: in that case every iteration must be independently verified against
+the complete loop. This exception never applies to repairs. The reader does
+not substitute notebook defaults or launch work to recover missing evidence.
+
+Set the existing `workspace_id` bundle variable to the actual workspace ID
+for each target (`DATABRICKS_WORKSPACE_ID` in the app). Without this independent
+pin, the adapter cannot certify resolved notebook inputs. It checks the task graph,
+the current repair's attempts and, for fan-out, the actual Jobs iterations. Missing
+iteration detail, mixed repairs or a mismatched workspace mean `UNKNOWN`.
+
+For `convert`/`bulk_convert`, `validate`/`bulk_validate` and
+`unfreeze_verify`/`bulk_unfreeze`, require the [complete receipt set](./control-tables.md#operation_receipts).
+The backend's `RUN` is the verdict. The adapter checks identity, counts,
+digest and consistency with Jobs; it must not infer an aggregate from child
+successes, current control state or Jobs `SUCCESS`. An incompatible reader or
+capped response is `UNKNOWN`. Counts describe the full read, not the returned
+samples (at most 50 each of children, results, checks and verifications).
+`06` has a status-only leaf; inspect its recovery audit separately. Neither a
+failed poll nor missing evidence is a reason to resubmit.
 
 ### 3.2 Non-mutating stage tools (v1)
 
@@ -166,20 +221,17 @@ it only if you want a one-shot bootstrap tool.
 
 ### 3.3 Mutating tools (v2 only — registered when `MCP_TIER=v2`)
 
-One-to-one with the remaining aliases; `inputSchema` from the same Zod schemas, so `convert`'s
-selector refinements carry over for free. **Caveat (see §5.4):** for `bulk_convert` the omitted
-`require_*` gate-downgrade knobs (the "N1" invariant) make a downgrade structurally impossible — but
-the *single-wave* `convert` alias still exposes three of them, so the MCP's `mtm_convert` tool uses a
-**tightened** schema that strips them (see §5.4). No mutating tool can weaken a gate.
+The advertised job schemas share the trigger layer's Zod rules. Neither conversion alias accepts
+alternate selectors, gate overrides, tuning knobs or an unreviewed mode (§5.4).
 
 | Tool | Alias | Carried-over safety notes |
 |---|---|---|
-| `mtm_freeze` | `freeze` | `confirm_execute` default false (dry-run). |
+| `mtm_freeze` | `freeze` | `confirm_execute` defaults to false. Preview may read workloads and record `PLANNED`; a workspace-confirmation request requires human Jobs handoff. |
 | `mtm_authorize_convert` | `lease_ownership` | Authorize: `job_03d` grants the convert identity only the privileges it can grant itself (ownership never changes; `07` revokes only what it added). Use it only when `impacts.authority.authorize_can_close` is true; otherwise relay each grant request's `ask_text`. No `batch_id` over MCP (app-only while bulk is withheld). The deprecated name `mtm_lease_ownership` still dispatches here for one release. |
 | `mtm_unfreeze` | `unfreeze_verify` | finish step 1: restart streams / writer jobs and hand compaction back forward-only (prefers PO; exact restore is `06_rollback`'s), then verify. Recommended with the wave pin + `confirm_execute=true`. |
-| `mtm_convert` | `convert` | the only single-wave mutator; selector refinements enforced; **`require_*` downgrade knobs stripped** (§5.4). |
-| `mtm_rollback` | `rollback` | `reason` (min 1) is the only guard — kept required. |
-| `mtm_cleanup` | `cleanup` | `full_name` (min 1) mandatory — blank = estate-wide VACUUM. |
+| `mtm_convert` | `convert` | One `wave_ids` value, `expected_plan_run_id`, `expected_scope_digest` from review and three explicit approvals: `confirm`, `confirm_compaction_paused`, `confirm_vacuum_window` (§5.2c). |
+| `mtm_rollback` | `rollback` | After [historical review](#recovery-tools), copy the exact selector and `expected_recovery_digest`, supply nonblank `reason` and obtain `confirm=true`. No implicit retry. |
+| `mtm_cleanup` | `cleanup` | One exact `full_name`, optional positive integer `max_tables`, independent `confirm_vacuum=true` and `confirm=true`. No estate or permission controls. |
 | `mtm_reshare` | `reshare` | finish step 2: D2D re-share, gated + verified. Recommended with the wave pin + `confirm_execute=true`. No `batch_id` over MCP (the batch scope is app-only while bulk is withheld; a `batch_id` argument is a 400). Also `finish_action=defer\|reopen` (§5.2f). |
 | `mtm_enable_compat` | `enable_compat` | finish step 3: needs one human-supplied empty path per table via `compat_location_map` (`compat_location` serves a single-table scope only; a shared location is refused); recommended as a dry run (the recommendation carries no location). No `batch_id` over MCP (the batch scope is app-only while bulk is withheld; a `batch_id` argument is a 400). Also `finish_action=defer\|reopen` (§5.2f). |
 | `mtm_enable_optimization` | `enable_optimization` | finish step 4 (M4): Turn on liquid clustering via `job_08c` (PO turns on automatically after SET MANAGED; 08c clusters). **v2 only.** Recommended with the wave pin + `enable_po_on_convert=true`, `auto_liquid_policy=enable_eligible`, `confirm_execute=true` (design D3). No `batch_id` over MCP (the batch scope is app-only while bulk is withheld; a `batch_id` argument is a 400). Skip clustering for now (`enable_po_on_convert=false`, `auto_liquid_policy=recommend`, `confirm_execute=true`: changes no table, keeps statements on runbook) only on an explicit user request. Job defaults unchanged. |
@@ -187,7 +239,7 @@ the *single-wave* `convert` alias still exposes three of them, so the MCP's `mtm
 | `mtm_opt_in_path_redirect` | `profiler` (opt-in task only: `run_profiler=false`, `path_redirect_action`, `path_redirect_tables`, `path_redirect_reason`, `confirm_execute`) | **v2 only**, `confirm=true`. Records (`action=accept`, non-blank `reason`) or revokes the customer's explicit path-based redirect opt-in; `tables` is required (no opt-in-all); dry run unless `confirm_execute=true`. Not an alias tool: its own `MCP_PATH_REDIRECT_SCHEMA` maps through `pathRedirectProfilerParams` onto the profiler's strict schema, and the operator is server-injected. The job re-checks eligibility and refuses an ineligible table, so it adds no authority. Its description and `MCP_INSTRUCTIONS` require name-based access first and the costs + eligibility reasons shown before an explicit customer request. |
 | `mtm_set_focus_pins` | `conductor` (pin task only: `pin_action`, `pin_scope`, `pin_rank`, `pin_reason`) | **v2 only**, `confirm=true`. Changes the TEAM priorities (`action=add` needs `schema` + `reason`, `remove`, `move` needs `rank`, `clear`), one schema per call. Its own `MCP_PIN_SCHEMA` maps through `pinConductorParams` onto the conductor alias schema (`applyPinRules`); the operator is server-injected, and a pin change skips the 409 guard because the conductor job queues it. The job validates the change against the current plan before writing anything. Pins only reorder the estate recommendation after in-flight work and never touch a gate, so it adds no authority. `MCP_INSTRUCTIONS`: call it only when the user explicitly asks to prioritize a schema for everyone. |
 | `mtm_grant_permissions` | none: runs `grantPermissions` (`POST /api/permissions/grant`) **as the caller** | **v2 only**, `confirm=true` **and** the `plan_id` from `mtm_get_permissions` for the same arguments; the server re-plans and refuses a changed plan (409, with the new `plan_id`) before any statement. `action` is `install` or `grant_convert`; `jobs_identity` is not accepted (a redeploy, CLI only). Each GRANT gets an `INSTALL_GRANT` audit row first and a `SHOW GRANTS` read-back; a line the caller cannot grant is returned with its grantor, never retried. Job permissions (`CAN_MANAGE_RUN`) come back as commands. Safety rules SR15 and SR17 (`app/docs/control_plane.md`). |
-| `mtm_hand_back_convert_rights` | none: runs `handBack` (`POST /api/permissions/hand-back`) **as the caller** | **v2 only**, `confirm=true` **and** `handback.plan_id` from `mtm_get_permissions action=revoke_convert`. Revokes the installer's schema `MANAGE` once every table there is `CLEANED` or `ROLLED_BACK`, `INSTALL_REVOKE` audit row first, then flips the ledger row `REVOKED` and closes the hand-back action `DONE`. A schema inside the 14-day window is refused. |
+| `mtm_hand_back_convert_rights` | none: runs `handBack` (`POST /api/permissions/hand-back`) **as the caller** | **v2 only**, `confirm=true` and the [rules v3](../install-and-permissions.md#hand-back-rules-v3) `handback.plan_id` from `mtm_get_permissions action=revoke_convert` for the same scope. Rechecks every covered schema before revoking installer `MANAGE`. No VACUUM. |
 | `mtm_bulk_*` | `bulk_freeze`/`bulk_convert`/`bulk_validate`/`bulk_unfreeze` | **Withheld by decision** (M6 design §8 Q1, M6.3): every bulk surface — these four tools, the `mtm_get_bulk_status` read (`MCP_HIDDEN_TOOLS`), and the Bulk Convert sidebar entry — stays withheld until customers ask for it; it is built and tested meanwhile. Not advertised on `tools/list` even in v2. Still classified as mutating (`confirm=true`). **To re-list:** empty `MCP_HIDDEN_ALIASES` and `MCP_HIDDEN_TOOLS`, add a bulk routing line to `MCP_INSTRUCTIONS` (a test forbids naming a withheld tool there), re-add the `nav.ts` entry, drop the four batch-scoped `MCP_SCHEMA_OVERRIDES` (`lease_ownership`, `reshare`, `enable_compat`, `enable_optimization`) so they take `batch_id` again, and document `mtm_get_bulk_status`'s `batches[].next_step_reason`. The full checklist is M6 design §8 Q1. Batch selectors only; `bulk_convert` omits every downgrade knob. |
 
 ---
@@ -221,6 +273,13 @@ Resolved facts:
   a 6-line manual middleware avoids the dep — pick one in the plan.)
 
 ### 4.2 Extract `triggerAlias()` from `routes/job-trigger.ts`
+
+The following design sketches predate reviewed launches. In the current adapter,
+`mcpParamsSchema` uses `triggerParams(alias)` unless narrowed for MCP. For `convert`,
+`bulk_convert`, `rollback` and `cleanup` the AppKit plugin schemas deliberately
+reject `/run` (`z.never()`), even with valid trigger inputs.
+Only the [checked trigger](./job-api.md#http-and-mcp-recovery-adapters) accepts
+these job parameters. Never route around a failed deployment or review check.
 
 Lift the inline trigger logic so the HTTP route **and** MCP share one code path (the route becomes a
 thin caller — no behavior change):
@@ -426,7 +485,7 @@ export const TOOL_DESCRIPTION: Record<string, string> = {
   dry_run: 'Run pre-conversion checks for a scope and record GO/BLOCKED verdicts. Runs no SET MANAGED.',
   validate: 'Verify converted tables (CONVERTED → VALIDATED). Read-only, idempotent.',
   conductor: 'Recompute the next-step recommendation. Read-only.',
-  convert: 'Convert a wave/schema to MANAGED (SET MANAGED). MUTATING & gated — the job re-checks every gate at mutation time and fails closed. Conversion is WAVE-ATOMIC. Send confirm_compaction_paused=true (job default false; the first gate fails the run without it): it attests compaction is paused for the window and is not a downgrade — the job still verifies every compaction actor is frozen. Requires confirm=true.',
+  convert: `Convert a wave/schema to MANAGED (SET MANAGED). MUTATING & gated — the job re-checks every gate at mutation time and fails closed. Conversion is WAVE-ATOMIC. ${CONVERT_CONFIRMATIONS} ${READER_TOOL_NOTE}`,
   // … one line per mutating alias …
 };
 
@@ -492,8 +551,7 @@ function buildToolDefs(): ToolDef[] {
     const cfg = migrationJobs.jobs?.[alias];
     if (!cfg?.params) continue;
     const mutating = isMutating(alias);
-    // `convert` advertises the TIGHTENED schema (§5.4) — downgrade knobs omitted; every other alias
-    // uses its raw params. triggerAlias() still re-parses against the full alias for execution.
+    // `convert` shares the reviewed-only trigger schema (§5.4).
     const base = (alias === 'convert' ? MCP_CONVERT_SCHEMA : cfg.params) as z.ZodTypeAny;
     const advertised = mutating ? base.and(CONFIRM) : base;
     defs.push({
@@ -576,7 +634,8 @@ The React UI's friction (type-to-confirm in `ConvertGateDialog`) has no analogue
 agent, so re-introduce it at the protocol layer for mutating tools only:
 
 1. **Mandatory `confirm: true`** — injected into every mutating tool's schema; missing → the handler
-   returns a "needs confirmation" payload instead of triggering.
+   returns a "needs confirmation" payload instead of triggering. For `mtm_convert` this approval
+   cannot replace the independent job attestations (§5.2c).
 2. **Unity Gateway approvals** — enable the governed-connection approval requirement so a human
    approves each mutating call (the docs note Unity Gateway "applies built-in policies and approval
    requirements" and logs to system tables).
@@ -591,24 +650,22 @@ agent, so re-introduce it at the protocol layer for mutating tools only:
 The MCP is **not** the safety boundary and must not try to be. Guardrails live in four layers; the
 authoritative one is the *job*, which re-checks every gate at mutation time and **fails closed**
 regardless of who called it. The MCP's job is only to (a) not add a bypass, and (b) make the correct
-order legible so the agent guides the user instead of blundering into a fail-closed error. The worst
-a confused or adversarial agent can do is *trigger a job that then refuses* and returns actionable
-text.
+order legible. The server validates the confirmation value; it cannot prove what every client
+did. The agent must obtain the operator's explicit attestation, never infer it.
 
 ### 5.1 The four layers
 
 | Layer | Where | What it enforces |
 |---|---|---|
-| 1 — Job (authoritative) | `backend/notebooks/04_convert.py` | Every precondition re-asserted before any `SET MANAGED`, all defaulting `true`: `require_pre_convert_actions_cleared`, `require_compaction_frozen` (→ `compaction_coverage_gap`), `require_streams_stopped` (→ `stream_stop_coverage_gap`), `require_writers_stopped` (→ writer-stop coverage gap), `require_ownership_leased`, plus the managed-location hard gate (`no_managed_location` / `managed_location_unresolved`) and the `ELIGIBLE + DRY_RUN_OK` selection filter. Fail-closed, caller-independent. |
-| 2 — Selector resolver (structural) | `migration.lineage.resolve_wave_targets` | No implicit "convert-all" (no selector → raise); `wave_ids` XOR `target_schema`/`bucket`; `bucket` is a filter, not a standalone selector (except `streaming`); unknown wave/bucket raise; only `DRY_RUN_OK`/`CONVERTING` waves are runnable; all rows share one `plan_run_id` (drift guard). |
+| 1 — Job (authoritative) | `backend/notebooks/04_convert.py` | Both attestations default to `false` (§5.2c). The `require_*` checks default to `true`: `require_pre_convert_actions_cleared`, `require_compaction_frozen`, `require_streams_stopped`, `require_writers_stopped`, `require_ownership_leased`. The job also checks live maintenance and history, managed location and `ELIGIBLE + DRY_RUN_OK` selection. |
+| 2 — Reviewed selector | `04_select_waves` / `04_convert` | Compare the expected plan and scope before publishing a target, then recheck before claiming work. A new plan reusing the same wave ID or a changed set of members is not the reviewed scope. |
 | 3 — MCP protocol | `register-mcp.ts` | v1 exposes **no mutation at all**; v2 adds mandatory `confirm:true`, Unity Gateway approval, the 409 active-run guard, idempotency token, and the tightened `mtm_convert` schema (§5.4). It also gates **unscoped** heavy reads (`profiler`/`dry_run`/`validate`) behind `confirm_estate=true` (§5.2b) and pins every recommended `next_step.args` to each tool's exact param keys (§5.2c). |
 | 4 — Agent guidance (soft) | `mtm_conversion_preflight`, `mtm_get_next_step`, `mtm_get_readiness` | Advisory only — **never** the boundary. Tells the agent the correct order and what's blocking, so it proposes the right next step to the user. |
 
 ### 5.2 Why an unreasonable request is safe by construction
 
-- **"Convert everything."** Not expressible: `resolve_wave_targets` raises `"no selector … (no
-  implicit convert-all)"`, and bucket-alone is rejected (except `streaming`). The agent must scope to
-  a schema or wave — bounded blast radius is the guardrail.
+- **"Convert everything."** Not expressible. MCP accepts only one reviewed wave per launch,
+  including for streaming; there is no schema, bucket or multi-wave selector.
 - **"Convert `x` but we never profiled/planned."** Empty `wave_plan` → selector matches no wave; and
   no table is `DRY_RUN_OK`, so even a valid wave id converts zero tables. `mtm_conversion_preflight`
   catches this *before* a trigger and returns `NEEDS_PROFILE` / `NEEDS_PLAN`.
@@ -653,31 +710,75 @@ correctness. `wave_planner` is exempt (cheap metadata; it regenerates the plan b
 
 ### 5.2c Recommended `next_step.args` match each tool's exact param keys
 
-The `recommendation`/`next_step` that `mtm_conversion_preflight` and `mtm_get_next_step` return are relayed
-by the model **verbatim**, so a wrong key name is a 400 or a silent no-op. The scope key deliberately
+Preserve the scope returned by `mtm_conversion_preflight` and `mtm_get_next_step` **verbatim**.
+Suggested arguments are not human confirmations. The scope key deliberately
 **differs by stage** and the pure builders (`conversionPreflight.pure.ts` `scopeArgsForTool`,
-`estateNextStep.pure.ts` `argsFor`) must emit exactly what each tool's `.strict()` schema accepts:
+`estateNextStep.pure.ts` `argsFor`) must use the scope keys each tool's `.strict()` schema accepts:
 
 | Stage(s) | Scope key(s) |
 |---|---|
 | `profiler`, `dry_run`, `validate` | `catalog_filter` + `schema_filter` (globs) — **not** `target_schema` |
-| `convert`, `freeze`, `campaign` | `target_schema` |
+| `freeze`, `campaign` | `target_schema` |
 | `unfreeze`, `reshare`, `enable_compat`, `enable_optimization` (the finish steps) | `plan_run_id` + `wave_id` (the wave pin) when both are known, else a `catalog.schema` `target_schema`; with neither the step is not offered (never unscoped) |
 | `lease_ownership` | `wave_id` (singular) |
-| `convert` (wave form) | `wave_ids` (csv) |
+| `convert` | `wave_ids` (one exact ID, never CSV), `expected_plan_run_id`, `expected_scope_digest` |
 
-A recommended `mtm_convert` also always carries `confirm_compaction_paused: true`, the same flag the
-app's convert buttons send: `04_convert` refuses to start without it (the job default is `false`).
-That flag is not the safety check. The job's `require_compaction_frozen` gate is, and it stays on:
-the MCP schema has no `require_*` knob, so it still machine-verifies the freeze coverage. So a scoped
-wave convert is `{ wave_ids: '<id>', confirm_compaction_paused: true, confirm: true }`.
+An estate `convert` recommendation proposes a read, **not** a launch. Use
+`mtm_conversion_preflight` for the exact `wave:<id>`. Review `plan_run_id`, `wave_id`, `bucket`,
+`members` and `actionable_members` together. The digest covers the full reviewed wave, not just
+the actionable subset. The public MCP proposal echoes the identity and leaves out all three
+confirmations. A scoped `mtm_get_next_step` never relays a conversion for a different plan or
+wave than its focus row, even if a wave ID was reused. A streaming wave or one extending beyond
+the focus requires explicit `wave:<id>` review. An incomplete or stale review requires a
+fresh one; never infer a launch from a `READY_TO_CONVERT` label, a stored command or table counts.
+
+**Conversion requires three separate decisions.** `confirm` approves the MCP mutation.
+`confirm_compaction_paused` attests that compaction is paused. Neither supplies
+`confirm_vacuum_window`, which is deliberately **absent** from suggested arguments. Both job
+attestations default to `false`. For each submission ask the human to confirm, for every
+selected table across **all clients**, that no VACUUM ran in the prior lookback (default
+120 minutes) and none is active or scheduled through conversion. Never infer this from
+a freeze, a previous run, preflight or a general approval. It neither runs nor authorizes VACUUM.
+
+Copy `<id>`, `<plan>` and `<digest>` from the same preflight proposal. Replace `<pause>`,
+`<window>` and `<approval>` with the boolean `true` (not a string) only after explicit human
+confirmation of each:
+`mtm_convert({ wave_ids: '<id>', expected_plan_run_id: '<plan>', expected_scope_digest: '<digest>', confirm_compaction_paused: <pause>, confirm_vacuum_window: <window>, confirm: <approval> })`.
+The server refuses submission without all three literal approvals. `04` still refuses
+a recorded VACUUM, a history error or an incomplete scan. Even a complete scan with no recorded
+hit needs verified current maintenance suspension and the operator's confirmation. Client
+logging remains `UNVERIFIED` in the audit.
 
 Both builders take the finish args from `finishSteps.pure.ts` (`finishSelector` / `finishArgs`), the same rule as the app's `finishScope`.
 
-Both builders are guarded by a drift test that parses every produced `next_step.args` against the tool's
-real alias schema (`job-params.ts` / `MCP_CONVERT_SCHEMA`), so a future param rename can't silently
-re-introduce the mismatch. `MCP_INSTRUCTIONS` also tells the model to pass `next_step.args` as-is and to
-**not** retry with a renamed key or drop the scope (which would widen to the estate) on a rejection.
+Drift tests check suggested arguments against `job-params.ts` / `MCP_CONVERT_SCHEMA`. For
+conversion they check that the suggestion alone is insufficient and add missing approvals
+only for schema validation. Never rename a key or drop the scope on rejection.
+
+### Recovery tools
+
+1. Use `mtm_get_rollback_impact` in either tier. Omit unused keys. Show the human
+   **every** [historical member](./control-tables.md#recovery-reads), disposition,
+   reason and deadline. Stop on incomplete evidence, `UNVERIFIABLE`, no matching
+   work or missing digest. A complete result can still be ineligible. Never
+   substitute the current plan, a picker, recent events or a raw SQL hash.
+2. For `mtm_rollback` (v2), obtain fresh approval of the exact selector, impact
+   and reason. Include `recover_operation_id` on **both** calls only for deliberate
+   inspection of one interrupted table. `RECOVERY_PENDING` is not permission to
+   repeat SQL. `06` can reconcile a proven MANAGED conversion or finish an
+   already EXTERNAL rollback without `UNSET`; any actual `UNSET` must still pass
+   live gates strictly before the earliest proven conversion bound + 336 hours.
+3. `mtm_cleanup` (v2) requests irreversible VACUUM for one table only. Ask
+   separately for boolean `confirm_vacuum=true`; neither `confirm=true` nor
+   `confirm_vacuum_window` approves it. `confirm_execute`, `allow_estate_cleanup`
+   and `confirm_estate` are not accepted. `07` requires a verified current cycle,
+   unclaimed `VALIDATED` state, live MANAGED identity, PO off outside a freeze and
+   UTC now strictly after the latest proven bound + 336 hours.
+
+The shared trigger rereads rollback impact and verifies the bound job's
+`mtm_recovery: cycle-v1` metadata and task wiring before submission. Never widen,
+drop fields or retry on rejection. These contracts do not establish that a
+particular live deployment or warehouse has been qualified.
 
 ### 5.2d Papercut workstreams — what is mutable over MCP vs advisory
 
@@ -756,33 +857,34 @@ z.object({
   table: z.string().optional().describe('Alias for `target` (a catalog.schema.table).'),
 })
   .strict()
-  .refine((d) => Boolean(d.target ?? d.scope ?? d.schema ?? d.table), { message: 'Provide `target` …' });
+  .refine((d) => Object.values(d).filter((v) => v !== undefined).length === 1 && Boolean(resolvePreflightTarget(d)), {
+    message: 'Provide exactly one target (catalog.schema, catalog.schema.table or wave:<id>). Aliases: scope / schema / table.',
+  });
 ```
 
-`resolvePreflightTarget` takes `target`, then falls back through `scope` / `schema` / `table`.
+Provide just one nonblank `target` or alias. For `mtm_get_next_step` only, omit all four for estate advice.
 `resolveTarget` splits it into a table (`catalog.schema.table`), a schema (`catalog.schema`), or a
 wave: a `wave:<id>` token pins the preflight to exactly that wave (filtered on `wave_plan.wave_id`).
 `*` / `everything` / `all` resolve as `unsupported`.
 
-**Exact reads (spike-resolved 2026-09-13).** The composite handler issues these SQL reads via
-`runControlQuery()` (§4.3, SP-executed, `row_limit` bounded). The existing query set has **no
-`full_name → wave` resolver** — `wave_members.sql` takes a `wave_id` input, `blocked_and_review.sql`
-filters by `eligibility`, `migration_progress.sql` is per-`catalog.schema`. So preflight adds **one new
-read-only query** (a query file, *not* a new control table) that resolves any scope to its
-manifest+plan facts in a single round-trip:
+**Review reads.** The composite handler issues these bounded reads via `runControlQuery()` (§4.3).
+The membership displayed to the operator and the digest come from the same `preflight_scope`
+rows. Both counts must equal the number returned, below the row cap, for one current plan and
+wave. A later read cannot fill in missing members. Streaming requires an explicit `wave:<id>`.
 
 | # | Query | Params | Yields (columns used) |
 |---|---|---|---|
-| 1 | **`preflight_scope.sql`** (new) — `table_manifest m LEFT JOIN wave_plan p ON m.full_name = p.full_name`, filtered by `:target_full_name` (table), `:target_catalog`/`:target_schema` (schema), or `:target_wave_id` (wave) | `catalog, schema, target_full_name?, target_catalog?, target_schema?, target_wave_id?, refresh_token` | per row: `full_name, state, eligibility, blockers, has_streaming_writer, has_path_based_access, needs_compatibility_mode, is_delta_shared, convert_window_ready, writer_classes, has_adhoc_writer, writer_schedule_verdict, writer_schedule_reason, next_scheduled_write_at, wave_id, plan_run_id, bucket, wave_order` (plan columns null when discovered-but-unplanned; **zero rows** = not discovered) |
-| 2 | `wave_members.sql` | `catalog, schema, wave_id, refresh_token` | blast radius (table targets only): the wave's other `full_name`s + their `state` (waves are atomic) |
-| 3 | `wave_gate_latest.sql` | `catalog, schema, refresh_token, scope_catalog?, scope_schema?` (preflight leaves the scope params unset = `''` wildcard; no `wave_id` param — filtered client-side by `wave_id`) | compaction / stream-stop / writer-stop coverage verdict + staleness per wave |
+| 1 | **`preflight_scope.sql`** — manifest and plan facts | `catalog, schema, target_full_name?, target_catalog?, target_schema?, target_wave_id?, refresh_token` | `full_name, state, eligibility, state_revision` (revision as string or null), `operation_id, wave_id, plan_run_id, current_plan_run_id, bucket, wave_order, wave_member_count, scope_count` plus producer, blocker, reader and writer signals |
+| 2 | `wave_members.sql` | `catalog, schema, wave_id, refresh_token` | Advisory siblings only for a partial table target. Never used to compute the digest. |
+| 3 | `wave_gate_latest.sql` | `catalog, schema, refresh_token, scope_plan_run_id, scope_wave_id` | compaction / stream-stop / writer-stop coverage verdict + staleness for the pinned plan and wave |
 | 4 | `convert_authority_for_wave.sql` | `catalog, schema, wave_id, refresh_token` | each member still to convert with its latest `convert_authority` verdict (or none) → `impacts.authority` and the not-authorized count (`leaseGap`) |
-| 5 | `blocked_and_review.sql` (+ its `migration_runbook` join) | `catalog, schema, refresh_token` | hard blockers (`eligibility IN (BLOCKED, NEEDS_REVIEW)`) + remediation statements, filtered client-side to the target's `full_name`(s) |
+| 5 | `blocked_and_review.sql` (+ its `migration_runbook` join) | `catalog, schema, refresh_token, scope_plan_run_id?, scope_wave_id?` | hard blockers (`eligibility IN (BLOCKED, NEEDS_REVIEW)`) + remediation statements, filtered to the target's `full_name`(s) |
 | 6 | `wave_plan_status.sql` (best-effort; a failed read is `null` = not read) | `catalog, schema, refresh_token, scope_catalog?, scope_schema?` (preflight leaves the scope params unset = `''` wildcard) | the wave's finish counts → `finishStepForScope` (`NEEDS_FINISH`) |
 
-Reads 3–6 are issued **only when read 1 returns a `wave_id`** (a planned target) — an undiscovered or
-unplanned target short-circuits to `NOT_DISCOVERED`/`NEEDS_PROFILE`/`NEEDS_PLAN` after read 1 alone.
-Reads 3–6 pin to the scope's **active wave** (`activeScopeWaveId`): the lowest-`wave_order` wave with a
+An exact review also pins `writer_sources`, `blocked_and_review` and `action_queue_open` by
+`scope_plan_run_id` and `scope_wave_id`, and verifies deployed job support before offering conversion.
+Reads 3–6 require a planned target. For advice, the scope's **active wave** (`activeScopeWaveId`)
+is the lowest-`wave_order` wave with a
 runnable member (`DRY_RUN_OK` / `CONVERTING`), else the lowest with a member not yet migrated, else the
 lowest-ordered wave. A missing `wave_order` sorts last and ties break on `wave_id`, so a multi-wave
 schema reads the wave still to convert rather than the first wave by `full_name`, and a rolled-back
@@ -823,8 +925,10 @@ export interface PreflightInput {
   allDone: boolean;
   /** How many in-scope rows the profiler has NOT assessed yet (no eligibility verdict). … */
   unassessedCount: number;
-  /** The scope's plan_run_id, for the finish steps' wave pin. */
+  /** The scope's plan_run_id for the reviewed wave and finish steps. */
   planRunId?: string | null;
+  reviewedWave?: ReviewedWave;
+  reviewFailure?: string;
   /** The wave's finish step (finishSteps.waveFinishStep over its wave_plan_status row). null = read
    *  and nothing is left; undefined = not read or not confirmable (e.g. a multi-wave scope). */
   finishStep?: FinishKind | null;
@@ -839,8 +943,10 @@ export interface PreflightResult {
 export function conversionPreflight(input: PreflightInput): PreflightResult { /* … */ }
 ```
 
-The classifier walks the ladder below and returns the **first unmet precondition**, so it can never
-green-light something `04_convert.py` would refuse. The handler then decorates `PreflightResult` with
+The classifier returns the **first unmet precondition it can see**. If an otherwise ready target
+cannot prove one complete, current wave, the result is `BLOCKED` without a conversion proposal.
+`READY_TO_CONVERT` is advisory: it cannot attest to a VACUUM window or replace `04`'s live checks.
+The handler then decorates `PreflightResult` with
 the read-sourced detail (`wave_id`, `blast_radius` from read 2, `blockers` from read 5, the concrete
 `next_step.args`) to build the output below.
 
@@ -868,11 +974,10 @@ the read-sourced detail (`wave_id`, `blast_radius` from read 2, `blockers` from 
 }
 ```
 
-**Verdict ladder** (the pure classifier picks the first unmet precondition, mirroring the job's own
-gate order so preflight can never green-light something the job would refuse):
+**Verdict ladder** (the pure classifier picks the first unmet precondition in its snapshot):
 
-`NOT_DISCOVERED` → `NEEDS_PROFILE` → `NEEDS_PLAN` → (every table done: `NEEDS_FINISH` when the wave
-has a finish step left, else `ALREADY_DONE`) → `NEEDS_VALIDATE` (every table migrated, some only
+`NOT_DISCOVERED` → `NEEDS_PROFILE` → `NEEDS_PLAN` → (every table done: `NEEDS_FINISH`,
+`ALREADY_DONE` or `BLOCKED` per conductor evidence) → `NEEDS_VALIDATE` (every table migrated, some only
 `CONVERTED`) → `BLOCKED` (hard blocker; e.g. path-based access) → `MANAGED_LOCATION_MISSING` →
 `NEEDS_DRY_RUN` → `NEEDS_FREEZE` → `NEEDS_STREAM_STOP` → `NEEDS_WRITER_STOP` → `NEEDS_PERMISSION` →
 `READY_TO_CONVERT`. `NEEDS_WRITER_STOP` (scheduled/event
@@ -881,90 +986,43 @@ writer jobs whose `WRITER_STOP_COVERAGE` is `UNVERIFIED`) is evaluated strictly 
 
 `NEEDS_VALIDATE` routes to `mtm_validate`, scoped to the schema of the first in-scope table not yet
 done (`preflightScopeSchema` in `preflight.ts`), so a wave that spans schemas validates one pending schema
-per run and always progresses. `NEEDS_FINISH` reads the wave's `wave_plan_status` row (best-effort)
-and picks the step with `finishSteps.waveFinishStep`, the TS mirror of `conductor.post_convert_step`
-(parity-tested against the app). A finish step is only taken from a row whose wave is fully migrated
-(`finishStepFromWaveRow`), and only when the target sits in exactly one wave (`finishStepForScope`).
-If that read fails, the row is missing, the rest of the wave is not yet fully migrated, or the target
-spans more than one wave (a schema whose streaming / share / compat tables sit in their own waves —
-one wave's finish state says nothing about a sibling that may still owe `mtm_unfreeze`), `ALREADY_DONE`
-says the wave's finish steps could not be confirmed and points at `mtm_get_next_step` without
-`target` (the estate next step). `CONVERTED_EXTERNAL` counts as done.
+per run. `NEEDS_FINISH` requires one fully migrated wave and a matching current
+`ACTIVE` scope publication naming that wave and the finish step. `ALREADY_DONE`
+requires `FINISHED` and consistent live wave facts. A missing action is not
+proof that ledger-backed restoration is complete. Review, multi-wave ambiguity,
+missing evidence and contradictory counts return `BLOCKED` without a launch.
+Refresh the conductor and inspect `mtm_get_next_step` without `target`.
+`CONVERTED_EXTERNAL` counts toward the data verdict, not proof of a restart.
 
 For an **unreasonable** or unsupported request the verdict is explanatory, not a dead-end:
 
-- `target = "*"` / "everything" → `verdict: "UNSUPPORTED_SCOPE"`, `why: "conversion is scoped per
-  schema or wave — there is no convert-all"`, and `suggestions` listing the per-schema `mtm_convert`
-  calls (or `mtm_get_next_step` for the recommended first schema).
-- a single table whose wave has many members → `READY_TO_CONVERT` **with** a populated `blast_radius`
-  so the agent surfaces "this also converts N sibling tables — proceed?" before the user commits.
+- `target = "*"` / "everything" → `UNSUPPORTED_SCOPE`; ask `mtm_get_next_step` where to start.
+- A table target with siblings → advisory `blast_radius`, not permission to convert its wave.
+  Disclose the siblings and review the exact wave in a separate preflight.
 
 Because it is read-only it lives in **v1** and works identically in v2; the only difference is that in
 v2 the `next_step.tool` it recommends is actually callable by the agent (after confirmation), whereas
-in v1 a mutating `next_step` is a hand-off to the app/operator.
+in v1 a mutating `next_step` is a hand-off to the operator.
 
-### 5.4 Tightening `mtm_convert` (the single-wave downgrade gap)
+### 5.4 Reviewed conversion only
 
-The `bulk_convert` alias omits every `require_*` knob (N1 — a downgrade is structurally impossible).
-The **single-wave `convert` alias does not** — its `job-params.ts` schema still exposes
-`require_pre_convert_actions_cleared`, `require_compaction_frozen`, `require_streams_stopped`, and
-`require_writers_stopped` (only `require_ownership_leased` is already absent, so ownership can never be
-downgraded via app/MCP). These downgrade knobs live in `CONVERT_DOWNGRADE_FIELDS` and are **CLI/notebook-
-only**. So the MCP must **not** reuse the `convert` schema verbatim.
+`MCP_CONVERT_SCHEMA` uses `CONVERT_SELECTOR_FIELDS` and `applyConvertSelectorRules` from
+`app/server/jobs/job-params.ts`. The server advertises and enforces the same strict object plus
+the MCP-only `confirm`. It forwards the other five fields to `triggerAlias` unchanged. IDs must
+be nonempty, without whitespace or separators; the digest must be 64 lowercase hexadecimal
+characters. No `target_schema`, `bucket`, `include_streaming`, internal task parameters,
+`allow_unreviewed`, `require_*`, workspace override or recency/tuning knob is accepted.
 
-**Spike-resolved (2026-09-13).** In zod 4 a `.refine()` no longer returns a plain `ZodObject`, so
-`.omit()` on the imported alias schema is fragile. The concrete, DRY fix is to **factor the convert
-building blocks in `job-params.ts`** and compose both schemas from them — the alias keeps the
-downgrade knobs (CLI/notebook overrides), the MCP tool leaves them out:
+`mtm_bulk_convert` and `mtm_get_bulk_status` **remain withheld** in both tiers. The underlying
+bulk contract requires `plan_run_id`, `batch_id` and `expected_batch_digest` from the same
+complete batch review, plus the same three confirmations covering the whole batch. A single
+wave's digest cannot stand in for a batch digest. Never redirect a refused launch to bulk.
 
-```ts
-// app/server/jobs/job-params.ts — factor the shared convert building blocks (refactor).
-export const CONVERT_SELECTOR_FIELDS = {
-  target_schema: s(), wave_ids: s(), bucket: s(), include_streaming: b(),
-  confirm_compaction_paused: b(), convert_max_tables_per_wave: i(), recent_optimize_minutes: i(),
-} as const;
-
-export const CONVERT_DOWNGRADE_FIELDS = {           // CLI/notebook-only escape hatches
-  require_pre_convert_actions_cleared: b(), require_compaction_frozen: b(), require_streams_stopped: b(),
-  require_writers_stopped: b(),
-} as const;
-
-/** The three selector refinements, applied to any object schema carrying the selector fields. */
-export function applyConvertSelectorRules<T extends z.ZodObject<z.ZodRawShape>>(schema: T) {
-  return schema
-    .refine((v) => !!v.wave_ids || !!v.target_schema || !!v.bucket,
-      { message: 'Provide a scope: at least one of wave_ids, target_schema, or bucket.' })
-    .refine((v) => !(!!v.wave_ids && (!!v.target_schema || !!v.bucket)),
-      { message: 'wave_ids is exclusive with target_schema/bucket.' })
-    .refine((v) => !(!!v.bucket && v.bucket !== 'streaming' && !v.target_schema && !v.wave_ids),
-      { message: "bucket is a filter (except 'streaming') — add target_schema, or use wave_ids." });
-}
-
-// The full alias (unchanged behavior): selector + downgrade knobs.
-convert: {
-  params: applyConvertSelectorRules(
-    z.object({ ...CONVERT_SELECTOR_FIELDS, ...CONVERT_DOWNGRADE_FIELDS }).strict(),
-  ),
-},
-```
-
-```ts
-// app/server/mcp/job-tools.ts — mtm_convert advertises a STRICTER schema than the raw alias.
-import { z } from 'zod';
-import { CONVERT_SELECTOR_FIELDS, applyConvertSelectorRules } from '../jobs/job-params.js';
-
-// Selector fields ONLY — the require_* downgrade knobs are omitted, so .strict() REJECTS them and
-// the agent can never weaken a gate. Same fields + refinements as the alias, so they cannot drift.
-export const MCP_CONVERT_SCHEMA = applyConvertSelectorRules(
-  z.object({ ...CONVERT_SELECTOR_FIELDS }).strict(),
-);
-```
-
-The tool loop in §4.6 special-cases `convert` to advertise `MCP_CONVERT_SCHEMA` (plus the injected
-`confirm`) instead of `migrationJobs.jobs.convert.params`; `triggerAlias('convert', …)` still parses
-against the full alias for execution, but since the tool schema never accepts a `require_*` key,
-`.strict()` rejects any that an agent invents. Those escape hatches stay CLI/notebook-only. The MCP
-path can only ever run convert with all gates **on**. Pinned by the `mtm_convert` schema test (§8).
+The digest compares snapshots; it is not authorization. Before offering or submitting a reviewed
+conversion, check that the deployed job supports the reviewed contract. If capability cannot be
+verified, stop. The selector and executor still check the reviewed identity and all live gates.
+Do not calculate a replacement digest, silently select the latest plan, strip parameters or
+retry through an expert path. Any change to the reviewed scope requires a fresh review and consent.
 
 ### 5.5 Authentication & authorization (Genie Code MCP — spike-resolved)
 
@@ -1034,8 +1092,8 @@ This is the most common way a Genie Code user will phrase a request: *"convert `
 managed"* or *"make the `finance.gl` schema managed."* The critical design stance:
 
 > **This tool is manifest- and wave-driven by design. There is no single-table `SET MANAGED` path,
-> and the MCP does not add one.** `job_04_convert` scopes only by `wave_ids` / `target_schema` /
-> `bucket`, conversion is **wave-atomic**, and every conversion is preceded by discovery → planning →
+> and the MCP does not add one.** MCP selects one reviewed wave, not individual tables,
+> and every conversion is preceded by discovery → planning →
 > dry-run → (freeze) so the gate-coverage record, freeze bracket, audit trail, and resumability all
 > exist. Bypassing that to `ALTER TABLE … SET MANAGED` a bare table would violate the golden safety
 > rules. The MCP therefore **translates an ad-hoc request into the pipeline** rather than
@@ -1043,15 +1101,15 @@ managed"* or *"make the `finance.gl` schema managed."* The critical design stanc
 
 ### 6.1 How each phrasing maps
 
-- **"Convert schema `cat.sch`"** → `mtm_convert({ target_schema: 'cat.sch', confirm_compaction_paused: true })` (v2), which converts
-  **all planned waves in that schema**. A natural, first-class fit — schema is a real convert selector.
+- **"Convert schema `cat.sch`"** → use the schema as a preflight `target` to identify the next
+  wave. Review `wave:<id>` including any tables outside that schema. Obtain fresh confirmation
+  for each wave separately; never pass `target_schema` to `mtm_convert`.
 - **"Convert table `cat.sch.tbl`"** → resolve the table to the wave that contains it (via
-  `mtm_list_waves` + `mtm_get_wave_members`), then `mtm_convert({ wave_ids: '<id>', confirm_compaction_paused: true })`. Because the wave
+  `mtm_conversion_preflight`), then review the exact wave before using the §5.2c template. Because the wave
   is **atomic**, the agent MUST disclose the other tables in that wave (the blast radius) before
   confirming. A single table can be converted in isolation only if the planner already isolated it
   (pilot, or an oversized singleton) — the MCP never fabricates a one-table scope.
-- **"Convert everything"** → there is no single tool. The agent must go schema-by-schema or
-  wave-by-wave. That friction is intentional (bounded blast radius).
+- **"Convert everything"** → there is no single tool. Review and approve one wave at a time.
 
 ### 6.2 The agent's flow (each step is a separate, human-approved tool call — never auto-chained)
 
@@ -1072,13 +1130,16 @@ but does not run the pipeline end-to-end on its own. A typical ad-hoc turn:
 5. **Clear blockers** — freeze/authorize/path-fix (re-share and Compatibility Mode are post-convert
    finish work — step 8). In v1 these are surfaced from the
    runbook for a human/the app to execute; in v2 the agent can trigger `mtm_freeze` / `mtm_authorize_convert`
-   (with confirmation).
+   (with confirmation). A Jobs submission, preview or list of candidate job IDs
+   is not suspension proof. On `FREEZE_PENDING`, `RESTORE_PENDING`, unverified
+   legacy evidence or an unresolved pin, stop and inspect the original Jobs run,
+   `audit_log`, `freeze_ledger` and `migration_resource_claims` with the owner.
+   Do not loop on the recommendation or replay a pause or restart. An empty
+   open-ledger result cannot establish that all claims have closed.
 6. **Convert.**
-   - **v1:** STOP and hand off — *"the wave is `DRY_RUN_OK`; open the app or ask an operator to
-     convert."* The agent has done all the assessment; a human performs the mutation.
-   - **v2:** `mtm_convert({ wave_ids | target_schema, confirm_compaction_paused: true, confirm: true })`
-     (the recommended `next_step.args`, §5.2c) after the human approves. The
-     job re-checks every gate and **fails closed** if anything regressed since the dry-run.
+   - **v1:** Stop and hand off to a human using `job_04_convert` or the `09` cockpit.
+   - **v2:** Run a fresh wave preflight, preserve the proposed scope and obtain all three confirmations (§5.2c) before
+     submitting `mtm_convert`. The job re-checks every gate and **fails closed**.
 7. **Validate** → `mtm_validate` (a converted scope's preflight returns `NEEDS_VALIDATE`).
 8. **Finish** → follow `mtm_get_next_step` (scoped or estate): `mtm_unfreeze` → `mtm_reshare` →
    `mtm_enable_compat` → `mtm_enable_optimization`, only the ones the wave needs (`NEEDS_FINISH`). Each is
@@ -1095,26 +1156,29 @@ but does not run the pipeline end-to-end on its own. A typical ad-hoc turn:
   re-reads readiness) and only proceeds when the prior stage completed — exactly how the app's
   `ActiveRunsProvider` behaves. The 409 guard makes a premature re-trigger a clear message, not a
   double-run.
-- **Everything is idempotent.** Re-running any stage is safe; a fully-migrated scope is a no-op; the
-  `idempotency_token` de-dupes a retried identical call.
+- **Retries.** The `idempotency_token` de-dupes an identical request with the same token.
+  A new conversion submission needs a fresh review and all three confirmations, even for the same wave.
 
 ### 6.4 Worked example (v2)
 
 > **User:** "Convert `sales.orders` to managed."
 >
-> 1. `mtm_get_wave_members` / `mtm_list_waves` → `sales.orders` is in `wave_03` (schema `cat.sales`),
->    alongside `sales.order_items` and `sales.returns`; wave state `DRY_RUN_OK`.
+> 1. Preflight `cat.sales.orders`, then `wave:wave_03` with `mtm_conversion_preflight`. The
+>    reviewed wave contains `sales.orders`, `sales.order_items` and `sales.returns`; all three
+>    are actionable. Show the operator the plan, bucket and exact table list.
 > 2. Agent replies: *"`sales.orders` converts as part of wave_03, which is atomic and also contains
->    `sales.order_items` and `sales.returns`. Readiness: GO. This will run `SET MANAGED` on all three.
->    Approve?"*
-> 3. On approval → `mtm_convert({ wave_ids: 'wave_03', confirm_compaction_paused: true, confirm: true })`.
->    Job re-checks gates, converts,
->    returns the run link.
-> 4. Agent polls `mtm_get_active_runs` → done; calls `mtm_validate({ schema_filter: 'sales' })`; reports
->    `CONVERTED → VALIDATED`.
+>    `sales.order_items` and `sales.returns`. Is compaction paused for all three? Separately, can you
+>    confirm across all clients that no VACUUM ran in the last 120 minutes and none is active or
+>    scheduled through conversion? Do you approve `SET MANAGED` for all three?"*
+> 3. Only after explicit confirmation of each condition, submit `mtm_convert` using the §5.2c
+>    template with `wave_ids: 'wave_03'`, the exact reviewed plan and the same scope digest.
+>    The tool returns a run link; the job re-checks the scope and gates.
+> 4. Check `mtm_get_run_status({ alias: 'convert', run_id: <returned_run_id> })`.
+>    After Jobs success and a verified `SUCCEEDED` operation,
+>    check the wave's next step; validate only the selected scope when requested.
 
 In **v1** the same turn stops at step 2 with the readiness verdict + runbook and hands the actual
-convert to the app/operator.
+convert to the operator.
 
 ### 6.5 What the MCP will NOT do for an ad-hoc request
 
@@ -1134,8 +1198,7 @@ convert to the app/operator.
 - **`run_as` / convert permission** — conversions run as the jobs' identity (`jobs_run_as`, the deployer by default); Authorize (`job_03d`) grants it
   what it can grant itself. An agent `mtm_convert` without permission fails closed (correct) — the tool
   surfaces it as `NEEDS_PERMISSION`.
-- **Scope of the first v2 cut** — include `get_started` (non-mutating chain) and the bulk tools, or hold
-  the agent to single-wave/schema convert first?
+- **Conversion scope** — single reviewed wave only. The bulk tools remain withheld (§3.3).
 
 ## 8. Tests to add (mirroring the repo's pure-logic + thin-edge convention)
 
@@ -1148,7 +1211,7 @@ convert to the app/operator.
   `require_streams_stopped` / `require_writers_stopped` are **rejected** by the tightened schema (§5.4) — the
   downgrade knobs are unreachable.
 - **`conversion_preflight.pure` classifier test** (§5.3): the verdict ladder returns the *first unmet*
-  precondition in the job's gate order (so preflight never green-lights what the job would refuse), the
+  precondition in its snapshot (not proof of the VACUUM window), the
   `blast_radius` is populated for a table request, and `"convert everything"` maps to `UNSUPPORTED_SCOPE`
   with per-schema suggestions.
 - **`preflight_scope.sql` binding test** (§5.3): only the declared params bind; a table target

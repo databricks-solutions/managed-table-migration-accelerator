@@ -24,6 +24,7 @@ import {
   type Identity,
   JOB_RUN_PRIVILEGE,
   type RawOptions,
+  SCOPES_FROM_OPTION,
   STATUS_MISSING,
   STATUS_UNKNOWN,
   heldCovers,
@@ -96,7 +97,8 @@ export function viewOf(prep: Prep, deps: Pick<FlowDeps, 'target'>, raw: RawOptio
   const { state, reason } = stateOf(prep);
   const pending = pendingLines(prep);
   const ctx = prep.context;
-  const handback = handbackFor(prep, raw.action === ACTION_REVOKE_CONVERT ? prep.scopes : []);
+  const handback = handbackFor(prep, raw.action === ACTION_REVOKE_CONVERT && prep.scopes_from === SCOPES_FROM_OPTION
+    ? prep.scopes : []);
   return {
     state,
     reason,
@@ -186,13 +188,14 @@ export async function handBack(deps: FlowDeps, raw: RawOptions) {
   const prep = await prepare(deps, opts);
   const view = viewOf(prep, deps, { ...raw, action: ACTION_REVOKE_CONVERT });
   if (view.state !== 'ready') throw new HttpError(409, view.reason ?? 'The app cannot revoke here.', { view });
+  if (prep.records.errors.length) throw new HttpError(409, 'Cannot verify the install records or manifest.', { view });
   const plan = handbackFor(prep, opts.scope_list);
   if (!plan.revokes.length) throw new HttpError(409, 'Nothing to hand back.', { view });
   if (!planMatches(pid, plan.plan_id)) {
     throw new HttpError(409, `The hand-back plan changed (${pid} is now ${plan.plan_id}). Review it again.`,
       { view, plan_id: plan.plan_id });
   }
-  const results = await revokeItems(deps, plan.revokes, plan.plan_id, prep.context.user);
+  const results = await revokeItems(deps, plan.revokes, plan.plan_id, prep.context.user, opts.scope_list);
   return { plan_id: plan.plan_id, results, refused: plan.refused };
 }
 

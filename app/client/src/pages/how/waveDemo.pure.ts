@@ -11,7 +11,7 @@
 
 export type Bucket = 'pilot' | 'normal' | 'streaming' | 'compat' | 'share' | 'final_large';
 
-/** Wave execution order — the order the app converts buckets in. */
+/** Illustrative plan order, not a recommendation or automatic sequence. */
 export const BUCKET_ORDER: readonly Bucket[] = [
   'pilot',
   'normal',
@@ -31,12 +31,12 @@ export const BUCKET_LABEL: Record<Bucket, string> = {
 };
 
 export const BUCKET_BLURB: Record<Bucket, string> = {
-  pilot: 'A small first schema that proves the process end to end.',
-  normal: 'The bulk of the estate — plain tables with no special handling.',
-  streaming: 'Written by a stream or pipeline — always isolated into its own wave.',
+  pilot: 'A small group from one schema limits the impact of the first change.',
+  normal: 'Check dependencies and readiness even for ordinary tables.',
+  streaming: 'Select an isolated streaming wave explicitly. Restart readers and writers after conversion.',
   compat: 'Has outside readers: move them to the UC open APIs after convert (Compatibility Mode only if they cannot).',
-  share: 'Shared via Delta Sharing — recipients must be re-shared after convert.',
-  final_large: 'The largest tables, saved for last once the process is trusted.',
+  share: 'Re-share Databricks-to-Databricks tables and verify membership after conversion.',
+  final_large: 'Review size and timing estimates for the largest tables.',
 };
 
 export interface DemoTable {

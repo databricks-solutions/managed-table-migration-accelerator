@@ -137,7 +137,7 @@ export function scopeMergeSql(catalog: string, schema: string, rows: Record<stri
 }
 
 export const storedScopesSql = (catalog: string, schema: string): string =>
-  `SELECT ${SCOPE_COLUMNS.map(([c]) => c).join(', ')} FROM ${scopeTable(catalog, schema)} WHERE removed_at IS NULL ORDER BY scope`;
+  `SELECT ${SCOPE_COLUMNS.map(([c]) => c).join(', ')}, count(*) OVER () AS scope_rows FROM ${scopeTable(catalog, schema)} WHERE removed_at IS NULL ORDER BY scope`;
 
 export const LEDGER_COLUMNS: [string, string][] = [
   ['ledger_key', 'STRING'], ['action_key', 'STRING'], ['action_id', 'STRING'], ['op_kind', 'STRING'],
@@ -203,23 +203,22 @@ export function ledgerStatusSql(
     `updated_at = ${tsLit(o.now)}${extra} WHERE ledger_key IN (${quoted}) AND status IN (${froms})`;
 }
 
-/** Close hand-back actions once their REVOKE ran (operator-owned columns only). */
-export function handbackDoneSql(catalog: string, schema: string, keys: string[], o: { now: Ts; by?: string | null }): string {
-  return `UPDATE ${catalog}.${schema}.migration_actions SET status = 'DONE', ` +
-    `resolution = 'installer convert rights handed back', completed_by = ${sqlLit(o.by ?? null)}, ` +
-    `completed_at = ${tsLit(o.now)}, updated_at = ${tsLit(o.now)} ` +
-    `WHERE action_key IN (${keys.map(sqlLit).join(', ')}) AND status NOT IN ('DONE', 'OBSOLETE')`;
-}
-
 export const installerLedgerSql = (catalog: string, schema: string): string =>
-  `SELECT * FROM ${catalog}.${schema}.ownership_ledger WHERE ledger_key LIKE '${LEDGER_PREFIX}|%' AND dry_run = false`;
+  `SELECT *, count(*) OVER () AS scope_rows FROM ${catalog}.${schema}.ownership_ledger ` +
+  `WHERE upper(ledger_key) LIKE '${LEDGER_PREFIX}|%' AND (dry_run = false OR dry_run IS NULL)`;
 
 export const manifestStatesSql = (catalog: string, schema: string): string =>
-  `SELECT catalog, schema, state FROM ${catalog}.${schema}.table_manifest`;
+  'SELECT *, count(*) OVER () AS scope_rows FROM (' +
+  `SELECT catalog, schema, table_name, full_name, state, operation_id FROM ${catalog}.${schema}.table_manifest ` +
+  "UNION ALL SELECT DISTINCT l.catalog, l.schema, l.table_name, l.full_name, 'UNKNOWN', NULL " +
+  `FROM ${catalog}.${schema}.ownership_ledger l WHERE (l.scope = 'TABLE' OR l.full_name IS NOT NULL) ` +
+  "AND l.status IN ('GRANTED', 'LEASED') " +
+  `AND NOT EXISTS (SELECT 1 FROM ${catalog}.${schema}.table_manifest m WHERE m.full_name = l.full_name ` +
+  'AND m.catalog = l.catalog AND m.schema = l.schema AND m.table_name = l.table_name)) members';
 
 /** `provision.install_audit_sql`: every install grant and revoke the tool recorded. */
 export const installAuditSql = (catalog: string, schema: string): string =>
-  `SELECT action, phase, detail, created_at FROM ${catalog}.${schema}.${AUDIT_TABLE} ` +
+  `SELECT action, phase, detail, created_at, count(*) OVER () AS scope_rows FROM ${catalog}.${schema}.${AUDIT_TABLE} ` +
   `WHERE action IN ('${AUDIT_INSTALL_GRANT}', '${AUDIT_INSTALL_REVOKE}')`;
 
 export const windowEndsSql = (catalog: string, schema: string): string =>

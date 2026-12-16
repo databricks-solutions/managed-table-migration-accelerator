@@ -71,16 +71,21 @@ _bootstrap_src()
 
 from datetime import datetime, timezone
 
+from migration import audit
 from migration import authority as authz
+from migration import check_publication as cp
 from migration import compat as cm
 from migration import consumer_runtime as cr
 from migration import coverage as cov
 from migration import eligibility as elig
+from migration import executor as workload_executor
 from migration import gate_eval as ge
 from migration import job_schedule as js
+from migration import lifecycle as lc
 from migration import locations as loc
 from migration import manifest as mf
 from migration import path_access as pa
+from migration import producer_evidence as pe
 from migration import reconcile as rc
 from migration import run_ledger as rl
 from migration import scoping as scp
@@ -121,8 +126,8 @@ def _job_run_id():
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## Check 1 (global) — Runtime gate: DBR 17.0+ or Serverless. **Fail fast.**
-# MAGIC The 17.2+ requirement for `TRUNCATE UNIFORM HISTORY` is asserted per-table below.
+# MAGIC ## Check 1 (global) — Runtime gate: DBR 17.3 LTS+ or Serverless. **Fail fast.**
+# MAGIC The same floor applies to `TRUNCATE UNIFORM HISTORY`, checked per table below.
 
 # COMMAND ----------
 
@@ -166,7 +171,7 @@ if not elig.runtime_supports_set_managed(RUNTIME_VERSION, IS_SERVERLESS):
     )
 print("Runtime gate PASSED for SET MANAGED.")
 SUPPORTS_TRUNCATE_UNIFORM = elig.runtime_supports_truncate_uniform(RUNTIME_VERSION, IS_SERVERLESS)
-print(f"Supports TRUNCATE UNIFORM HISTORY (17.2+/serverless): {SUPPORTS_TRUNCATE_UNIFORM}")
+print(f"Supports TRUNCATE UNIFORM HISTORY (DBR 17.3 LTS+ or Serverless): {SUPPORTS_TRUNCATE_UNIFORM}")
 
 # COMMAND ----------
 
@@ -176,6 +181,10 @@ print(f"Supports TRUNCATE UNIFORM HISTORY (17.2+/serverless): {SUPPORTS_TRUNCATE
 # COMMAND ----------
 
 from pyspark.sql import functions as F
+
+mf.reconcile_manifest_columns(spark, MANIFEST_CATALOG, MANIFEST_SCHEMA)
+audit.ensure_audit_table(spark, MANIFEST_CATALOG, MANIFEST_SCHEMA)
+spark.sql(f"CREATE TABLE IF NOT EXISTS {dry_run_fqn} ({cp.DRY_RUN_SCHEMA}) USING DELTA")
 
 
 def _like(col, pattern):
@@ -249,15 +258,19 @@ except Exception as ex:  # noqa: BLE001
     print(f"external_reader_readiness not available ({str(ex)[:100]}); "
           "Check 15 falls back to the manifest flags")
 
-# Convert authority (for check 4): one batched read AS this job's identity — the same identity
-# 04_convert runs as — persisted to convert_authority. Never raises; an unreadable table is UNKNOWN.
-_authz_by_fn = {
-    r["full_name"]: r
-    for r in authz.refresh_authority(
-        spark, MANIFEST_CATALOG, MANIFEST_SCHEMA, [c["full_name"] for c in candidates],
-        source=authz.SOURCE_DRY_RUN, job_run_id=_job_run_id(),
-    )
-}
+# Claim the original selection (including revision and owner) before the first evidence write.
+op = lc.claim(spark, MANIFEST_CATALOG, MANIFEST_SCHEMA, candidates, stage="dry_run", operator=OPERATOR)
+_authz_by_fn = {}
+if candidates:
+    # Refresh convert_authority as the same identity that runs 04.
+    op.verify()
+    _authz_by_fn = {
+        r["full_name"]: r
+        for r in authz.refresh_authority(
+            spark, MANIFEST_CATALOG, MANIFEST_SCHEMA, [c["full_name"] for c in candidates],
+            source=authz.SOURCE_DRY_RUN, job_run_id=_job_run_id(),
+        )
+    }
 
 # COMMAND ----------
 
@@ -311,10 +324,15 @@ def _effective_ml(catalog, schema):
 all_check_rows = []
 state_updates = []
 reader_counts = {}
+queue_unknown = 0
 
 for r in candidates:
     d = r.asDict()
     full_name = d["full_name"]
+    # The dry run can precede wave planning. Surface incomplete queue discovery
+    # even without a wave preview; only 04 enforces the live action gate.
+    if pe.proven([d], [full_name], "actions") is not True:
+        queue_unknown += 1
     full_name_bt = mf.make_full_name(d["catalog"], d["schema"], d["table_name"])
     uniform = bool(d.get("uniform_iceberg_enabled"))
     results = []
@@ -355,6 +373,13 @@ for r in candidates:
             f"A Databricks job uses the path; switch it to name-based access first {_exit}.",
             blocker=pa.BLOCKER_REDIRECT_CHECK,
         ))
+    elif pe.proven([d], [full_name], "access") is not True or d.get("has_path_based_access") is not False:
+        # Fail this required check without asserting a path violation or a grant problem.
+        results.append(elig.check_result(
+            3, "name_based_access", elig.CHECK_FAIL,
+            "Name-based access UNKNOWN: producer_access or the path-access result is missing or incomplete. "
+            "Re-run the profiler for this table before repeating the dry run.",
+        ))
     elif pa.optin_valid(d):
         results.append(elig.check_result(
             3, "name_based_access", elig.CHECK_PASS,
@@ -364,7 +389,7 @@ for r in candidates:
     else:
         results.append(elig.check_result(
             3, "name_based_access", elig.CHECK_PASS,
-            f"no path-based access (confidence={d.get('access_confidence')})",
+            f"no path-based access detected in available evidence (confidence={d.get('access_confidence')})",
         ))
 
     # Check 4 — convert permission (ADVISORY: WARN/INFO, never FAIL; 04_convert is the hard gate).
@@ -549,6 +574,8 @@ for r in candidates:
         })
 
 print(f"Ran checks on {len(candidates)} tables -> {len(all_check_rows)} check rows")
+if queue_unknown:
+    print(f"WARN: {queue_unknown} table(s): {cov.QUEUE_UNKNOWN_NOTE}")
 passed = sum(1 for s in state_updates if s["state"] == elig.STATE_DRY_RUN_OK)
 print(f"DRY_RUN_OK: {passed}   BLOCKED: {len(state_updates) - passed}")
 _reader_warning = cm.preconvert_reader_warning(
@@ -567,37 +594,7 @@ if _authz_sum["not_authorized"]:
 
 # COMMAND ----------
 
-DRY_RUN_DDL = f"""
-CREATE TABLE IF NOT EXISTS {dry_run_fqn} (
-  full_name STRING, catalog STRING, schema STRING, size_band STRING,
-  check_num INT, check_name STRING, status STRING, detail STRING,
-  dry_run_state STRING, checked_at TIMESTAMP
-) USING DELTA
-"""
-spark.sql(DRY_RUN_DDL)
-
-if all_check_rows:
-    processed = {row["full_name"] for row in all_check_rows}
-    # Idempotent for this scope: clear prior rows for processed tables, then append.
-    spark.createDataFrame([(fn,) for fn in processed], "full_name STRING").createOrReplaceTempView("_dr_processed")
-    spark.sql(f"DELETE FROM {dry_run_fqn} WHERE full_name IN (SELECT full_name FROM _dr_processed)")
-    # Explicit schema: a column can be all-NULL (e.g. detail when every check passes),
-    # which would break Spark type inference (CANNOT_DETERMINE_TYPE).
-    _dr_cols = ["full_name", "catalog", "schema", "size_band", "check_num",
-                "check_name", "status", "detail", "dry_run_state", "checked_at"]
-    _dr_schema = ("full_name STRING, catalog STRING, schema STRING, size_band STRING, "
-                  "check_num INT, check_name STRING, status STRING, detail STRING, "
-                  "dry_run_state STRING, checked_at TIMESTAMP")
-    (
-        spark.createDataFrame(
-            [{c: r.get(c) for c in _dr_cols} for r in all_check_rows], schema=_dr_schema)
-        .write.mode("append").saveAsTable(dry_run_fqn)
-    )
-
-updated = mf.merge_manifest_columns(
-    spark, MANIFEST_CATALOG, MANIFEST_SCHEMA, state_updates,
-    ["state", "blockers", "updated_at"],
-)
+updated = cp.publish(op, all_check_rows, state_updates)
 print(f"Wrote {len(all_check_rows)} rows to {dry_run_fqn}; advanced state on {updated} tables")
 
 # COMMAND ----------
@@ -605,25 +602,16 @@ print(f"Wrote {len(all_check_rows)} rows to {dry_run_fqn}; advanced state on {up
 # MAGIC %md
 # MAGIC ## Wave-grain freeze-bracket coverage (advisory preview — job_04 re-checks at mutation)
 # MAGIC
-# MAGIC Dry-run's per-table checks answer "is each table ready". Freeze-bracket coverage
-# MAGIC (is every compaction source paused / every attributed stream stopped) is a **wave-grain**
-# MAGIC fact, and until now it was evaluated NOWHERE until `job_04_convert` at mutation time — so
-# MAGIC the app could only show UNEVALUATED before an attempt. Here we evaluate the SAME two
-# MAGIC gates job_04 asserts (`COMPACTION_COVERAGE`, `STREAM_STOP_COVERAGE`) for every wave in the
-# MAGIC current plan, via the shared `migration.coverage` helper — identical gap math + reason
-# MAGIC text, no second implementation. These rows are **advisory** (`source=03_dry_run`);
-# MAGIC `job_04_convert` remains the authoritative, fail-closed evaluation and is unchanged.
-# MAGIC Coverage is point-in-time (a stream can start after this runs) — the app shows the source
-# MAGIC job and "evaluated N ago", and marks the verdict STALE past a threshold; it never claims a
-# MAGIC bare green. `03c_freeze` re-writes these rows right after it freezes so the board flips
-# MAGIC without a re-run here.
+# MAGIC Preview compaction, stream and writer coverage over each full wave. PASS covers
+# MAGIC the discovered set only. Missing evidence gives UNKNOWN unless a gap already proves
+# MAGIC FAIL. These rows are advisory (`source=03_dry_run`); `job_04_convert` checks again.
 
 # COMMAND ----------
 
 try:
     ge.ensure_gate_eval_table(spark, MANIFEST_CATALOG, MANIFEST_SCHEMA)
 except Exception as _ge_ex:  # noqa: BLE001
-    print(f"WARN: could not ensure {ge.GATE_EVAL_TABLE} (coverage preview skipped): {str(_ge_ex)[:200]}")
+    print(f"WARN: could not ensure {ge.GATE_EVAL_TABLE} (preview may not persist): {str(_ge_ex)[:200]}")
 
 wave_plan_fqn = f"{MANIFEST_CATALOG}.{MANIFEST_SCHEMA}.wave_plan"
 try:
@@ -642,14 +630,19 @@ if _wave_plan_rows:
     _cov_rows = []
     _cov_eval_at = _now()
     _cov_run_id = _job_run_id()
+    try:
+        _actor_workspace_id = workload_executor.workspace_client().get_workspace_id()
+    except Exception as _identity_error:
+        _actor_workspace_id = None
+        print(f"Workload workspace UNKNOWN ({type(_identity_error).__name__})")
     for _wkey in sorted(_waves, key=lambda k: (str(k[0]), str(k[1]))):
         _cov_rows += cov.evaluate_wave_coverage(
             spark, MANIFEST_CATALOG, MANIFEST_SCHEMA, _waves[_wkey],
             evaluated_at=_cov_eval_at, source=cov.SOURCE_DRY_RUN,
-            operator=OPERATOR, job_run_id=_cov_run_id)
-    ge.try_append_gate_eval_rows(spark, MANIFEST_CATALOG, MANIFEST_SCHEMA, _cov_rows)
-    print(f"coverage preview: wrote {len(_cov_rows)} advisory gate row(s) for {len(_waves)} "
-          f"wave(s) (source={cov.SOURCE_DRY_RUN}; job_04_convert re-checks at mutation).")
+            operator=OPERATOR, job_run_id=_cov_run_id, workspace_id=_actor_workspace_id)
+    if ge.try_append_gate_eval_rows(spark, MANIFEST_CATALOG, MANIFEST_SCHEMA, _cov_rows):
+        print(f"coverage preview: wrote {len(_cov_rows)} advisory gate row(s) for {len(_waves)} "
+              f"wave(s) (source={cov.SOURCE_DRY_RUN}; job_04_convert re-checks at mutation).")
 
 # COMMAND ----------
 

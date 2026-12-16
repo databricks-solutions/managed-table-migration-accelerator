@@ -1,24 +1,8 @@
-"""Pre-convert freeze-bracket coverage — evaluated earlier, written by three stages.
+"""Shared coverage checks for advisory 03/03c and authoritative 04.
 
-``job_04_convert`` computes coverage gates at mutation time (COMPACTION_COVERAGE,
-STREAM_STOP_COVERAGE, WRITER_STOP_COVERAGE) and fails closed on a gap. Those verdicts
-were the ONLY source of wave-level coverage, so before a convert attempt the app could show nothing but
-UNEVALUATED — correct, but it forces the loop "attempt -> fail closed -> freeze -> retry".
-
-This module lets the SAME gates be evaluated earlier and advisorily, without changing
-``job_04``'s authoritative behaviour. It is the single home for the coverage glue so the
-advisory (``03_dry_run`` / ``03c_freeze``) and authoritative (``04_convert``) evaluations
-can NEVER disagree about whether a conversion is safe:
-
-  - the gap math is ``executor.compaction_coverage_gap`` / ``stream_stop_coverage_gap`` /
-    ``writer_stop_coverage_gap``,
-  - the reason text is ``gate_eval``'s byte-identical formatters,
-  - the row is ``gate_eval.build_gate_eval_row``.
-
-There is no second implementation of any of that here — only the ordered glue that calls
-them, parameterised by ``source`` so each writer is attributable (``03_dry_run`` /
-``03c_freeze`` / ``04_convert``). The builders are PURE (given already-read rows); the
-readers are thin Spark edges that reproduce ``04``'s exact per-wave scoping.
+PASS covers only the discovered set, not inactivity. A known gap is FAIL. Otherwise
+unavailable, malformed or unproven discovery is UNKNOWN. Only PASS clears a required
+gate. The readers supply evidence; the pure builders apply the same rule at each stage.
 """
 
 from __future__ import annotations
@@ -26,8 +10,14 @@ from __future__ import annotations
 import json
 from typing import Callable, Iterable, Optional
 
-from migration import executor as ex
-from migration import gate_eval as ge
+from . import compaction as cp
+from . import executor as ex
+from . import gate_eval as ge
+from . import manifest as mf
+from . import producer_evidence as pe
+from . import resource_claims
+from . import streaming as st
+from . import writers as wr
 
 # Source tokens — which stage wrote a coverage row (the ``source`` column). The app uses
 # these to say where a verdict came from and whether it is advisory or authoritative.
@@ -35,25 +25,149 @@ SOURCE_DRY_RUN = "03_dry_run"
 SOURCE_FREEZE = "03c_freeze"
 SOURCE_CONVERT = "04_convert"
 
-# Degraded-read notes + clean-pass reasons — byte-identical to what 04_convert wrote inline
-# before this module existed (pinned by tests so a refactor of 04 cannot drift them).
-COMPACTION_UNAVAILABLE_NOTE = "compaction_sources/freeze_ledger unavailable"
-STREAM_UNAVAILABLE_NOTE = "streaming_plan/freeze_ledger unavailable"
-WRITER_UNAVAILABLE_NOTE = "writer_sources/freeze_ledger unavailable"
+# The detailed failing read is logged at the Spark edge. No clean reason on incomplete evidence.
+COMPACTION_UNAVAILABLE_NOTE = "compaction_sources, freeze_ledger or producer_compaction evidence unavailable"
+STREAM_UNAVAILABLE_NOTE = "streaming_plan, freeze_ledger or producer_stream evidence unavailable"
+WRITER_UNAVAILABLE_NOTE = "writer_sources, freeze_ledger or producer_writer evidence unavailable"
+QUEUE_UNKNOWN_NOTE = (
+    "Action queue producer_actions UNKNOWN (advisory): refresh discovery before relying on the queue. "
+    "Coverage does not establish that pre-convert actions are clear."
+)
 COMPACTION_CLEAN_REASON = (
-    "All discovered schedulable compaction sources are covered by a FROZEN freeze_ledger row."
+    "All discovered schedulable compaction sources are covered by verified FROZEN freeze_ledger rows "
+    "or confirmed deleted jobs."
 )
 STREAM_CLEAN_REASON = (
-    "All attributed streams are stopped (FROZEN freeze_ledger rows); no unattributed streams."
+    "All discovered attributed streams are covered by verified FROZEN freeze_ledger rows or confirmed "
+    "deleted jobs; no unattributed streams were discovered."
 )
 WRITER_CLEAN_REASON = (
-    "All attributed schedulable writer jobs are stopped (FROZEN freeze_ledger rows)."
+    "All discovered schedulable writer jobs and pipelines are covered by verified FROZEN "
+    "freeze_ledger rows or confirmed deleted jobs."
 )
 
 
 # --------------------------------------------------------------------------- #
 # Pure row builders (reuse the shared gap functions + reason formatters + row builder)
 # --------------------------------------------------------------------------- #
+
+_SOURCE_FIELDS = {
+    "compaction": ("actor_kind", "actor_id", (
+        cp.ACTOR_JOB, cp.ACTOR_PIPELINE, cp.ACTOR_NOTEBOOK, cp.ACTOR_USER,
+        cp.ACTOR_PREDICTIVE_OPTIMIZATION, cp.ACTOR_UNKNOWN,
+    )),
+    "stream": ("type", "job_or_pipeline_id", (st.TYPE_DLT, st.TYPE_STRUCTURED_STREAMING, st.TYPE_UNKNOWN)),
+    "writer": ("writer_class", "entity_id", wr.WRITER_CLASSES),
+}
+_LEDGER_FIELDS = (
+    "op_kind", "target_id", "status", "dry_run", "catalog", "schema", "full_name", "scope",
+    "ledger_key", "resource_key", "operation_id", "verified_at", "original_json",
+    "plan_run_id", "wave_id", "target_kind", "evidence",
+)
+
+
+def _text(value) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _job_id(value: str) -> bool:
+    # Match the physical key exactly before 04 sends an ID to the integer Jobs API.
+    try:
+        return resource_claims._numeric_id(value, "job_id") == value
+    except ValueError:
+        return False
+
+
+def _valid_source(row: dict, kind: str) -> bool:
+    field, id_field, allowed = _SOURCE_FIELDS[kind]
+    if not _text(row.get("full_name")) or not _text(row.get(field)) or row[field] not in allowed:
+        return False
+    if kind == "compaction" and row[field] == cp.ACTOR_PREDICTIVE_OPTIMIZATION:
+        return (_text(row.get("catalog")) and _text(row.get("schema"))
+                and row["full_name"].rpartition(".")[0] == f"{row['catalog']}.{row['schema']}")
+    if id_field not in row:
+        # Pure callers may omit irrelevant fields. A missing projection for a
+        # potentially stoppable actor is different from an explicitly null id.
+        return (kind == "compaction" and row[field] != cp.ACTOR_JOB
+                or kind == "stream" and row[field] == st.TYPE_UNKNOWN
+                or kind == "writer" and row[field] in wr.ADHOC_WRITER_CLASSES)
+    # A genuinely unattributed row remains advisory. An ID with an unproven
+    # namespace cannot be promoted to a job or waived by a Jobs not-found.
+    if row[id_field] is None:
+        return True
+    if not _text(row[id_field]) or row[id_field] != row[id_field].strip():
+        return False
+    if kind == "compaction":
+        return row[field] != cp.ACTOR_JOB or _job_id(row[id_field])
+    if kind == "stream":
+        if row.get("role") not in (st.ROLE_READ, st.ROLE_WRITE) or not _text(row.get("entity_type")):
+            return False
+        unit = ex.required_stream_stop_unit(row)
+    elif row[field] in (wr.WRITER_SCHEDULED_JOB, wr.WRITER_EVENT_JOB):
+        unit = ex.required_writer_stop_unit(row)
+    else:
+        entity = row.get("entity_type")
+        return (_text(entity) and entity.strip().upper() not in ("JOB", "WORKFLOW")
+                and not st.is_dlt_entity(entity))
+    return unit is not None and (unit["op_kind"] == ex.OP_STOP_PIPELINE or _job_id(row[id_field]))
+
+
+def _validated_inputs(kind, rows, ledger, reads_ok):
+    """Keep known sources, but never invent a missing freeze from a malformed ledger."""
+    try:
+        if isinstance(ledger, (dict, str, bytes)) or isinstance(rows, (dict, str, bytes)):
+            return [], [], False
+        ledger = list(ledger)
+        if not ex.valid_coverage_ledger(ledger):
+            return [], [], False
+        sources = list(rows)
+        valid = [r for r in sources if isinstance(r, dict) and _valid_source(r, kind)]
+        return valid, ledger, reads_ok is True and len(sources) == len(valid)
+    except (TypeError, ValueError):
+        return [], [], False
+
+
+def _local_coverage_sources(rows, unit_for, workspace_id):
+    """Only local units can use this client's deletion or ledger evidence.
+
+    Keep manual rows for their normal advisories. A foreign or unknown actor
+    is neither manual nor a local freeze candidate: it makes coverage incomplete.
+    """
+    return [r for r in rows if unit_for(r) is None or (
+        _text(r.get("actor_workspace_id")) and wr.same_workspace(r["actor_workspace_id"], workspace_id)
+    )]
+
+
+def coverage_verdict(reads_ok: bool, gaps: list) -> str:
+    if gaps:
+        return ge.VERDICT_FAIL
+    return ge.VERDICT_PASS if reads_ok is True else ge.VERDICT_UNKNOWN
+
+
+def _coverage_row(*, reads_ok, gaps, report, clean_reason, unavailable, unattributed=None,
+                  workspace_mismatch=False, **context):
+    reads_ok = reads_ok and not workspace_mismatch
+    verdict = coverage_verdict(reads_ok, gaps)
+    lines = []
+    detail = {"gaps": gaps if reads_ok or gaps else None}
+    if unattributed is not None:
+        detail["unattributed"] = unattributed if reads_ok or unattributed else None
+        if unattributed:
+            lines.append(ge.unattributed_caution(unattributed))
+    if gaps:
+        lines.extend(report(gaps))
+    if workspace_mismatch:
+        lines.append("Actor workspace is foreign or unknown. A local freeze or Jobs lookup cannot "
+                     "verify this workload. Check lineage and the SDK workspace before converting.")
+    elif not reads_ok:
+        lines.append(f"{unavailable}, malformed or inconsistent with published details. "
+                     "Check the read errors and refresh discovery before converting.")
+    return ge.build_gate_eval_row(
+        **context, verdict=verdict, passed=verdict == ge.VERDICT_PASS,
+        reason="\n".join(lines) if lines else clean_reason, notes=None if reads_ok else unavailable,
+        item_count=len(gaps) if reads_ok else None, detail=json.dumps(detail),
+    )
+
 
 def build_compaction_coverage_row(
     *,
@@ -68,33 +182,24 @@ def build_compaction_coverage_row(
     job_run_id: Optional[str] = None,
     reads_ok: bool = True,
     absent_target_ids: Optional[Iterable] = None,
+    workspace_id=None,
 ) -> tuple[dict, list[dict]]:
-    """Build ONE COMPACTION_COVERAGE gate row (and return the gaps for the caller's gate).
-
-    Reuses ``executor.compaction_coverage_gap`` and ``gate_eval.compaction_gap_report`` so
-    the verdict/reason are identical no matter which stage calls it. Returns
-    ``(row, gaps)``: ``04_convert`` raises on ``gaps``; advisory callers ignore them.
-    ``absent_target_ids`` (compaction JOBs proven deleted) are skipped by the gate so a stale
-    DESCRIBE-HISTORY edge to a now-deleted job never deadlocks the convert.
-    """
+    """Return (gate row, known gaps). Only the verdict can clear the gate."""
+    compaction_source_rows, ledger_rows, reads_ok = _validated_inputs(
+        "compaction", compaction_source_rows, ledger_rows, reads_ok)
     gaps = ex.compaction_coverage_gap(
-        compaction_source_rows, ledger_rows, absent_target_ids=absent_target_ids)
-    reason = "\n".join(ge.compaction_gap_report(gaps)) if gaps else COMPACTION_CLEAN_REASON
-    row = ge.build_gate_eval_row(
+        compaction_source_rows, ledger_rows, absent_target_ids=absent_target_ids, workspace_id=workspace_id)
+    row = _coverage_row(
+        reads_ok=reads_ok, gaps=gaps, report=ge.compaction_gap_report,
+        clean_reason=COMPACTION_CLEAN_REASON, unavailable=COMPACTION_UNAVAILABLE_NOTE,
         gate_kind=ge.GATE_COMPACTION_COVERAGE,
         evaluated_at=evaluated_at,
-        verdict=(ge.VERDICT_FAIL if gaps else ge.VERDICT_PASS),
-        passed=not gaps,
-        reason=reason,
         plan_run_id=plan_run_id,
         wave_id=wave_id,
         group_key=group_key,
-        item_count=len(gaps),
-        detail=json.dumps({"gaps": gaps}),
         source=source,
         operator=operator,
         job_run_id=job_run_id,
-        notes=(None if reads_ok else COMPACTION_UNAVAILABLE_NOTE),
     )
     return row, gaps
 
@@ -112,6 +217,7 @@ def build_stream_coverage_row(
     job_run_id: Optional[str] = None,
     reads_ok: bool = True,
     absent_target_ids: Optional[Iterable] = None,
+    workspace_id=None,
 ) -> tuple[dict, list[dict], list]:
     """Build ONE STREAM_STOP_COVERAGE gate row (and return gaps + unattributed streams).
 
@@ -121,7 +227,7 @@ def build_stream_coverage_row(
     ``(row, gaps, unattributed)``. ``absent_target_ids`` (streaming JOBs proven deleted) are
     skipped by the gate; a DLT pipeline id is never in that (jobs-only) set and stays required.
     """
-    stream_rows = list(stream_rows or [])
+    stream_rows, ledger_rows, reads_ok = _validated_inputs("stream", stream_rows, ledger_rows, reads_ok)
     unattributed = sorted(
         {
             r.get("full_name")
@@ -129,29 +235,21 @@ def build_stream_coverage_row(
             if ex.required_stream_stop_unit(r) is None and r.get("full_name")
         }
     )
+    local = _local_coverage_sources(stream_rows, ex.required_stream_stop_unit, workspace_id)
     gaps = ex.stream_stop_coverage_gap(
-        stream_rows, ledger_rows, absent_target_ids=absent_target_ids)
-    reason_lines: list[str] = []
-    if unattributed:
-        reason_lines.append(ge.unattributed_caution(unattributed))
-    if gaps:
-        reason_lines.extend(ge.stream_gap_report(gaps))
-    reason = "\n".join(reason_lines) if reason_lines else STREAM_CLEAN_REASON
-    row = ge.build_gate_eval_row(
+        local, ledger_rows, absent_target_ids=absent_target_ids, workspace_id=workspace_id)
+    row = _coverage_row(
+        reads_ok=reads_ok, gaps=gaps, report=ge.stream_gap_report, unattributed=unattributed,
+        workspace_mismatch=len(local) != len(stream_rows),
+        clean_reason=STREAM_CLEAN_REASON, unavailable=STREAM_UNAVAILABLE_NOTE,
         gate_kind=ge.GATE_STREAM_STOP_COVERAGE,
         evaluated_at=evaluated_at,
-        verdict=(ge.VERDICT_FAIL if gaps else ge.VERDICT_PASS),
-        passed=not gaps,
-        reason=reason,
         plan_run_id=plan_run_id,
         wave_id=wave_id,
         group_key=group_key,
-        item_count=len(gaps),
-        detail=json.dumps({"gaps": gaps, "unattributed": unattributed}),
         source=source,
         operator=operator,
         job_run_id=job_run_id,
-        notes=(None if reads_ok else STREAM_UNAVAILABLE_NOTE),
     )
     return row, gaps, unattributed
 
@@ -169,32 +267,25 @@ def build_writer_coverage_row(
     job_run_id: Optional[str] = None,
     reads_ok: bool = True,
     absent_target_ids: Optional[Iterable] = None,
+    workspace_id=None,
 ) -> tuple[dict, list[dict]]:
-    """Build ONE WRITER_STOP_COVERAGE gate row (and return the gaps for the caller's gate).
-
-    Reuses executor.writer_stop_coverage_gap + gate_eval.writer_gap_report so the verdict/reason
-    are identical no matter which stage calls it. Returns (row, gaps): 04_convert raises on gaps;
-    advisory callers ignore them. ``absent_target_ids`` (writer jobs proven deleted) are skipped
-    by the gate so a stale lineage edge to a now-deleted job never deadlocks the convert.
-    """
+    """Return (gate row, known gaps), skipping only jobs proven deleted."""
+    writer_rows, ledger_rows, reads_ok = _validated_inputs("writer", writer_rows, ledger_rows, reads_ok)
+    local = _local_coverage_sources(writer_rows, ex.required_writer_stop_unit, workspace_id)
     gaps = ex.writer_stop_coverage_gap(
-        writer_rows, ledger_rows, absent_target_ids=absent_target_ids)
-    reason = "\n".join(ge.writer_gap_report(gaps)) if gaps else WRITER_CLEAN_REASON
-    row = ge.build_gate_eval_row(
+        local, ledger_rows, absent_target_ids=absent_target_ids, workspace_id=workspace_id)
+    row = _coverage_row(
+        reads_ok=reads_ok, gaps=gaps, report=ge.writer_gap_report,
+        workspace_mismatch=len(local) != len(writer_rows),
+        clean_reason=WRITER_CLEAN_REASON, unavailable=WRITER_UNAVAILABLE_NOTE,
         gate_kind=ge.GATE_WRITER_STOP_COVERAGE,
         evaluated_at=evaluated_at,
-        verdict=(ge.VERDICT_FAIL if gaps else ge.VERDICT_PASS),
-        passed=not gaps,
-        reason=reason,
         plan_run_id=plan_run_id,
         wave_id=wave_id,
         group_key=group_key,
-        item_count=len(gaps),
-        detail=json.dumps({"gaps": gaps}),
         source=source,
         operator=operator,
         job_run_id=job_run_id,
-        notes=(None if reads_ok else WRITER_UNAVAILABLE_NOTE),
     )
     return row, gaps
 
@@ -203,41 +294,102 @@ def build_writer_coverage_row(
 # Thin Spark readers — reproduce 04_convert's exact per-wave scoping.
 # --------------------------------------------------------------------------- #
 
+def _collect(frame, *columns) -> list[dict]:
+    # Resolve the required projection even on an empty relation (legacy schema drift).
+    rows = frame.select(*columns).collect()
+    if not isinstance(rows, list):
+        raise ValueError("Malformed collect result")
+    return [row.asDict() for row in rows]
+
+
+def _read_receipts(spark, catalog, schema, scope):
+    manifest = spark.table(mf.manifest_fqn(catalog, schema)).where(scope)
+    return _collect(manifest, "full_name", "operation_id", *pe.COLUMNS)
+
+
+def _published_details_match(receipts, names, kind, sources):
+    """Compare each member's multiset, including members with zero current rows."""
+    if pe.proven(receipts, names, kind) is not True:
+        return False
+    by_name = {name: [] for name in names}
+    for row in sources:
+        name = row["full_name"]
+        if name in by_name:
+            by_name[name].append(row)
+        elif kind != "compaction" or row["actor_kind"] != cp.ACTOR_PREDICTIVE_OPTIMIZATION:
+            return False
+        # A sibling's schema-wide PO adds a freeze obligation but is not part
+        # of any member's table-level publication.
+    return all(pe.details_match(r, kind, by_name[r["full_name"]]) is True for r in receipts)
+
+
+def _read_inputs(spark, catalog, schema, kind, source_fqn, member_names, logger, *, wave_schemas=None):
+    """Read a complete source/ledger pair and separately establish discovery provenance.
+
+    A failed ledger read cannot establish any gap. A missing discovery receipt, on
+    the other hand, cannot erase gaps already established by two successful reads.
+    """
+    reading = source_fqn
+    try:
+        from pyspark.sql import functions as F
+
+        names = list(member_names or [])
+        schema_only = kind == "compaction" and member_names is None
+        if not schema_only and (isinstance(member_names, str) or not names or not all(map(_text, names))):
+            raise ValueError("Missing wave members")
+        member_scope = F.col("full_name").isin(names)
+        source_scope = member_scope
+        ledger_scope = member_scope
+        if kind == "compaction":
+            schemas = {f"{c}.{s}" for c, s in wave_schemas if _text(c) and _text(s)}
+            if not schemas or (not schema_only and schemas != {n.rpartition(".")[0] for n in names}):
+                raise ValueError("Inconsistent wave schemas")
+            in_schema = F.concat_ws(".", F.col("catalog"), F.col("schema")).isin(sorted(schemas))
+            if schema_only:
+                member_scope = in_schema
+            source_scope = member_scope | (in_schema & (F.col("actor_kind") == cp.ACTOR_PREDICTIVE_OPTIMIZATION))
+            ledger_scope = member_scope | (in_schema & (F.col("op_kind") == ex.OP_DISABLE_PO))
+        sources = _collect(spark.table(source_fqn).where(source_scope), *pe.DETAIL_KEYS[kind])
+        reading = ex.freeze_ledger_fqn(catalog, schema)
+        ledger_rows = ex.collect_ledger_rows(spark.table(reading).where(ledger_scope), _LEDGER_FIELDS)
+    except Exception as exc:  # noqa: BLE001 — required evidence, never translate a read error to success
+        logger(f"{kind} coverage: {reading} unavailable ({type(exc).__name__}: {str(exc)[:120]})")
+        return [], [], False
+
+    sources, ledger_rows, valid = _validated_inputs(kind, sources, ledger_rows, True)
+    if not valid:
+        logger(f"{kind} coverage: malformed {source_fqn} or freeze_ledger rows")
+    try:
+        receipts = _read_receipts(spark, catalog, schema, member_scope)
+        if schema_only:
+            names = [r["full_name"] for r in receipts]
+            valid = valid and schemas == {n.rpartition(".")[0] for n in names}
+        proven = _published_details_match(receipts, names, kind, sources)
+        if not proven:
+            logger(f"{kind} coverage: table_manifest producer_{kind} missing or inconsistent with {source_fqn}")
+    except Exception as exc:  # noqa: BLE001 — retain known gaps; do not certify the total
+        logger(f"{kind} coverage: table_manifest unavailable ({type(exc).__name__}: {str(exc)[:120]})")
+        proven = False
+    return sources, ledger_rows, valid and proven
+
+
 def read_compaction_inputs(
     spark,
     manifest_catalog: str,
     manifest_schema: str,
     wave_schemas: Iterable[tuple],
     *,
+    member_names: Optional[Iterable[str]] = None,
     logger: Callable[[str], None] = print,
 ) -> tuple[list[dict], list[dict], bool]:
-    """Read compaction_sources + freeze_ledger scoped to a wave's schemas (04 parity).
+    """Exact table members plus schema-wide PO; no sibling-wave maintenance jobs.
 
-    Compaction sources and the ledger are both scoped by ``catalog.schema`` — the exact
-    scoping ``04_convert`` uses. Degrades to ``([], [], False)`` with the same printed note
-    ``04`` prints, so a missing table never aborts the evaluation (telemetry/advisory).
+    Legacy schema-only callers must prove discovery for every manifest table in scope.
+    Wave callers always supply the complete member list, never the runnable subset.
     """
-    from pyspark.sql import functions as F
-    from migration import compaction as cp
-
-    cs_fqn = cp.compaction_sources_fqn(manifest_catalog, manifest_schema)
-    ledger_fqn = ex.freeze_ledger_fqn(manifest_catalog, manifest_schema)
-    cat_sch = F.concat_ws(".", F.col("catalog"), F.col("schema"))
-    scope_vals = [f"{c}.{s}" for c, s in wave_schemas]
-    try:
-        source_rows = [
-            r.asDict() for r in spark.table(cs_fqn).where(cat_sch.isin(scope_vals)).collect()
-        ]
-        ledger_rows = [
-            r.asDict() for r in spark.table(ledger_fqn).where(cat_sch.isin(scope_vals)).collect()
-        ]
-        return source_rows, ledger_rows, True
-    except Exception as ex_cov:  # noqa: BLE001 — advisory read; degrade honestly
-        logger(
-            "compaction_sources/freeze_ledger unavailable; skipping compaction-coverage gate "
-            f"({str(ex_cov)[:120]})"
-        )
-        return [], [], False
+    return _read_inputs(spark, manifest_catalog, manifest_schema, "compaction",
+                        cp.compaction_sources_fqn(manifest_catalog, manifest_schema),
+                        member_names, logger, wave_schemas=wave_schemas)
 
 
 def read_stream_inputs(
@@ -248,30 +400,10 @@ def read_stream_inputs(
     *,
     logger: Callable[[str], None] = print,
 ) -> tuple[list[dict], list[dict], bool]:
-    """Read streaming_plan (scoped to the wave's members) + the whole freeze_ledger (04 parity).
-
-    ``04_convert`` scopes streaming_plan by member ``full_name`` and reads the ledger whole
-    for the stream gate. Degrades to ``([], [], False)`` with the same printed note.
-    """
-    from pyspark.sql import functions as F
-    from migration import streaming as st
-
-    sp_fqn = st.streaming_plan_fqn(manifest_catalog, manifest_schema)
-    ledger_fqn = ex.freeze_ledger_fqn(manifest_catalog, manifest_schema)
-    names = list(wave_member_names or [])
-    try:
-        stream_rows = [
-            r.asDict()
-            for r in spark.table(sp_fqn).where(F.col("full_name").isin(names)).collect()
-        ]
-        ledger_rows = [r.asDict() for r in spark.table(ledger_fqn).collect()]
-        return stream_rows, ledger_rows, True
-    except Exception as ex_cov:  # noqa: BLE001 — advisory read; degrade honestly
-        logger(
-            "streaming_plan/freeze_ledger unavailable; skipping stream-stop gate "
-            f"({str(ex_cov)[:120]})"
-        )
-        return [], [], False
+    """Read member streaming_plan rows, the ledger and scoped stream discovery proof."""
+    return _read_inputs(spark, manifest_catalog, manifest_schema, "stream",
+                        st.streaming_plan_fqn(manifest_catalog, manifest_schema),
+                        wave_member_names, logger)
 
 
 def read_writer_inputs(
@@ -282,30 +414,10 @@ def read_writer_inputs(
     *,
     logger: Callable[[str], None] = print,
 ) -> tuple[list[dict], list[dict], bool]:
-    """Read writer_sources (scoped to the wave's members) + the whole freeze_ledger (04 parity).
-
-    Mirrors read_stream_inputs. Degrades to ([], [], False) with a printed note so a missing
-    writer_sources table (older control plane) never aborts the evaluation.
-    """
-    from pyspark.sql import functions as F
-    from migration import writers as wr
-
-    ws_fqn = wr.writer_sources_fqn(manifest_catalog, manifest_schema)
-    ledger_fqn = ex.freeze_ledger_fqn(manifest_catalog, manifest_schema)
-    names = list(wave_member_names or [])
-    try:
-        writer_rows = [
-            r.asDict()
-            for r in spark.table(ws_fqn).where(F.col("full_name").isin(names)).collect()
-        ]
-        ledger_rows = [r.asDict() for r in spark.table(ledger_fqn).collect()]
-        return writer_rows, ledger_rows, True
-    except Exception as ex_cov:  # noqa: BLE001 — advisory read; degrade honestly
-        logger(
-            "writer_sources/freeze_ledger unavailable; skipping writer-stop gate "
-            f"({str(ex_cov)[:120]})"
-        )
-        return [], [], False
+    """Read member writer_sources rows, the ledger and scoped writer discovery proof."""
+    return _read_inputs(spark, manifest_catalog, manifest_schema, "writer",
+                        wr.writer_sources_fqn(manifest_catalog, manifest_schema),
+                        wave_member_names, logger)
 
 
 # --------------------------------------------------------------------------- #
@@ -322,6 +434,8 @@ def evaluate_wave_coverage(
     source: str,
     operator: Optional[str] = None,
     job_run_id: Optional[str] = None,
+    absent_target_ids: Optional[Iterable] = None,
+    workspace_id=None,
     logger: Callable[[str], None] = print,
 ) -> list[dict]:
     """Evaluate coverage gates for ONE wave from its full member rows (advisory).
@@ -335,57 +449,49 @@ def evaluate_wave_coverage(
     if not wave_rows:
         return []
     first = wave_rows[0]
-    plan_run_id = first.get("plan_run_id")
-    wave_id = first.get("wave_id")
-    group_key = first.get("group_key")
-    wave_schemas = sorted({(r["catalog"], r["schema"]) for r in wave_rows})
-    member_names = [r["full_name"] for r in wave_rows]
+    context = dict(evaluated_at=evaluated_at, source=source, operator=operator, job_run_id=job_run_id,
+                   workspace_id=workspace_id,
+                   plan_run_id=first.get("plan_run_id"), wave_id=first.get("wave_id"),
+                   group_key=first.get("group_key"), absent_target_ids=set(absent_target_ids or []))
+    wave_schemas = {(r.get("catalog"), r.get("schema")) for r in wave_rows}
+    member_names = [r.get("full_name") for r in wave_rows]
 
     cs_rows, comp_ledger, comp_ok = read_compaction_inputs(
-        spark, manifest_catalog, manifest_schema, wave_schemas, logger=logger
+        spark, manifest_catalog, manifest_schema, wave_schemas, member_names=member_names, logger=logger
     )
     comp_row, _ = build_compaction_coverage_row(
-        evaluated_at=evaluated_at,
-        plan_run_id=plan_run_id,
-        wave_id=wave_id,
-        group_key=group_key,
-        compaction_source_rows=cs_rows,
-        ledger_rows=comp_ledger,
-        source=source,
-        operator=operator,
-        job_run_id=job_run_id,
-        reads_ok=comp_ok,
+        **context, compaction_source_rows=cs_rows, ledger_rows=comp_ledger, reads_ok=comp_ok,
     )
 
     st_rows, st_ledger, st_ok = read_stream_inputs(
         spark, manifest_catalog, manifest_schema, member_names, logger=logger
     )
     stream_row, _, _ = build_stream_coverage_row(
-        evaluated_at=evaluated_at,
-        plan_run_id=plan_run_id,
-        wave_id=wave_id,
-        group_key=group_key,
-        stream_rows=st_rows,
-        ledger_rows=st_ledger,
-        source=source,
-        operator=operator,
-        job_run_id=job_run_id,
-        reads_ok=st_ok,
+        **context, stream_rows=st_rows, ledger_rows=st_ledger, reads_ok=st_ok,
     )
 
     wr_rows, wr_ledger, wr_ok = read_writer_inputs(
         spark, manifest_catalog, manifest_schema, member_names, logger=logger
     )
     writer_row, _ = build_writer_coverage_row(
-        evaluated_at=evaluated_at,
-        plan_run_id=plan_run_id,
-        wave_id=wave_id,
-        group_key=group_key,
-        writer_rows=wr_rows,
-        ledger_rows=wr_ledger,
-        source=source,
-        operator=operator,
-        job_run_id=job_run_id,
-        reads_ok=wr_ok,
+        **context, writer_rows=wr_rows, ledger_rows=wr_ledger, reads_ok=wr_ok,
     )
-    return [comp_row, stream_row, writer_row]
+    rows = [comp_row, stream_row, writer_row]
+    # Queue publication is distinct from the three coverage verdicts. Only
+    # 04 checks the live queue, and its override is independent of these gates.
+    try:
+        from pyspark.sql import functions as F
+
+        receipts = _read_receipts(spark, manifest_catalog, manifest_schema, F.col("full_name").isin(member_names))
+        queue_proven = pe.proven(receipts, member_names, "actions") is True
+    except Exception as exc:  # noqa: BLE001 — an advisory cannot block a preview
+        logger(f"{source} {first.get('wave_id')} queue evidence unavailable ({type(exc).__name__})")
+        queue_proven = False
+    if not queue_proven:
+        logger(f"{source} {first.get('wave_id')} {QUEUE_UNKNOWN_NOTE}")
+        for row in rows:
+            row["notes"] = "\n".join(filter(None, (row["notes"], QUEUE_UNKNOWN_NOTE)))
+    for row in rows:
+        if row["verdict"] == ge.VERDICT_UNKNOWN:
+            logger(f"{source} {row['wave_id']} {row['gate_kind']} UNKNOWN: {row['reason']}")
+    return rows

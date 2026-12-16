@@ -1,6 +1,6 @@
 # Stage 06 — Rollback: UNSET MANAGED within the 14-day window. MANUAL TRIGGER ONLY.
 # No schedule and no trigger block: this job is only ever started by a human, with a
-# required `reason`. Uses the SAME pinned runtime variable as convert.
+# blank digest for preview, then an explicit reviewed digest and reason to execute.
 resources:
   jobs:
     job_06_rollback:
@@ -9,6 +9,7 @@ resources:
       tags:
         project: managed-migration
         stage: "06-rollback"
+        mtm_recovery: cycle-v1
       parameters:
         - name: full_name
           default: ""
@@ -17,6 +18,10 @@ resources:
         - name: wave_id
           default: ""
         - name: reason
+          default: ""
+        - name: expected_recovery_digest
+          default: ""
+        - name: recover_operation_id
           default: ""
         - name: owning_workspace
           default: ""
@@ -49,6 +54,8 @@ resources:
               plan_run_id: "{{job.parameters.plan_run_id}}"
               wave_id: "{{job.parameters.wave_id}}"
               reason: "{{job.parameters.reason}}"
+              expected_recovery_digest: "{{job.parameters.expected_recovery_digest}}"
+              recover_operation_id: "{{job.parameters.recover_operation_id}}"
               owning_workspace: "{{job.parameters.owning_workspace}}"
               require_owning_workspace: "{{job.parameters.require_owning_workspace}}"
               current_workspace_id: "{{job.parameters.current_workspace_id}}"
@@ -63,3 +70,17 @@ resources:
           run_if: ALL_DONE
           run_job_task:
             job_id: ${resources.jobs.job_08_conductor.id}
+        # Rollback checks Jobs results only, not conversion/validation/restore receipts.
+        - task_key: check_outcome
+          depends_on:
+            - task_key: rollback
+            - task_key: recompute_next_step
+          run_if: ALL_DONE
+          max_retries: 0
+          disable_auto_optimization: true
+          notebook_task:
+            notebook_path: ../notebooks/check_outcome.py
+            base_parameters:
+              worker_task: rollback
+              worker_result: "{{tasks.rollback.result_state}}"
+              conductor_result: "{{tasks.recompute_next_step.result_state}}"

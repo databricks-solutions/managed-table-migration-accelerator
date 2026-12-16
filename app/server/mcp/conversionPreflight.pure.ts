@@ -1,10 +1,13 @@
 // PURE: no I/O, no zod, no Databricks SDK. A TS mirror of the repo's *.pure.ts convention.
 
 import { unverifiedLeaseText } from '../../client/src/lib/leaseNote.pure.js';
-import { buildConvertImpacts, readerDoNot, type ConvertImpacts } from './convertImpacts.pure.js';
+import { VACUUM_WINDOW_CONFIRMATION } from '../jobs/vacuum-window.pure.js';
+import { buildConvertImpacts, readerDoNot, type ConvertImpacts, type CoverageState } from './convertImpacts.pure.js';
+import { INTERRUPTED_CONVERSION, interruptedWave, type ReviewedWave } from './reviewedScope.pure.js';
+import type { FocusBlock } from './focusNextStep.pure.js';
 import {
   FINISH_ALIASES, FINISH_DO_NOT, FINISH_KIND_OF_ALIAS, FINISH_KIND_TO_ALIAS, FINISH_STEP_WHY,
-  finishArgs, finishSelector, remainingPipeline, type FinishKind, type WaveFinishRow,
+  finishArgs, finishSelector, remainingPipeline, type WaveFinishRow,
 } from './finishSteps.pure.js';
 
 export type PreflightVerdict =
@@ -26,9 +29,13 @@ export interface PreflightInput {
   planned: boolean;
   waveId: string | null;
   managedLocation: 'CONFIGURED' | 'MISSING' | 'UNRESOLVED' | null;
-  compactionCoverage: 'VERIFIED' | 'UNVERIFIED' | 'NOT_REQUIRED' | null;
-  streamStopCoverage: 'VERIFIED' | 'UNVERIFIED' | 'NOT_REQUIRED' | null;
-  writerStopCoverage: 'VERIFIED' | 'UNVERIFIED' | 'NOT_REQUIRED' | null;
+  /** null = unknown, not a proven gap. VERIFIED describes the selected snapshot only. */
+  compactionCoverage: CoverageState;
+  streamStopCoverage: CoverageState;
+  writerStopCoverage: CoverageState;
+  coverageSources?: Record<'compaction' | 'stream' | 'writer', string | null>;
+  /** Publication only. The convert job verifies current detail and open actions. */
+  producerEvidenceOk: boolean;
   /** Members still to convert that the convert identity is not authorized for (no stored verdict,
    *  or not AUTHORIZED) — wave_status.open_lease, the set 04_convert's permission gate blocks. */
   leaseGap: number;
@@ -38,6 +45,8 @@ export interface PreflightInput {
   /** authority.wave_authority_text for the pinned wave, relayed as the NEEDS_PERMISSION `why`. */
   authorityText?: string;
   hasHardBlocker: boolean;
+  /** Present for a lifecycle refusal in the pinned scope, even if no reason was recorded. */
+  refusalReasons?: string[];
   dryRunOk: boolean;
   allDone: boolean;
   /**
@@ -50,9 +59,14 @@ export interface PreflightInput {
   unassessedCount: number;
   /** The scope's plan_run_id, for the finish steps' wave pin. */
   planRunId?: string | null;
-  /** The wave's finish step (finishSteps.waveFinishStep over its wave_plan_status row). null = read
-   *  and nothing is left; undefined = not read or not confirmable (e.g. a multi-wave scope). */
-  finishStep?: FinishKind | null;
+  reviewedWave?: ReviewedWave;
+  /** The selected rows do not prove one complete wave, independent of its gates. */
+  scopeFailure?: string;
+  reviewFailure?: string;
+  operationPending?: boolean;
+  streamingExcluded?: boolean;
+  /** Conductor publication matched to the current plan, scope and wave, never inferred from counts. */
+  finishFocus?: FocusBlock;
 }
 
 export interface PreflightResult {
@@ -80,7 +94,7 @@ export interface PreflightWriter {
   writer_class: string;
   writer_schedule_verdict: string | null;   // advisory (SAFE_NOW/WARN_WINDOW/MUST_STOP/UNKNOWN)
   reason: string | null;                     // writer_schedule_reason (the human-readable "why")
-  remediation: string;                       // the exact mtm_freeze({...}) call
+  remediation: string;                       // exact mtm_freeze({...}) call, or inspection if unproven
   next_scheduled_write_at?: string | null;   // forward-compat: undefined until upstream supplies it
 }
 export interface PreflightWriters {
@@ -111,13 +125,22 @@ function willBePausedFromJobs(jobs: PreflightWriter[]): PreflightWriters['will_b
   }));
 }
 
+// Carry the checked publication to the MCP adapter without a second query or a new wire field.
+export const FINISH_FOCUS = Symbol('finishFocus');
+
 export interface PreflightOutput {
+  [FINISH_FOCUS]?: FocusBlock;
   target: string;
   resolved_as: 'table' | 'schema' | 'wave' | 'unsupported';
   wave_id: string | null;
+  plan_run_id?: string | null;
+  scope_digest?: string;
+  bucket?: string;
+  members?: ReviewedWave['members'];
+  actionable_members?: ReviewedWave['actionable_members'];
   verdict: PreflightVerdict;
   why: string;
-  /** One pre-composed, imperative sentence to relay verbatim — names the exact next tool call. */
+  /** Relay verbatim, including any human confirmation still needed before the next call. */
   recommendation: string;
   next_step: PreflightNextStep | null;
   then: string[];
@@ -140,7 +163,36 @@ export function conversionPreflight(input: PreflightInput): PreflightResult {
     return { verdict: 'UNSUPPORTED_SCOPE', why: 'Conversion is scoped per schema or wave — there is no convert-all.', nextStepAlias: null };
   }
   if (!input.discovered) {
+    if (input.resolvedAs === 'wave') {
+      return { verdict: 'BLOCKED', why: 'No joined members were found for this wave. Check the current plan and wave ID.', nextStepAlias: null };
+    }
     return { verdict: 'NOT_DISCOVERED', why: 'The target is not in the manifest yet — run the profiler to discover it.', nextStepAlias: 'profiler' };
+  }
+  if (input.states.includes('CONVERTING') || (input.reviewedWave && interruptedWave(input.reviewedWave))) {
+    return { verdict: 'BLOCKED', why: INTERRUPTED_CONVERSION, nextStepAlias: null };
+  }
+  if (input.operationPending) {
+    return { verdict: 'BLOCKED', why: 'An operation still owns a member. Inspect and resolve it before reviewing again.', nextStepAlias: null };
+  }
+  if (input.streamingExcluded || (input.resolvedAs !== 'wave' && input.reviewedWave?.bucket === 'streaming')) {
+    return { verdict: 'BLOCKED', why: 'Streaming conversion requires an explicit wave:<id> review. Check the plan and review the isolated streaming wave.', nextStepAlias: null };
+  }
+  // The actionable subset is a hint, not permission to skip a refused sibling.
+  // Batch review carries only `why` into its refusal notes.
+  if (input.refusalReasons !== undefined || input.reviewedWave?.members.some((m) => m.state === 'BLOCKED')) {
+    const detail = input.refusalReasons?.length
+      ? `Recorded reasons: ${input.refusalReasons.join(', ')}.` : 'The reason is unavailable.';
+    return { verdict: 'BLOCKED', why: `Resolve the blocked members before conversion. ${detail}`, nextStepAlias: null };
+  }
+  // A named wave cannot fall back to schema preparation, validation or
+  // freeze. Preserve current refusals above, but withhold every proposal.
+  if (input.resolvedAs === 'wave' && input.scopeFailure) {
+    return { verdict: 'BLOCKED', why: input.scopeFailure, nextStepAlias: null };
+  }
+  // `states` lists only non-DROPPED members. With none left there is nothing to
+  // profile, plan, prepare, convert or validate; never fall through to a proposal.
+  if (input.states.length === 0) {
+    return { verdict: 'BLOCKED', why: 'Every table in scope is dropped or has no recorded state. There is no remaining work to propose. Inspect the scope.', nextStepAlias: null };
   }
   if (input.unassessedCount > 0) {
     // "Assessed" = the profiler wrote an eligibility verdict. It leaves state=DISCOVERED even
@@ -152,17 +204,27 @@ export function conversionPreflight(input: PreflightInput): PreflightResult {
     return { verdict: 'NEEDS_PLAN', why: 'The target is not in the current wave plan — run the wave planner.', nextStepAlias: 'wave_planner' };
   }
   if (input.allDone) {
-    if (input.finishStep) {
-      return {
-        verdict: 'NEEDS_FINISH',
-        why: `Every table in scope is converted and validated; the wave still needs to ${FINISH_STEP_WHY[input.finishStep]}.`,
-        nextStepAlias: FINISH_KIND_TO_ALIAS[input.finishStep],
-      };
+    const focus = input.finishFocus;
+    if (focus && input.planRunId && focus.plan_run_id === input.planRunId && input.waveId) {
+      if (focus.disposition === 'FINISHED') {
+        return { verdict: 'ALREADY_DONE', why: 'The conductor confirmed that the wave has no finish step left.', nextStepAlias: null };
+      }
+      if (focus.disposition === 'REVIEW') {
+        return { verdict: 'BLOCKED', why: `Review outstanding work for ${focus.scope}: ${focus.remaining_reasons.join(', ')}.`, nextStepAlias: null };
+      }
+      const kind = focus.next_step_kind;
+      if (focus.disposition === 'ACTIVE' && focus.wave_id === input.waveId
+        && (kind === 'unfreeze' || kind === 'reshare' || kind === 'compat' || kind === 'optimize')) {
+        return {
+          verdict: 'NEEDS_FINISH',
+          why: `Every table in scope is converted and validated; the wave still needs to ${FINISH_STEP_WHY[kind]}.`,
+          nextStepAlias: FINISH_KIND_TO_ALIAS[kind],
+        };
+      }
     }
-    const why = input.finishStep === null
-      ? 'Every table in scope is already VALIDATED/CLEANED and the wave has no finish step left.'
-      : 'Every table in scope is already VALIDATED/CLEANED, but the wave\u2019s finish steps could not be confirmed (not read, the target spans more than one wave, or the rest of the wave is not yet fully migrated) \u2014 call mtm_get_next_step without `target` to see the wave\u2019s next step.';
-    return { verdict: 'ALREADY_DONE', why, nextStepAlias: null };
+    const why = 'Finish steps could not be confirmed. The target may span more than one wave or lack a current conductor decision. ' +
+      'Refresh with mtm_recompute_next_step and call mtm_get_next_step without `target` to check outstanding work.';
+    return { verdict: 'BLOCKED', why, nextStepAlias: null };
   }
   if (input.states.length > 0 && input.states.every((s) => MIGRATED_STATES.has(s))) {
     return { verdict: 'NEEDS_VALIDATE', why: 'Every table in scope is converted; validate it (CONVERTED \u2192 VALIDATED) before the finish steps.', nextStepAlias: 'validate' };
@@ -176,6 +238,9 @@ export function conversionPreflight(input: PreflightInput): PreflightResult {
   if (!input.dryRunOk) {
     return { verdict: 'NEEDS_DRY_RUN', why: 'No table in scope is DRY_RUN_OK — run a dry run to prove readiness first.', nextStepAlias: 'dry_run' };
   }
+  // A gap on the active wave cannot justify freezing the whole schema. On an
+  // exact scope, freeze may itself be the prerequisite for a successful review.
+  if (input.scopeFailure) return { verdict: 'BLOCKED', why: input.scopeFailure, nextStepAlias: null };
   if (input.compactionCoverage === 'UNVERIFIED') {
     return { verdict: 'NEEDS_FREEZE', why: 'Compaction coverage is UNVERIFIED — freeze the compaction actors before converting.', nextStepAlias: 'freeze' };
   }
@@ -185,6 +250,21 @@ export function conversionPreflight(input: PreflightInput): PreflightResult {
   if (input.writerStopCoverage === 'UNVERIFIED') {
     return { verdict: 'NEEDS_WRITER_STOP', why: 'Writer-stop coverage is UNVERIFIED — stop the scheduled/event writer jobs before converting.', nextStepAlias: 'freeze' };
   }
+  if ([input.compactionCoverage, input.streamStopCoverage, input.writerStopCoverage].includes(null)) {
+    return {
+      verdict: 'BLOCKED',
+      why: 'Coverage is unknown for this plan and wave. Inspect the latest gate checks and their sources before proceeding.',
+      nextStepAlias: null,
+    };
+  }
+  if (input.producerEvidenceOk !== true) {
+    return {
+      verdict: 'BLOCKED',
+      why: 'Access and action queue evidence is incomplete for this wave. Check the latest profile and refresh discovery before proceeding.',
+      nextStepAlias: null,
+    };
+  }
+  if (input.reviewFailure) return { verdict: 'BLOCKED', why: input.reviewFailure, nextStepAlias: null };
   const unverified = input.leaseUnverified ?? 0;
   if (input.leaseGap > 0 || unverified > 0) {
     const parts = [
@@ -195,7 +275,12 @@ export function conversionPreflight(input: PreflightInput): PreflightResult {
     ];
     return { verdict: 'NEEDS_PERMISSION', why: parts.join(' '), nextStepAlias: 'lease_ownership' };
   }
-  return { verdict: 'READY_TO_CONVERT', why: 'All gates are satisfied — the wave is ready to convert.', nextStepAlias: 'convert' };
+  const review = input.reviewedWave;
+  if (!review || review.plan_run_id !== input.planRunId || review.wave_id !== input.waveId
+    || !review.actionable_members.length || !/^[0-9a-f]{64}$/.test(review.scope_digest)) {
+    return { verdict: 'BLOCKED', why: 'Review the complete current wave and its actionable tables before conversion.', nextStepAlias: null };
+  }
+  return { verdict: 'READY_TO_CONVERT', why: 'The advisory checks show no outstanding gap. Convert rechecks the live gates before acting.', nextStepAlias: 'convert' };
 }
 
 // The ordered tool pipeline, used to compute the "then" remaining path: the convert spine, then the
@@ -227,9 +312,8 @@ const NEXT_STEP: Record<string, NextStepShape> = {
  * target_schema; authorize_convert takes wave_id (singular); convert takes wave_ids (csv). Guarded
  * against the real job-params schemas by conversionPreflight.pure.test.ts.
  */
-function scopeArgsForTool(
-  tool: string, scopeSchema: string | null, waveId: string | null, planRunId?: string | null,
-): Record<string, unknown> {
+function scopeArgsForTool(tool: string, scopeSchema: string | null, input: PreflightInput): Record<string, unknown> | null {
+  const { waveId, planRunId, reviewedWave: review } = input;
   const args: Record<string, unknown> = {};
   const s = scopeSchema ?? '';
   const dot = s.indexOf('.');
@@ -243,7 +327,11 @@ function scopeArgsForTool(
       if (schema) args.schema_filter = schema;
       break;
     case 'mtm_freeze':
-      if (scopeSchema) args.target_schema = scopeSchema;
+      if (input.resolvedAs === 'wave') {
+        const pin = finishSelector(planRunId, waveId, null);
+        if (!pin.wave_id) return null;
+        Object.assign(args, pin);
+      } else if (scopeSchema) args.target_schema = scopeSchema;
       args.confirm_execute = true;
       break;
     case 'mtm_authorize_convert':
@@ -252,7 +340,10 @@ function scopeArgsForTool(
       args.confirm_execute = true;
       break;
     case 'mtm_convert':
-      if (waveId) args.wave_ids = waveId; // csv selector; conversion is wave-atomic
+      if (!review || review.wave_id !== waveId || review.plan_run_id !== planRunId || interruptedWave(review)) return null;
+      args.wave_ids = review.wave_id;
+      args.expected_plan_run_id = review.plan_run_id;
+      args.expected_scope_digest = review.scope_digest;
       // 04_convert refuses to start without it; its require_compaction_frozen gate (not
       // downgradable over MCP) still machine-verifies the freeze coverage behind it.
       args.confirm_compaction_paused = true;
@@ -262,7 +353,7 @@ function scopeArgsForTool(
   return args;
 }
 
-const DO_NOT_BASE = 'Follow `next_step` and `then` exactly; do not invent, reorder, or skip pipeline stages.';
+const DO_NOT_BASE = 'Preserve the suggested scope and stage order; do not invent, reorder, or skip pipeline stages.';
 
 /** Verdict-specific caveats that pre-empt the common wrong turns (freeze-first, spurious re-profile). */
 const DO_NOT: Partial<Record<PreflightVerdict, string[]>> = {
@@ -280,26 +371,31 @@ const DO_NOT: Partial<Record<PreflightVerdict, string[]>> = {
     'Do NOT convert yet \u2014 the convert identity is not authorized for every table (a permission is missing, not checked yet, or granted but not verified). Ownership never changes.',
     'Use mtm_authorize_convert only when impacts.authority.authorize_can_close is true; otherwise relay each grant request\u2019s ask_text VERBATIM to the user (it names who can grant it) and do NOT invent a grantor.',
   ],
-  READY_TO_CONVERT: ['Do NOT re-run earlier stages — all gates are satisfied. Convert (with confirm=true), then validate.'],
+  READY_TO_CONVERT: [
+    'Do NOT treat this advisory snapshot as evidence for a specific run. Convert rechecks the live gates.',
+    VACUUM_WINDOW_CONFIRMATION,
+  ],
   NEEDS_VALIDATE: ['Do NOT re-run the dry run or convert \u2014 the scope is already converted. Validate it, then follow the finish steps in `then`.'],
   NEEDS_FINISH: ['Do NOT re-run the dry run, convert, or validate \u2014 every table in scope is converted and validated.'],
-  BLOCKED: ['Do NOT attempt conversion or freeze — clear the hard blockers in `blockers` first.'],
+  BLOCKED: ['Do NOT attempt conversion or freeze until the reported issue is resolved.'],
   MANAGED_LOCATION_MISSING: ['Do NOT attempt conversion — no managed location is configured; this is an admin change, not a pipeline stage.'],
 };
 
-/** Build one imperative sentence naming the exact next tool call (or why none exists). */
+/** Conversion args are a proposal, never a complete submission. */
 function composeRecommendation(verdict: PreflightVerdict, nextStep: PreflightNextStep | null, then: string[], why: string): string {
   if (nextStep) {
-    const call = `${nextStep.tool}(${JSON.stringify(nextStep.args)})`;
+    const action = nextStep.tool === 'mtm_convert'
+      ? `get fresh human confirmation for confirm_vacuum_window before using mtm_convert on wave ${String(nextStep.args.wave_ids)}`
+      : `call ${nextStep.tool}(${JSON.stringify(nextStep.args)})`;
     const kind = nextStep.mutating ? 'MUTATING but reversible (requires confirm=true)' : 'non-mutating and reversible';
     const rest = then.length ? ` Remaining path after that: ${then.join(' → ')}.` : '';
-    return `Recommended next step: call ${call} — ${kind}.${rest}`;
+    return `Recommended next step: ${action} — ${kind}.${rest}`;
   }
   switch (verdict) {
     case 'ALREADY_DONE':
       return `No conversion step left. ${why}`;
     case 'BLOCKED':
-      return 'Blocked — resolve the blockers in `blockers` first; no conversion step is available until they clear.';
+      return `Blocked — ${why}`;
     case 'MANAGED_LOCATION_MISSING':
       return 'Blocked — a managed storage location (schema/catalog/metastore) must be configured before any SET MANAGED. This is a workspace-admin change, not a pipeline step.';
     case 'UNSUPPORTED_SCOPE':
@@ -340,7 +436,7 @@ export function buildPreflightOutput(a: {
     if (shape) {
       const args = FINISH_ALIASES.has(alias)
         ? finishArgs(alias, finishSelector(input.planRunId, input.waveId, scopeSchema))
-        : scopeArgsForTool(shape.tool, scopeSchema, input.waveId, input.planRunId);
+        : scopeArgsForTool(shape.tool, scopeSchema, input);
       if (args) {
         if (shape.mutating) args.confirm = true;
         next_step = { tool: shape.tool, args, reversible: shape.reversible, mutating: shape.mutating };
@@ -352,9 +448,12 @@ export function buildPreflightOutput(a: {
   const finishKind = result.verdict === 'NEEDS_FINISH' && alias ? FINISH_KIND_OF_ALIAS[alias] : undefined;
 
   const out: PreflightOutput = {
+    ...(input.finishFocus && { [FINISH_FOCUS]: input.finishFocus }),
     target,
     resolved_as: resolvedAs,
     wave_id: input.waveId,
+    plan_run_id: input.planRunId ?? null,
+    ...(!input.scopeFailure && input.reviewedWave),
     verdict: result.verdict,
     why: result.why,
     recommendation: composeRecommendation(result.verdict, next_step, then, result.why),
@@ -366,6 +465,13 @@ export function buildPreflightOutput(a: {
       ? { ...a.writers, will_be_paused: a.writers.will_be_paused ?? willBePausedFromJobs(a.writers.jobs) }
       : { has_adhoc_writer: null, stop_coverage: input.writerStopCoverage, jobs: [], will_be_paused: [] },
   };
+  if (input.coverageSources && input.waveId && !input.allDone) {
+    const { compaction, stream, writer } = input.coverageSources;
+    out.do_not.push(
+      `Coverage sources: compaction ${compaction ?? 'unknown'}, stream ${stream ?? 'unknown'}, writer ${writer ?? 'unknown'}. ` +
+      '03_dry_run and 03c_freeze are previews. Do NOT use the latest checks as proof of a specific run.',
+    );
+  }
   if (a.impactsInput) {
     out.impacts = buildConvertImpacts({
       authorityRows: a.impactsInput.authorityRows,
@@ -380,7 +486,8 @@ export function buildPreflightOutput(a: {
       },
       willBePaused: out.writers.will_be_paused,
     });
-    if (READER_WARNING_VERDICTS.has(result.verdict)) {
+    if (READER_WARNING_VERDICTS.has(result.verdict) || (input.dryRunOk && (input.scopeFailure || input.reviewFailure))
+      || input.states.includes('CONVERTING')) {
       const r = out.impacts.external_readers;
       out.do_not.push(...readerDoNot(r.undecided.length, r.fgac_required.length));
     }

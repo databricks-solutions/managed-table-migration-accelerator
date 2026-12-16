@@ -2,12 +2,12 @@ import { describe, expect, it } from 'vitest';
 import { stalenessLabel } from './coverage.pure';
 
 describe('stalenessLabel', () => {
-  it('labels a null age (never re-seen) explicitly', () => {
-    expect(stalenessLabel(null)).toBe('never re-seen');
+  it('leaves an unknown age unknown', () => {
+    expect(stalenessLabel(null)).toBe('unknown');
   });
 
-  it('labels a same-day cutoff', () => {
-    expect(stalenessLabel(0)).toBe('today');
+  it('does not equate a same-day historical cutoff with today', () => {
+    expect(stalenessLabel(0)).toBe('same day');
   });
 
   it('labels a single day', () => {

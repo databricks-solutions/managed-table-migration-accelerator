@@ -61,6 +61,12 @@ describe('waveFinishStep', () => {
     expect(waveFinishStep({ ...AWAIT })).toBeNull();
     expect(waveFinishStep(null)).toBeNull();
   });
+  it('never recommends a finish job from stale, interrupted or manually held evidence', () => {
+    for (const extra of [{ plan_stale: 'true' }, { converting: 1 }, { rolling_back: 1 },
+      { claimed: 1 }, { manual_restart: 1 }, { membership_complete: 'false' }]) {
+      expect(waveFinishStep({ ...AWAIT, open_reshare: 1, ...extra })).toBeNull();
+    }
+  });
 });
 
 describe('neededFinishTools / remainingPipeline', () => {
@@ -95,8 +101,10 @@ describe('pickWaveRow', () => {
   it('matches the (plan_run_id, wave_id) pin', () => {
     expect(pickWaveRow(rows, 'p1', 'w2')).toBe(rows[1]);
   });
-  it('matches on wave_id alone when plan_run_id is blank', () => {
-    expect(pickWaveRow(rows, '', 'w1')).toBe(rows[0]);
+  it('never matches on wave alone or silently chooses between competing rows', () => {
+    expect(pickWaveRow(rows, '', 'w1')).toBeNull();
+    expect(pickWaveRow([...rows, rows[0]], 'p1', 'w1')).toBeNull();
+    expect(pickWaveRow([{ ...rows[0], plan_stale: 'true' }], 'p1', 'w1')).toBeNull();
   });
   it('returns null on a plan mismatch or a blank wave', () => {
     expect(pickWaveRow(rows, 'p9', 'w1')).toBeNull();
@@ -106,9 +114,11 @@ describe('pickWaveRow', () => {
 });
 
 describe('finishSelector / finishArgs', () => {
-  it('a complete wave pin wins; else a catalog.schema; else nothing (never unscoped)', () => {
+  it('a complete wave pin wins; a partial or ambiguous pin never broadens to catalog.schema', () => {
     expect(finishSelector('p1', 'w2', 'c.s')).toEqual({ plan_run_id: 'p1', wave_id: 'w2' });
-    expect(finishSelector('', 'w2', 'c.s')).toEqual({ target_schema: 'c.s' });
+    expect(finishSelector('', 'w2', 'c.s')).toEqual({});
+    expect(finishSelector('p1', null, 'c.s')).toEqual({});
+    expect(finishSelector('p1', 'w2,w3', 'c.s')).toEqual({});
     expect(finishSelector(null, null, 'pilot')).toEqual({});
     expect(finishSelector(null, null, 'cat')).toEqual({});
     expect(finishArgs('reshare', {})).toBeNull();

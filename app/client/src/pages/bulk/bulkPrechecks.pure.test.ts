@@ -4,6 +4,7 @@ import type { PreflightLike } from '../../lib/convertPrechecks.pure';
 import {
   bulkPrecheckCopy,
   bulkPreflightTargets,
+  checkedWavePreview,
   rollupBulkPrechecks,
   type MemberPreflight,
 } from './bulkPrechecks.pure';
@@ -46,17 +47,27 @@ describe('bulkPreflightTargets', () => {
     { wave_id: 'w2', dry_run_ok: 0, converting: 0 },
     { wave_id: 'w3', dry_run_ok: null, converting: '1' },
   ];
-  it('checks every member on a fresh convert', () => {
-    expect(bulkPreflightTargets(members, false, 4).checked.map((m) => m.wave_id)).toEqual(['w1', 'w2', 'w3']);
-  });
-  it('checks only the members a resume converts (DRY_RUN_OK/CONVERTING left, D4)', () => {
-    expect(bulkPreflightTargets(members, true, 4).checked.map((m) => m.wave_id)).toEqual(['w1', 'w3']);
+  it('previews dry-run candidates only, never an interrupted wave', () => {
+    expect(bulkPreflightTargets(members, 4).checked.map((m) => m.wave_id)).toEqual(['w1']);
   });
   it('names members beyond the cap instead of dropping them', () => {
-    const r = bulkPreflightTargets(members, false, 2);
+    const r = bulkPreflightTargets(members.map((m) => ({ ...m, dry_run_ok: 1, converting: 0 })), 2);
     expect(r.checked.map((m) => m.wave_id)).toEqual(['w1', 'w2']);
     expect(r.unchecked.map((m) => m.wave_id)).toEqual(['w3']);
   });
+});
+
+it('keeps optional wave previews separate and rejects mismatched, malformed or incomplete impact reads', () => {
+  const preview = { ...READY, target: 'wave:w1', resolved_as: 'wave', wave_id: 'w1', plan_run_id: 'p1',
+    impacts: { ...READY.impacts, external_readers: { undecided: [], fgac_required: [] } } };
+  expect(checkedWavePreview('p1', member('w1', preview)).error).toBeNull();
+  for (const patch of [{ target: 'wave:w2' }, { plan_run_id: 'p2' }, { wave_id: 'w2' }, { resolved_as: 'schema' },
+    { blockers: {} }, { impacts: {} }, { impacts: { ...preview.impacts, authority: { actor: null } } }]) {
+    const data = { ...preview, ...patch };
+    const result = checkedWavePreview('p1', { ...member('w1', null), data });
+    expect(result.error).toBeTruthy();
+    expect(result.data).toBeNull();
+  }
 });
 
 describe('rollupBulkPrechecks', () => {
@@ -66,7 +77,7 @@ describe('rollupBulkPrechecks', () => {
       ['dry_run', 'pass'],
       ['permission', 'pass'],
       ['freeze', 'pass'],
-      ['location', 'pass'],
+      ['location', 'unknown'], // No blocker is not affirmative storage evidence.
     ]);
     expect(r.anyBlocked).toBe(false);
   });

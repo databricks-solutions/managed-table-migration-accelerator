@@ -1,214 +1,186 @@
-import { Badge, Card, CardContent } from '@databricks/appkit-ui/react';
+import { useContext, useEffect } from 'react';
+import { Badge, Card, CardContent, Skeleton, type QueryRegistry } from '@databricks/appkit-ui/react';
 import { sql } from '@databricks/appkit-ui/js';
-import { useSearchParams } from 'react-router';
+import { Link, useSearchParams } from 'react-router';
 import { useMigrationQuery } from '../../hooks/useMigrationQuery';
-import { DataSurface } from '../../components/DataSurface';
+import { useControlPlaneReadiness } from '../../hooks/useControlPlaneReadiness';
 import { SectionHeader } from '../../components/SectionHeader';
-import { SECTION_COPY, fillCopy } from '../../lib/sectionCopy';
+import { fillCopy, PAGE_COPY } from '../../lib/sectionCopy';
+import { formatAgo } from '../../lib/relativeTime';
 import { PagedTable, type Column } from '../../components/PagedTable';
-import { Stepper, type StepperStep } from '../../components/Stepper';
-import {
-  parseScopeSelector,
-  freezeDowntimeSummary,
-  whatPausesGroups,
-  whatPausesItemLabel,
-  willPauseAffected,
-  headsUpNotes,
-  freezePlanRowPill,
-  type FreezePillTone,
-} from '../overview/freezeCard.pure';
+import { WorkerLink } from '../../components/WorkloadNotice';
+import { WorkloadContext } from '../../components/WorkloadNoticeState';
+import { OP_LABELS, schemaPauseMismatch } from '../../components/appliedFreeze.pure';
+import { WORKLOAD_COPY as copy } from '../../components/workloadCopy';
+import { parseScopeSelector, whatPausesItemLabel } from '../overview/freezeCard.pure';
+import { actionKindLabel } from '../overview/actionCopy.pure';
+import type { WorkloadSnapshot } from '../workstreams/restartEvidence.pure';
 
-/**
- * Freeze page = PLANNED (what job_03c will pause for a scope, from freeze_plan_for_scope) when a
- * `?scope=catalog.schema` is present — the "Review freeze plan" target from the guided freeze card
- * — ABOVE the APPLIED freeze ledger ("Paused & stopped", freeze_ledger_open). Read-only.
- */
+type RecordRow = WorkloadSnapshot['records'][number];
+type Action = WorkloadSnapshot['actions'][number];
+type Queue = QueryRegistry['action_queue_open']['result'];
+const warning = 'rounded-lg border border-[var(--warning-border)] bg-[var(--warning-bg)] p-3 text-sm text-[var(--warning-foreground)]';
+
+/** A schema link adds context. It never filters historical obligations or selects a job. */
 export function FreezePage() {
   const [searchParams] = useSearchParams();
   const scope = parseScopeSelector(searchParams.get('scope'));
+  const evidence = useContext(WorkloadContext);
+  if (!evidence) return <p role="status">{copy.unavailable}</p>;
+  const { notice, now, queue } = evidence;
+  const { records, actions, state } = notice;
   return (
     <div className="flex flex-col gap-6">
-      {scope.ok ? (
-        <PlannedFreezeSection scopeCatalog={scope.scopeCatalog} scopeSchema={scope.scopeSchema} label={scope.label} />
-      ) : null}
-      <AppliedFreezeLedger />
+      <Card>
+        <SectionHeader copy={copy.records} />
+        <CardContent className="space-y-3 text-sm">
+          {state === 'checking' && <Skeleton className="h-8" />}
+          {state === 'unavailable' && <ReadIssue queryError={evidence.queryError} />}
+          {state === 'observed' && !records.length && !actions.length && !notice.pendingRestart && !notice.recovery
+            && <p>{copy.empty}</p>}
+          <p>{copy.limits}</p>
+          {records.some((r) => r.display === 'preview') && <p>{copy.preview}</p>}
+          {!!records.length && <RecordTable rows={records} now={now} />}
+          {!!actions.length && <>
+            <SectionHeader variant="inline" copy={copy.queue} />
+            <PagedTable rows={actions} columns={actionColumns} getRowKey={(r, i) => `${r.key}:${i}`} />
+          </>}
+        </CardContent>
+      </Card>
+      <InspectionGuide />
+      {scope.ok && searchParams.getAll('scope').length === 1 ? (
+        <PlannedFreezeSection key={scope.label} scope={scope} queue={queue} state={state} />
+      ) : searchParams.has('scope') && <p className={warning}>{copy.noScope}</p>}
     </div>
   );
 }
 
-const _PILL_CLASS: Record<FreezePillTone, string> = {
-  safe: 'border-[var(--success-border)] text-[var(--success-foreground)]',
-  downtime: 'border-[var(--warning-border)] text-[var(--warning-foreground)]',
-  wontRun: 'border-border text-muted-foreground',
-  manual: 'border-[var(--warning-border)] text-[var(--warning-foreground)]',
-  unknown: 'border-[var(--warning-border)] text-[var(--warning-foreground)]',
-};
+/** Use the same error diagnosis as DataSurface, but never turn an inaccessible
+ * ledger into an empty list or offer a job from this inspection route. */
+function ReadIssue({ queryError }: { queryError: boolean }) {
+  const { state, ensure } = useControlPlaneReadiness();
+  useEffect(() => { if (queryError) ensure(); }, [ensure, queryError]);
+  const kind = state.status === 'done' ? state.result.kind : null;
+  const message = !queryError ? copy.incomplete
+    : kind === 'PERMISSION' ? copy.denied
+    : kind === 'SCHEMA_STALE' ? copy.stale
+    : kind === 'NOT_PROVISIONED' ? copy.notProvisioned : copy.readError;
+  return <p className={warning}>{copy.unavailable}. {message}{' '}
+    <Link className="underline" to="/settings">{PAGE_COPY['/settings'].title}</Link>
+  </p>;
+}
 
-/**
- * PLANNED — the freeze plan for one catalog.schema (what will pause, before you freeze). Always
- * calls the scoped query (rules-of-hooks); FreezePage decides whether to mount it. Reuses the same
- * pure reducers as the guided freeze card, plus a per-row safety pill.
- */
-function PlannedFreezeSection({
-  scopeCatalog,
-  scopeSchema,
-  label,
-}: {
-  scopeCatalog: string;
-  scopeSchema: string;
-  label: string;
-}) {
-  const plan = useMigrationQuery('freeze_plan_for_scope', {
-    scope_catalog: sql.string(scopeCatalog),
-    scope_schema: sql.string(scopeSchema),
-  });
+function InspectionGuide() {
   return (
     <Card>
-      <SectionHeader
-        copy={SECTION_COPY.freeze.plan}
-        subtitle={fillCopy(SECTION_COPY.freeze.plan.subtitle, { scope: label })}
-      />
-      <CardContent>
-        <DataSurface
-          result={plan}
-          emptyTitle={`No attributed entities to pause for ${label}`}
-          emptyDescription="Nothing recurring is attributed to this scope — freezing is a no-op here (or attribution hasn't landed yet)."
-        >
-          {(rows) => {
-            const summary = freezeDowntimeSummary(rows, null);
-            const groups = whatPausesGroups(rows);
-            const affected = willPauseAffected(rows);
-            const heads = headsUpNotes(rows);
-            return (
-              <div className="flex flex-col gap-4">
-                <div className="rounded-lg border border-[var(--warning-border)] bg-[var(--warning-bg)] p-3 text-sm text-[var(--warning-foreground)]">
-                  <span className="font-semibold">Downtime read</span> —{' '}
-                  <span className="font-semibold">{summary.nSafe + summary.nWontRun} safe</span> ·{' '}
-                  <span className="font-semibold">{affected.count} auto-paused</span>
-                  {summary.nHeadsUp > 0 ? (
-                    <>
-                      {' '}· <span className="font-semibold">{summary.nHeadsUp} need a heads-up</span> —{' '}
-                      {heads.join(' and ')} run continuously (stopped until unfreeze). Tell their consumers.
-                    </>
-                  ) : summary.nUnknown === 0 ? (
-                    <> · nothing runs continuously in this scope.</>
-                  ) : null}
-                  {summary.nUnknown > 0 ? (
-                    <>
-                      {' '}· <span className="font-semibold">{summary.nUnknown} unclassified</span> — review these by hand. They are not assumed safe.
-                    </>
-                  ) : null}
-                </div>
-
-                <div className="flex flex-col gap-3">
-                  {groups.map((g) => (
-                    <div key={g.kind}>
-                      <div className="text-[11px] font-semibold uppercase tracking-[0.12em] text-muted-foreground">
-                        {g.kind}
-                      </div>
-                      <ul className="mt-1 flex flex-col gap-1">
-                        {g.items.map((it) => {
-                          const pill = freezePlanRowPill(it.safety_class);
-                          return (
-                            <li
-                              key={`${g.kind}:${it.full_name}:${it.entity_id ?? it.entity_name}`}
-                              className="flex flex-wrap items-center gap-2 text-sm"
-                            >
-                              <Badge variant="outline" className={_PILL_CLASS[pill.tone]}>
-                                {pill.label}
-                              </Badge>
-                              <span className="font-mono text-[12px]">{whatPausesItemLabel(it)}</span>
-                            </li>
-                          );
-                        })}
-                      </ul>
-                    </div>
-                  ))}
-                </div>
-              </div>
-            );
-          }}
-        </DataSurface>
+      <SectionHeader copy={copy.inspect} />
+      <CardContent className="space-y-3 text-sm [overflow-wrap:anywhere]">
+        <p>{copy.uncertain} {copy.pending}</p>
+        <div className="flex flex-wrap gap-x-4 gap-y-2 font-medium underline underline-offset-2">
+          <Link to="/runs">Inspect Activity</Link>
+          <Link to="/runbook">Review manual work</Link>
+          <a href={`${copy.guide}#recover-an-interrupted-bracket`} target="_blank" rel="noreferrer">{copy.guideLink}</a>
+        </div>
+        <p>{copy.maintenance}{' '}
+          <a href={`${copy.guide}#verify-the-workspace-before-freezing`} target="_blank" rel="noreferrer" className="underline">
+            {copy.workspaceLink} (<code>confirm_maintenance_workspace</code>)
+          </a>
+        </p>
+        <p>{copy.shared} {copy.forward}</p>
+        <p>{copy.schedule}</p>
+        <p>{copy.verify} {copy.rollback}</p>
       </CardContent>
     </Card>
   );
 }
 
-/**
- * APPLIED — the freeze ledger: streams/writers paused around a conversion, and the bracket they
- * sit inside (Freeze applied → Convert → Unfreeze + verify). Open ledger rows mean we're
- * mid-bracket, so the tracker shows convert as the active step. Read-only.
- */
-function AppliedFreezeLedger() {
-  const q = useMigrationQuery('freeze_ledger_open', {});
-  type Row = NonNullable<typeof q.data>[number];
+function Target({ row }: { row: Action | RecordRow }) {
+  return <div className="space-y-1">
+    <code>{row.scope ?? row.key ?? copy.noIdentity}</code>
+    {row.target && <p>{row.targetKind} <code>{row.target}</code></p>}
+  </div>;
+}
 
-  const columns: Column<Row>[] = [
-    {
-      key: 'target',
-      header: 'Target',
-      className: 'font-mono text-[12px]',
-      render: (r) => r.full_name || r.target_id,
-    },
-    {
-      key: 'target_kind',
-      header: 'Kind',
-      className: 'text-sm text-muted-foreground',
-      render: (r) => r.target_kind,
-    },
-    {
-      key: 'op_kind',
-      header: 'Operation',
-      render: (r) => <span className="text-sm">{r.op_kind}</span>,
-    },
-    {
-      key: 'status',
-      header: 'Status',
-      render: (r) => <Badge variant="outline">{r.status}</Badge>,
-    },
-    {
-      key: 'prior',
-      header: 'Prior state',
-      className: 'text-sm text-muted-foreground',
-      render: (r) => r.prior_pause_status,
-    },
-    {
-      key: 'frozen_at',
-      header: 'Frozen at',
-      className: 'font-mono text-[11px] text-muted-foreground',
-      render: (r) => r.frozen_at,
-    },
+const actionColumns: Column<Action>[] = [
+  { key: 'target', header: 'Scope and target', render: (r) => <Target row={r} /> },
+  { key: 'action', header: 'Requested work', render: (r) => <>
+    <p>{r.schemaWide ? `Schema-wide Predictive Optimization · ${r.kind === 'FREEZE_COMPACTION' ? 'Pause' : 'Restore'}`
+      : actionKindLabel(r.kind)}</p>
+    {r.manual && <Badge variant="outline">Manual — check attribution</Badge>}
+    {r.kind === 'RESTART_STREAM' && <p>{copy.restart}</p>}
+  </> },
+  { key: 'status', header: 'Action status', render: (r) => r.status === 'IN_PROGRESS' ? 'In progress — inspect'
+    : r.status === 'OPEN' ? 'Open' : 'Unknown' },
+  { key: 'time', header: 'Updated', render: (r) => r.observedAt ?? 'Unknown' },
+];
+
+function PriorSettings({ row }: { row: RecordRow }) {
+  if (row.op === 'DISABLE_PO') return row.priorPo === null ? 'Unknown' : row.priorPo ? 'Previously on' : 'Previously off';
+  return <>
+    {row.trigger && <p>{row.trigger}</p>}
+    {row.priorPause === 'PAUSED' ? copy.prior : row.priorPause === 'UNPAUSED'
+      ? 'At least one launch setting was enabled.' : !row.trigger && 'Unknown'}
+  </>;
+}
+
+function RecordTable({ rows, now }: { rows: RecordRow[]; now: number }) {
+  const columns: Column<RecordRow>[] = [
+    { key: 'status', header: 'Recorded status', render: (r) => <>
+      <Badge variant="outline">{copy.status[r.display]}</Badge>
+      {r.stale && <p>Stale — inspect</p>}
+      {r.frozenAt !== null && r.frozenAt <= now && <p>Pause logged {formatAgo(r.frozenAt, now)}</p>}
+    </> },
+    { key: 'scope', header: 'Scope and target', render: (r) => <>
+      <Target row={r} />
+      <p>{r.op && Object.hasOwn(OP_LABELS, r.op) ? OP_LABELS[r.op] : 'Unknown workload'}</p>
+      {r.plan && r.wave && <p>Plan <code>{r.plan}</code> · Wave <code>{r.wave}</code></p>}
+    </> },
+    { key: 'prior', header: 'Prior settings', className: 'max-w-64 whitespace-normal',
+      render: (r) => <PriorSettings row={r} /> },
+    { key: 'updated', header: 'Updated and original run', render: (r) => <>
+      <p>{r.observedAt ?? 'Time unknown'}</p>
+      {r.run ? <WorkerLink run={r.run} /> : r.display !== 'preview' && <Link to="/runs" className="underline">Inspect Activity</Link>}
+    </> },
   ];
+  return <PagedTable rows={rows} columns={columns} getRowKey={(r, i) => `${r.key}:${i}`}
+    caption={`${rows.length} ${rows.length === 1 ? 'record' : 'records'} across all plans, not a count of unique workloads`} />;
+}
 
-  return (
-    <Card>
-      <SectionHeader copy={SECTION_COPY.freeze.paused} />
-      <CardContent>
-        <DataSurface
-          result={q}
-          emptyTitle="Nothing is paused or stopped right now"
-          emptyDescription="When a wave freezes its streams/writers to convert, the paused entities and their bracket show here."
-        >
-          {(rows) => {
-            const bracket: StepperStep[] = [
-              { id: 'freeze', label: 'Freeze applied', status: 'done', sublabel: `${rows.length} open` },
-              { id: 'convert', label: 'Convert', status: 'active' },
-              { id: 'unfreeze', label: 'Unfreeze + verify', status: 'pending' },
-            ];
-            return (
-              <div className="flex flex-col gap-5">
-                <Stepper variant="bracket" steps={bracket} />
-                <PagedTable
-                  rows={rows}
-                  columns={columns}
-                  getRowKey={(r) => r.ledger_key}
-                  caption={`${rows.length} open freeze record${rows.length === 1 ? '' : 's'}`}
-                />
-              </div>
-            );
-          }}
-        </DataSurface>
-      </CardContent>
-    </Card>
-  );
+function PlannedFreezeSection({ scope, queue, state }: {
+  scope: ReturnType<typeof parseScopeSelector>; queue: Queue | null; state: WorkloadSnapshot['state'];
+}) {
+  const { scopeCatalog, scopeSchema, label } = scope;
+  const plan = useMigrationQuery('freeze_plan_for_scope', {
+    scope_catalog: sql.string(scopeCatalog), scope_schema: sql.string(scopeSchema),
+  });
+  const rows = !plan.loading && plan.error === null && Array.isArray(plan.data)
+    && plan.data.every((r) => r?.scope_catalog === scopeCatalog && r.scope_schema === scopeSchema
+      && typeof r.full_name === 'string' && r.full_name.startsWith(`${label}.`) && r.full_name.split('.').length === 3
+      && r.full_name.slice(label.length + 1).trim() && typeof r.entity_kind === 'string' && r.entity_kind.trim()
+      && (r.operation_classes == null || typeof r.operation_classes === 'string')) ? plan.data : null;
+  const scoped = state === 'observed' ? queue?.filter((row) => row.catalog === scopeCatalog && row.schema === scopeSchema) : null;
+  const tables = new Set(rows?.map((r) => r.full_name));
+  return <Card>
+    <SectionHeader copy={copy.plan} subtitle={fillCopy(copy.plan.subtitle, { scope: label })} />
+    <CardContent className="space-y-3 text-sm">
+      <p>{copy.downtime}</p>
+      {plan.error !== null ? <ReadIssue queryError />
+        : plan.loading || state === 'checking' ? <p role="status">{plan.warehouseStatus ? copy.warehouse : copy.checking}</p>
+        : !rows || !scoped ? <ReadIssue queryError={false} />
+        : <>
+          {schemaPauseMismatch(rows, scoped) && <p className={warning}>{copy.discrepancy}</p>}
+          {!rows.length ? <p className={warning}>{copy.noPlan}</p> : <PagedTable rows={rows}
+            caption={`${tables.size} attributed tables · ${rows.length} workload references`}
+            columns={[
+              { key: 'name', header: 'Workload and table', className: 'whitespace-normal [overflow-wrap:anywhere]',
+                render: (r) => whatPausesItemLabel(r) },
+              { key: 'scope', header: 'Impact', render: (r) => r.entity_kind === 'PO' ? `Entire schema ${label}`
+                : r.safety_class === 'DOWNTIME_UNTIL_UNFREEZE' ? 'Interruption until restoration'
+                : r.safety_class === 'SAFE_WINDOW' ? 'Check the schedule' : 'Inspect manually' },
+              { key: 'action', header: 'Open pause action', render: (r) =>
+                r.has_open_freeze_action === true ? 'Recorded' : 'Not confirmed' },
+            ]} />}
+        </>}
+    </CardContent>
+  </Card>;
 }

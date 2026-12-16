@@ -198,3 +198,124 @@ html, body {
 @media (prefers-reduced-motion: reduce) {
   .disclosure[open] > .disclosure-body { animation: disclosure-fade 150ms linear; }
 }
+
+/* The review is portalled outside the shell. Keep a usable middle track even
+ * if a long scope in the header forces the whole dialog to scroll. */
+.review-dialog {
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: auto minmax(6rem, 1fr) auto;
+  max-height: 85dvh;
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+  scroll-padding-block: 0.5rem;
+}
+.review-dialog > * { min-width: 0; }
+.review-dialog [data-slot="label"] { line-height: 1.4; }
+.review-dialog :is(input, [role="checkbox"]):not(:disabled):not([aria-invalid="true"]) {
+  border-color: var(--muted-foreground);
+}
+.review-dialog [data-slot="alert-dialog-footer"] {
+  /* AppKit's mobile column-reverse puts confirm before Cancel visually. */
+  flex-direction: row;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  align-items: center;
+}
+.review-dialog [data-slot="button"],
+.review-dialog [data-slot="alert-dialog-footer"] button,
+.review-trigger, #rb-table, #cleanup-table {
+  height: auto;
+  min-height: 2.25rem;
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+@media (max-width: 40rem), (max-height: 36rem) {
+  .review-dialog {
+    grid-template-rows: repeat(3, max-content);
+    height: auto;
+    max-height: calc(100dvh - 1rem);
+    padding: 1rem;
+    gap: 0.75rem;
+  }
+}
+
+.review-rail {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 7rem), 1fr));
+  --brand: var(--brand-hover);
+  --muted-foreground: var(--db-navy-600);
+}
+.review-rail button { height: 100%; opacity: 1; }
+.review-rail button > span { opacity: 1; }
+.review-rail button > span:last-child { font-size: 0.6875rem; }
+@media (max-width: 48rem) {
+  .review-rail li > svg { display: none; }
+}
+
+/* Preserve the full selected name and the option's secondary deadline in
+ * the separate AppKit popover. Other command palettes keep their own layout. */
+:is(#rb-table, #cleanup-table) .truncate,
+body:has(:is(#rb-table, #cleanup-table)[aria-expanded="true"]) [data-slot="command-item"] .truncate {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  text-align: left;
+}
+body:has(:is(#rb-table, #cleanup-table)[aria-expanded="true"]) [data-slot="popover-content"]:has([data-slot="command"]) {
+  width: min(32rem, 100vw - 2rem, var(--radix-popover-content-available-width));
+  max-height: var(--radix-popover-content-available-height);
+  overflow-y: auto;
+}
+
+/* Activity: native selects size to the longest option, even when unselected.
+ * Keep wide grids locally scrollable and let the pager wrap independently. */
+[data-page="/runs"] :is(#audit-schema, #audit-wave),
+[data-page="/runs"] .flex:has(> :is(#audit-search, #audit-schema, #audit-wave)) {
+  min-width: 0;
+  max-width: 100%;
+}
+[data-page="/runs"] .flex:has(> #audit-search) { flex-basis: 13rem; }
+[data-page="/runs"] [data-slot="table-cell"] {
+  white-space: normal;
+  min-width: 6rem;
+  max-width: 24rem;
+}
+[data-page="/runs"] [data-slot="table-cell"].font-mono { min-width: 10rem; }
+[data-page="/runs"] [data-slot="table-cell"] > .flex { flex-wrap: wrap; }
+:is([data-page="/runs"], [data-page="/waves"]) .flex.justify-between:has(> .flex > button) {
+  flex-wrap: wrap;
+  & > .flex { flex-wrap: wrap; }
+}
+:is([data-page="/waves"], [data-page="/workstreams/streaming"], [data-page="/runs"], .review-dialog) [data-slot="badge"] {
+  max-width: 100%;
+  white-space: normal;
+}
+
+/* White on the base lava fill misses 4.5:1. Use the darker palette steps
+ * for normal text, without changing the brand or chart tokens. */
+[data-page^="/how-it-works"], [data-page^="/workstreams"] {
+  --brand: var(--brand-hover);
+  --label-on-dark: var(--fg-on-dark-2);
+}
+[data-slot="alert"].text-destructive,
+[data-slot="alert"].text-destructive [data-slot="alert-description"] {
+  color: var(--destructive-foreground);
+}
+:is(.review-dialog, [data-page="/runs"]) .bg-destructive,
+.review-trigger.bg-destructive { background-color: var(--destructive-hover); }
+.review-dialog button.bg-destructive:hover,
+.review-trigger.bg-destructive:hover { background-color: var(--brand-deep); }
+:is(.review-dialog, [data-page="/runs"], [data-page="/tables"], [data-page="/waves"],
+    [data-page="/workstreams/streaming"], [data-page="/convert"]) :focus-visible {
+  outline: 2px solid var(--info-foreground);
+  outline-offset: 2px;
+}
+[data-slot="sidebar"][data-mobile="true"] { max-width: 100vw; }
+@media (prefers-reduced-motion: reduce) {
+  [data-slot^="sidebar"], [data-slot="sheet-overlay"], [data-slot="alert-dialog-overlay"],
+  .review-dialog, .review-dialog *, .review-trigger, [data-tour="run-controls"] *,
+  [data-page] :is(.animate-spin, [data-slot="skeleton"]) {
+    animation: none;
+    transition: none;
+  }
+}

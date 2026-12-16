@@ -17,12 +17,16 @@ resources:
           default: ""
         - name: confirm_execute
           default: ${var.confirm_execute}
+        - name: confirm_maintenance_workspace
+          default: ""
         # Server-injected by the app/MCP for the bulk aliases (OPERATOR_ALIASES); blank = the
         # fanned-out notebook's current_user().
         - name: operator
           default: ""
       tasks:
         - task_key: select_batch
+          max_retries: 0
+          disable_auto_optimization: true
           notebook_task:
             notebook_path: ../notebooks/11_select_batch.py
             base_parameters:
@@ -39,6 +43,8 @@ resources:
             concurrency: ${var.bulk_max_parallel}
             task:
               task_key: freeze_one_wave
+              max_retries: 0
+              disable_auto_optimization: true
               notebook_task:
                 notebook_path: ../notebooks/03c_freeze.py
                 base_parameters:
@@ -52,6 +58,7 @@ resources:
                   wave_id: "{{input.wave_id}}"
                   target_schema: ""
                   confirm_execute: "{{job.parameters.confirm_execute}}"
+                  confirm_maintenance_workspace: "{{job.parameters.confirm_maintenance_workspace}}"
                   parallelism: ${var.parallelism}
                   operator: "{{job.parameters.operator}}"
         - task_key: recompute_next_step
@@ -60,3 +67,18 @@ resources:
           run_if: ALL_DONE
           run_job_task:
             job_id: ${resources.jobs.job_08_conductor.id}
+        - task_key: check_outcome
+          depends_on:
+            - task_key: select_batch
+            - task_key: freeze_batch
+            - task_key: recompute_next_step
+          run_if: ALL_DONE
+          max_retries: 0
+          disable_auto_optimization: true
+          notebook_task:
+            notebook_path: ../notebooks/check_outcome.py
+            base_parameters:
+              worker_task: freeze_batch
+              selector_result: "{{tasks.select_batch.result_state}}"
+              worker_result: "{{tasks.freeze_batch.result_state}}"
+              conductor_result: "{{tasks.recompute_next_step.result_state}}"

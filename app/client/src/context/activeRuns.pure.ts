@@ -3,6 +3,7 @@
  * the node vitest environment.
  */
 
+import { z } from 'zod';
 import { ACTION_COPY } from '../lib/sectionCopy';
 
 /** The wire shape of GET /api/jobs/active rows (mirrors server routes/jobs-active.ts). */
@@ -22,11 +23,7 @@ export interface ActiveRun {
   redirect_optin?: boolean;
 }
 
-/**
- * Plain-language, present-tense labels — what the operator sees, not the job alias. The ONE
- * source shared by the header run pill and the Runs active-runs panel, so a running job reads
- * identically wherever it is surfaced.
- */
+/** Legacy present-tense labels, only appropriate after observing RUNNING. */
 export const RUNNING_LABELS: Record<string, string> = {
   profiler: 'Rescanning the estate',
   wave_planner: 'Re-planning waves',
@@ -66,11 +63,7 @@ export function runningLabel(alias: string, scanOnly = false, redirectOptIn = fa
   return RUNNING_LABELS[alias] ?? `Running ${alias}`;
 }
 
-/**
- * Aliases that were active on the previous poll but are absent now — i.e. a run that just
- * finished. When this is non-empty the control tables the run wrote may have changed, so
- * the provider bumps the global refresh token and every screen re-reads.
- */
+/** Alias activity only. Never correlate a Jobs result with this list. */
 export function completedAliases(prev: string[], curr: string[]): string[] {
   const now = new Set(curr);
   return prev.filter((a) => !now.has(a));
@@ -95,22 +88,15 @@ export function activeRunSeed(
   };
 }
 
-/**
- * Optimistically merge a just-triggered run into the shared active-run list, keyed by alias.
- *
- * The trigger route returns before the /api/jobs/active poll can observe the new run, so a
- * caller seeds it here to make isActive(alias) true and surface the open-run link at once. If
- * the poll already has a canonical row for this alias we keep it (it is the source of truth)
- * but backfill a null url from the seed; otherwise we insert the seed. The next poll fully
- * reconciles, so any optimistic entry is bounded to one poll interval.
- */
+export function runKey(run: Pick<ActiveRun, 'alias' | 'run_id'>): string {
+  return `${run.alias}:${run.run_id}`;
+}
+
+/** Keep the observed lifecycle. A queued pin is a different parent, not a link update. */
 export function mergeActiveRun(runs: ReadonlyArray<ActiveRun>, seed: ActiveRun): ActiveRun[] {
-  const existing = runs.find((r) => r.alias === seed.alias);
-  const rest = runs.filter((r) => r.alias !== seed.alias);
-  const merged: ActiveRun = existing
-    ? { ...existing, run_page_url: existing.run_page_url ?? seed.run_page_url }
-    : seed;
-  return [...rest, merged];
+  const key = runKey(seed);
+  if (!runs.some((r) => runKey(r) === key)) return [...runs, seed];
+  return runs.map((r) => runKey(r) === key ? { ...r, run_page_url: r.run_page_url ?? seed.run_page_url } : r);
 }
 
 /**
@@ -142,8 +128,7 @@ export interface RecentRun {
   scope: string | null;
   /**
    * True when a `profiler`-alias run was a code source-scan ONLY (run_profiler=false). Server-
-   * derived (see server jobs/run-variant.ts). Drives the scan-vs-profile banner label and
-   * suppresses the discovery transition. Optional for tolerance of older payloads (defaults false).
+   * derived (see server jobs/run-variant.ts). Drives the scan-vs-profile label.
    */
   scan_only?: boolean;
   /** True when a `profiler`-alias run only recorded a path-based redirect decision. */
@@ -174,19 +159,12 @@ export function isFailedResultState(state: string | null | undefined): boolean {
   return !!state && FAILED_RESULT_STATES.has(state.toUpperCase());
 }
 
-/**
- * A terminal run whose overall state "succeeded" but with a failed task/iteration. The banner
- * words these as a PARTIAL failure ("succeeded with failures") and leans on the run's
- * `state_message` + deep-link so the operator can reach the failed iteration's error.
- */
+/** A Jobs task/iteration failed. This is not a verified PARTIAL operation result. */
 export function isPartialFailureResultState(state: string | null | undefined): boolean {
   return !!state && state.toUpperCase() === 'SUCCESS_WITH_FAILURES';
 }
 
-/**
- * Recent runs worth surfacing NOW: an alias that just completed this poll, whose latest
- * terminal run failed and hasn't already been shown. Pure so the provider stays thin.
- */
+/** @deprecated Alias-only filter. For exact notices use reconcileRuns. */
 export function newFailures(
   recent: RecentRun[],
   justCompleted: string[],
@@ -205,11 +183,7 @@ export function isSuccessResultState(state: string | null | undefined): boolean 
   return !!state && state.toUpperCase() === SUCCESS_RESULT_STATE;
 }
 
-/**
- * Recent runs worth confirming NOW: an alias that just completed this poll, whose latest
- * terminal run SUCCEEDED and hasn't already been shown. Mirrors {@link newFailures} but with
- * no alias allow-list — every job's success is worth a (dismissible) confirmation.
- */
+/** @deprecated Alias-only filter. For exact notices use reconcileRuns. */
 export function newSuccesses(
   recent: RecentRun[],
   justCompleted: string[],
@@ -242,4 +216,167 @@ export function latestCompletionWatermark(recent: RecentRun[]): number {
  */
 export function hasNewerCompletion(recent: RecentRun[], sinceWatermarkMs: number): boolean {
   return latestCompletionWatermark(recent) > sinceWatermarkMs;
+}
+
+// The HTTP adapters supply Jobs observations only. A failed read must not become `{runs: []}`.
+const identity = z.object({
+  alias: z.string().regex(/^[a-z][a-z0-9_]*$/),
+  run_id: z.int().positive(),
+  run_page_url: z.url({ protocol: /^https$/ }).nullable(),
+  scan_only: z.boolean().optional(),
+  redirect_optin: z.boolean().optional(),
+});
+
+function coherent(rows: z.infer<typeof identity>[]): boolean {
+  if (new Set(rows.map(runKey)).size !== rows.length) return false;
+  return rows.every(({ run_id, run_page_url }) => {
+    if (run_page_url === null) return true;
+    if (!URL.canParse(run_page_url)) return false;
+    const url = new URL(run_page_url);
+    const paths = [url.pathname, url.hash].filter((path) => /\/runs?\//.test(path));
+    return paths.length === 1 && /\/runs?\/([0-9]+)\/?(?:\?.*)?$/.exec(paths[0])?.[1] === String(run_id);
+  });
+}
+
+const activeStates = new Set(['PENDING', 'QUEUED', 'RUNNING', 'TERMINATING', 'BLOCKED', 'WAITING_FOR_RETRY']);
+const activeList = z.strictObject({
+  runs: z.array(identity.extend({
+    state: z.string().refine((v) => activeStates.has(v)).nullable(), start_time: z.int().nonnegative().nullable(),
+  })).refine(coherent),
+});
+const recentList = z.strictObject({
+  runs: z.array(identity.extend({
+    result_state: z.string().refine((v) => !activeStates.has(v.toUpperCase())).nullable(),
+    state_message: z.string().nullable(),
+    end_time: z.int().nonnegative().nullable(), scope: z.string().nullable(),
+  })).refine(coherent),
+});
+
+export function parseActiveRuns(data: unknown): ActiveRun[] | null {
+  return activeList.safeParse(data).data?.runs ?? null;
+}
+
+export function parseRecentRuns(data: unknown): RecentRun[] | null {
+  return recentList.safeParse(data).data?.runs ?? null;
+}
+
+// A parent can reappear after a terminal observation. Remember the observation
+// withdrawn on reactivation so a delayed browse response cannot reinstate it.
+type Watched<T> = T & { superseded?: Pick<RecentRun, 'end_time' | 'result_state'> };
+
+function superseded(run: RecentRun, previous: Watched<RecentRun>['superseded']): boolean {
+  if (!previous) return false;
+  return previous.end_time !== null && run.end_time !== null
+    ? run.end_time <= previous.end_time
+    : run.result_state === previous.result_state;
+}
+
+type Tracking = {
+  runs: Watched<ActiveRun>[];
+  /** Last Jobs observation for each parent no longer listed, including unknown results. */
+  tracked: Watched<RecentRun>[];
+  notices: RecentRun[];
+  /** Explicitly tracked via a trigger response (including conflicts), not a claim of ownership. */
+  seeds: Map<string, 'new' | 'polled'>;
+};
+
+export function startTracking(): Tracking {
+  return { runs: [], tracked: [], notices: [], seeds: new Map() };
+}
+
+export function recordRun(prev: Tracking, seed: ActiveRun): Tracking {
+  const key = runKey(seed);
+  if (!Number.isSafeInteger(seed.run_id) || seed.run_id <= 0) return prev;
+  const withLink = <T extends ActiveRun | RecentRun>(r: T) =>
+    runKey(r) === key && seed.run_page_url ? { ...r, run_page_url: seed.run_page_url } : r;
+  // A short run can finish while the trigger is still resolving its page URL.
+  const prior = prev.tracked.find((r) => runKey(r) === key);
+  if (prior?.result_state) {
+    return { ...prev, tracked: prev.tracked.map(withLink), notices: prev.notices.map(withLink) };
+  }
+  const runs = mergeActiveRun(prev.runs, seed).map(withLink);
+  return {
+    runs,
+    tracked: prev.tracked.filter((r) => runKey(r) !== key),
+    notices: prev.notices.filter((r) => runKey(r) !== key && !(r.alias === seed.alias && isSuccessResultState(r.result_state))),
+    seeds: new Map(prev.seeds).set(key, 'new'),
+  };
+}
+
+export function departedRuns(previous: Watched<ActiveRun>[], active: ActiveRun[]) {
+  const current = new Set(active.map(runKey));
+  return previous.filter((r) => !current.has(runKey(r)));
+}
+
+/** `/recent` is only the latest per alias. An absent parent is neither a completion
+ * nor a reason to attach a different result. Keep its link for Activity instead. */
+export function reconcileRuns(prev: Tracking, active: ActiveRun[], recent: RecentRun[]): Tracking {
+  const known = new Map([...prev.tracked, ...prev.runs].map((r) => [runKey(r), r]));
+  const results = new Map(recent.map((r) => [runKey(r), r]));
+  const runs: Watched<ActiveRun>[] = active.map((r) => {
+    const prior = known.get(runKey(r));
+    const row = { ...r, run_page_url: prior?.run_page_url ?? r.run_page_url };
+    const old = prior && 'result_state' in prior && prior.result_state
+      ? { result_state: prior.result_state, end_time: prior.end_time }
+      : prior?.superseded;
+    return old ? { ...row, superseded: old } : row;
+  });
+  const seeds = new Map(prev.seeds);
+  const observed: Watched<RecentRun>[] = [];
+  for (const prior of departedRuns(prev.runs, active)) {
+    const key = runKey(prior);
+    const match = results.get(key);
+    if (!match && prev.seeds.get(key) === 'new') {
+      // Allow one poll for Jobs to expose a new submission before withdrawing the active guard.
+      runs.push(prior);
+      continue;
+    }
+    const run_page_url = prior.run_page_url ?? match?.run_page_url ?? null;
+    if (match && !superseded(match, prior.superseded)) {
+      observed.push({ ...match, run_page_url });
+      if (match.result_state) seeds.delete(key);
+    } else {
+      observed.push({
+        alias: prior.alias, run_id: prior.run_id, result_state: null, end_time: null, state_message: null,
+        scope: null, scan_only: prior.scan_only, redirect_optin: prior.redirect_optin, run_page_url,
+        superseded: prior.superseded,
+      });
+    }
+  }
+  // Preserve the pill's parent across reordered active lists and queued siblings.
+  const order = new Map(prev.runs.map((run, i) => [runKey(run), i]));
+  runs.sort((a, b) => (order.get(runKey(a)) ?? order.size) - (order.get(runKey(b)) ?? order.size));
+  const activeKeys = new Set(runs.map(runKey));
+  for (const key of activeKeys) if (prev.seeds.has(key)) seeds.set(key, 'polled');
+  const tracked = [...observed, ...prev.tracked.filter((r) => !activeKeys.has(runKey(r)))];
+  // A repair may reuse its parent ID. Withdraw stale notices immediately. Suppress the
+  // automatic recommendation refresh's extra completion banner, not an explicit pin or error.
+  const notices = prev.notices.filter((r) =>
+    !activeKeys.has(runKey(r)) && !(isSuccessResultState(r.result_state) && runs.some((a) => a.alias === r.alias)));
+  for (const r of observed) {
+    if (!r.result_state) continue;
+    if (isSuccessResultState(r.result_state) && r.alias === 'conductor' && !prev.seeds.has(runKey(r))) continue;
+    notices.push(r);
+  }
+  return { runs, tracked, notices: notices.slice(-5), seeds };
+}
+
+/** Preserve this tab's exact parents outside the bounded history window. A still
+ * active parent takes precedence over an old completed attempt of the same run. */
+export function runHistory(tracked: Watched<RecentRun>[], active: ActiveRun[], history: RecentRun[]): RecentRun[] {
+  const rows = new Map(tracked.map((r) => [runKey(r), r]));
+  for (const run of history) {
+    const key = runKey(run);
+    const prior = rows.get(key);
+    if (superseded(run, prior?.superseded)) continue;
+    const run_page_url = prior?.run_page_url ?? run.run_page_url;
+    // The browse feeds don't identify repairs. A differing result can't be
+    // disambiguated by response order or by comparing timestamps.
+    rows.set(key, prior?.result_state && prior.result_state !== run.result_state
+      ? { ...run, run_page_url, result_state: null, state_message: null, end_time: null }
+      : { ...run, run_page_url });
+  }
+  for (const run of active) rows.delete(runKey(run));
+  return [...rows.values()].sort((a, b) =>
+    (b.end_time ?? Number.MAX_SAFE_INTEGER) - (a.end_time ?? Number.MAX_SAFE_INTEGER));
 }

@@ -8,7 +8,7 @@ brackets the convert with a stop and a restart, and machine-verifies both ends.
 ## Detection
 
 Streaming detection is the pure function `streaming.streaming_plan_for_table(...)`
-(`backend/src/migration/streaming.py`, around lines 141-203). It builds the restart-plan rows
+(`backend/src/migration/streaming.py`). It builds the restart-plan rows
 for one table from three signals, in strict priority order (first match wins per source):
 
 1. **DLT / Lakeflow pipelines from lineage.** `streaming.is_dlt_entity(entity_type)` over
@@ -22,9 +22,13 @@ for one table from three signals, in strict priority order (first match wins per
    min_commits=20, max_median_gap_seconds=300.0)`: many commits at a small, regular gap ->
    `type = UNKNOWN` (constant `TYPE_UNKNOWN`), low confidence.
 
-Each plan row carries a `role` (`READ` / `WRITE`), an `owner`, a `job_or_pipeline_id`, and a
-`confidence`. The pure `streaming.has_streaming_writer(plan_rows)` collapses the rows into the
-manifest's `has_streaming_writer` flag.
+Each relationship is identified within its table by `type`, `job_or_pipeline_id`,
+`role` (`READ` / `WRITE`), lineage `entity_type` and `actor_workspace_id`. The
+last two are nullable additions; missing legacy values do not prove a local job.
+The `stream:v2` receipt covers all five fields and the table name. A new workspace
+or entity type is a new relationship, even for the same ID. The manifest's
+`has_streaming_writer` flag counts WRITE relationships only. A READ relationship
+still requires a restart.
 
 Critically, **`streaming_plan` has no `catalog`/`schema` columns**: it is keyed by
 `full_name` only and must be read with `scoping.read_detail_by_full_name`. Applying a
@@ -37,10 +41,9 @@ Lineage is always assessed and is cheap. The expensive part is the per-table
 makes that scan safe to run over a large estate:
 
 - **Per-run throttle, not a ceiling.** `max_history_tables` (default `1000`; `<=0` means
-  unlimited) caps how many tables one run assesses. Each assessed table is stamped with
-  `table_manifest.history_scanned_at`, and the next run scans only the unscanned tail (sorted
-  by `full_name`), so repeated runs cover the whole estate. The run prints how many tables
-  remain.
+  unlimited) caps how many tables one run assesses. `history_scanned_at` counts
+  for resume only with valid stream and enabled compaction receipts. Repeat with
+  `force_rescan=false` to cover the remaining tables.
 - **Crash-safe.** Results are written in batches of `history_batch_size` (default `200`). Per
   batch, the edge delete-then-appends that batch's `streaming_plan` rows and merges
   `has_streaming_writer` plus `history_scanned_at`, so an interrupted run keeps every completed
@@ -52,8 +55,9 @@ makes that scan safe to run over a large estate:
 - **`force_rescan=true`** ignores `history_scanned_at` and re-assesses from the top. Use it
   when lineage or history has moved (the lineage window is ~90 days).
 
-With `scan_history=false` the pass still assesses lineage and stamps the marker; it only skips
-`DESCRIBE HISTORY`. The batching helpers (`next_history_batch`,
+With `scan_history=false` lineage alone cannot certify a streaming publication.
+Run `00` with history enabled after upgrading, even for empty pre-v2 results.
+The batching helpers (`next_history_batch`,
 `delete_streaming_plan_rows_sql`) are pure and unit-tested in `src/tests/test_streaming.py`.
 `force_rescan` is a run-now parameter; the other four knobs are deploy-fixed (see
 [`backend/docs/contracts/jobs.md`](../backend/docs/contracts/jobs.md)).
@@ -64,43 +68,64 @@ Streaming brackets the convert as a **`STOP_STREAM` (PRE_CONVERT) + `RESTART_STR
 (POST_CONVERT)** action pair, emitted by `actions._restart_actions(...)`. An **unattributed**
 stream (no job or pipeline id) stays **MANUAL**: it is surfaced but never auto-operated.
 
-The freeze executor (`backend/src/migration/executor.py`) turns an attributed stop action into
-a real, reversible operation:
+Before any local lookup the workload's namespace and lineage workspace must
+match the target and SDK workspace. Foreign, conflicting or missing origin for
+an identified stream blocks local operation; coordinate with the owner. A Jobs
+not-found cannot excuse a pipeline, a foreign job or a notebook with a numeric ID.
+An attributed local action becomes:
 
-- `OP_STOP_STREAM_JOB` (for a structured-streaming job): pause the schedule first (so it
-  cannot relaunch), then cancel the active run. The **checkpoint is preserved**, never moved
-  or deleted.
-- `OP_STOP_PIPELINE` (for a DLT / Lakeflow pipeline): stop the pipeline.
+- `STOP_STREAM_JOB`: snapshot all supported launch blocks and active runs,
+  pause the blocks, then cancel **every** captured active run.
+- `STOP_PIPELINE`: capture the pipeline revision, state and active update, and
+  stop a running pipeline. An unreadable, unsupported or transitioning original
+  is not a safe starting point.
 
-Restore is the exact reverse (`RESTORE_START_STREAM_JOB` via `run_now`;
-`RESTORE_START_PIPELINE` via a pipeline start). Pipelines are **always** restarted with
-`START_PIPELINE_FULL_REFRESH = False`: a full refresh reprocesses from scratch (a data
-incident), so the code forbids it.
+One physical job or pipeline can serve several tables. Preserve every table's
+obligation, but restart the physical stream once. For an originally unpaused
+continuous job, restoring the continuous setting **is** the launch; never issue
+a fallback `run_now` because it is slow. Other job streams use `run_now` under
+the pause and restore only previously unpaused blocks. Pipelines start with
+`full_refresh=False`. Never reset, move or delete a checkpoint.
 
 ## The convert-time gate
 
 `04_convert` does not trust an operator's word that streams are stopped: it machine-verifies
 coverage with the pure `executor.stream_stop_coverage_gap(...)` (the streaming mirror of the
 compaction gate). Every **attributed** stream in the wave (`DLT` -> `OP_STOP_PIPELINE`,
-`STRUCTURED_STREAMING` -> `OP_STOP_STREAM_JOB`, scoped by `full_name`) must have a real
-`FROZEN` (`dry_run=false`) `STOP_*` row in `freeze_ledger`, or the convert **fails loud**
-before mutating anything. This is gated by `require_streams_stopped` (default `true`).
+`STRUCTURED_STREAMING` -> `OP_STOP_STREAM_JOB`, scoped by `full_name`) needs a
+verified `FROZEN` (`dry_run=false`) `STOP_*` row in `freeze_ledger` with matching
+origin, owner and physical claim. Conversion pins the freeze and rechecks live
+suspension before dispatch. This gate defaults on (`require_streams_stopped`).
 
-The gate is **attributed-only**: an unattributed stream (no id, or `type=UNKNOWN`) cannot be
-verified, so it is surfaced as a printed CAUTION but is **not** hard-gated (a documented
-residual risk). `STOP_STREAM` itself stays non-blocking; the freeze bracket is what enforces
-the stop.
+The stop gate cannot verify a genuinely unattributed stream with no ID. It
+prints a caution; a human must arrange stop and restart. This does not waive
+the separate requirement for restart instructions for every streaming-wave
+target. `STOP_STREAM` itself stays non-blocking.
 
 ## Verification
 
-Both ends are verified against platform truth in `backend/src/migration/verifier.py`:
-
-- **Stop verified** (`verifier.freeze_verified`): `STOP_STREAM_JOB` is verified when the job's
-  `active_run_id` is `None`; `STOP_PIPELINE` is verified when the pipeline state is one of the
-  stopped states (idle / stopped / failed / canceled).
-- **Restart verified** (`verifier.restart_verified`): a run started **at or after**
-  `convert_ts` (a genuinely new run after the conversion). Applied-but-unverified stays
-  `IN_PROGRESS`; only a verified restart flips the paired `RESTART_STREAM` action to `DONE`.
+- **Stop:** require complete launch settings, every present block paused and
+  a successful read of **all** active runs returning none. No cron schedule
+  does not exclude an event trigger or continuous job. A pipeline must be
+  `IDLE`, with the same configuration revision and no active update.
+- **Restart:** require the recorded `restart_id` on the correct job or pipeline,
+  distinct from prior IDs and the sole active run/update, live `RUNNING`. The
+  job start or incremental whole-pipeline update creation time must be strictly
+  after `restore_started_at` and no later than observation (UTC). For a converted
+  table the restore intent must follow the current conversion and match its
+  cycle, UC object and operation in `freeze_ledger.evidence` (`conversion_cycles`).
+  A returned ID, an old event or another successful run does not suffice.
+- **Run evidence:** `05`/`11c` validate data, not restarts. Check the
+  [sealed `05b`/`11d` outcome](./08-conversion-and-validation.md#verify-a-run)
+  and the `VERIFICATION` for each stopped stream. An isolated streaming
+  start needs explicit selection; withholding that selection never waives
+  a restart already owed.
+- **After rollback:** a verified `05b` restart does not count twice. Coordinate
+  a fresh stop with the owners before `06`, then verify a different run or
+  incremental update after the new restore intent. See [Rollback and cleanup](./09-rollback-and-cleanup.md).
+- **Uncertain outcome:** `FREEZE_PENDING` or `RESTORE_PENDING` is verification
+  work. An applied but unverified action stays `IN_PROGRESS`; do not start a
+  second run. See [interrupted brackets](./07-freeze-bracket.md#recover-an-interrupted-bracket).
 
 ## Timeline
 
@@ -112,11 +137,11 @@ sequenceDiagram
   participant Unfreeze05b
   participant Verifier
   Profiler->>Profiler: Detect stream, write streaming_plan
-  Freeze03c->>Freeze03c: Stop job or pipeline, record prior state in freeze_ledger
+  Freeze03c->>Freeze03c: Record original state and intent, then stop and verify
   Convert04->>Convert04: stream_stop_coverage_gap must be clear
   Convert04->>Convert04: SET MANAGED
   Unfreeze05b->>Unfreeze05b: Restart from existing checkpoint, full refresh false
-  Verifier->>Verifier: restart_verified - a run started at or after convert_ts
+  Verifier->>Verifier: Verify the specific live restart after restore intent
 ```
 
 Streaming tables are also **always isolated into their own waves** by the planner (see

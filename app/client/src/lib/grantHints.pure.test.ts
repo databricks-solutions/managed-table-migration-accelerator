@@ -10,7 +10,10 @@ describe('grantHint', () => {
 
   it('explains the scoped single write and the PO/freeze grant', () => {
     expect(grantHint(1, 'MODIFY')).toMatch(/single write|migration_actions/i);
+    expect(grantHint(1, 'MODIFY')).toMatch(/notes.*assignee/i);
+    expect(grantHint(1, 'MODIFY')).not.toMatch(/resolving/i);
     expect(grantHint(2, 'MANAGE')).toMatch(/predictive optimization|freeze/i);
+    expect(grantHint(2, 'MANAGE')).toMatch(/ownership.*unchanged/i);
   });
 
   it('is non-empty for every privilege each tier actually emits', () => {

@@ -1,91 +1,102 @@
-import { useState } from 'react';
+import { useLayoutEffect, useRef, useState } from 'react';
+import { TRIGGER_COPY } from '../components/triggerCopy';
+import { useActiveRuns } from '../context/ActiveRunsProvider';
+import { activeRunSeed } from '../context/activeRuns.pure';
 import type { TriggerParams } from '../lib/triggerParams.pure';
+import {
+  lockedError, queuedPin, requestIdSchema, triggerResponse, uncertain, validTriggerParams, type TriggerPhase,
+} from './jobTriggerContract';
 
-/**
- * useJobTrigger — the ONE way the app fires a mutating job.
- *
- * The route contract is POST /api/jobs/:alias/trigger with body { request_id, params }.
- * params MUST be nested under `params` (the route reads `body.params`), NOT spread as
- * siblings of request_id, or every param is dropped and the .strict() Zod schema rejects
- * the empty body with a 400. A repeated identical trigger is a harmless idempotent replay,
- * not a second run — that is what request_id buys.
- *
- * Callers (JobTriggerDialog, ConvertGateDialog) own their own confirm UI; this hook owns
- * only the fetch + the phase machine, so the 400/404 (deterministic) vs 409/5xx/network
- * (retryable) classification lives in exactly one place.
- */
-
-export type TriggerPhase =
-  | { status: 'idle' }
-  | { status: 'submitting' }
-  | { status: 'success'; runId?: string; runPageUrl?: string }
-  // A duplicate carries the active run's id + link so the caller can seed the same shared
-  // state (block + open-run link) as a fresh success — the 409 body returns both.
-  | { status: 'conflict'; message: string; runId?: string; runPageUrl?: string }
-  // `retryable=false` is a deterministic rejection (400 invalid params / 404 unknown
-  // alias): the identical request will always fail, so the caller disables the confirm.
-  // `true` is a transient failure (409 handled separately, 5xx transport, network) worth
-  // clicking again.
-  | { status: 'error'; message: string; retryable: boolean };
-
+export type { TriggerPhase } from './jobTriggerContract';
 export type { TriggerParams } from '../lib/triggerParams.pure';
 
+// Cover the gap between dispatch and the first active-run observation, even
+// across two mounted controls or a close/reopen. The server still owns dedup.
+const pending = new Map<string, string>();
+const SUBMISSION_TIMEOUT_MS = 60_000;
+
+/** One confirmation per review. Only a reset and a new render can arm a new
+ * intent. A stale callback or duplicate must not fire a caller's success effects. */
 export function useJobTrigger() {
   const [phase, setPhase] = useState<TriggerPhase>({ status: 'idle' });
+  const [generation, setGeneration] = useState(0);
+  const intent = useRef({ generation, consumed: false });
+  const { isActive, markActive, markUncertain, refetch } = useActiveRuns();
+  // A final review may be awaiting a read while an active-run poll lands.
+  const active = useRef<typeof isActive | null>(isActive);
+  useLayoutEffect(() => {
+    active.current = isActive;
+    return () => { active.current = null; };
+  }, [isActive]);
 
   async function trigger(alias: string, params?: TriggerParams): Promise<TriggerPhase> {
-    setPhase({ status: 'submitting' });
-    let next: TriggerPhase;
-    try {
-      const requestId = crypto.randomUUID();
-      const res = await fetch(`/api/jobs/${alias}/trigger`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ request_id: requestId, params: cleanParams(params) }),
-      });
-      const data = (await res.json().catch(() => ({}))) as {
-        error?: string;
-        run_id?: string;
-        run_page_url?: string;
-        issues?: Array<{ path: string; message: string }>;
-      };
-      if (res.status === 409) {
-        // Active run is expected operator feedback, not an error.
-        next = {
-          status: 'conflict',
-          message: data.error ?? 'A run is already active.',
-          runId: data.run_id,
-          runPageUrl: data.run_page_url,
-        };
-      } else if (!res.ok) {
-        // Surface the route's Zod issue list so the reason is visible; mark 400/404
-        // non-retryable so the caller can lock the confirm.
-        const retryable = res.status !== 400 && res.status !== 404;
-        const detail = (data.issues ?? [])
-          .map((i) => (i.path ? `${i.path}: ${i.message}` : i.message))
-          .join('; ');
-        const base = data.error ?? `Trigger failed (${res.status})`;
-        next = { status: 'error', message: detail ? `${base} — ${detail}` : base, retryable };
-      } else {
-        next = { status: 'success', runId: data.run_id, runPageUrl: data.run_page_url };
-      }
-    } catch (err) {
-      // Network/transport failure never reached the route — retryable.
-      next = {
-        status: 'error',
-        message: err instanceof Error ? err.message : String(err),
-        retryable: true,
-      };
+    if (!active.current || intent.current.generation !== generation || intent.current.consumed) {
+      return { status: 'idle' };
     }
+    intent.current.consumed = true;
+    setPhase({ status: 'submitting' });
+    const next = await submit(alias, params, active.current(alias));
+    // Activity outlives the dialog. Record the validated parent or the original
+    // uncertain request before retiring UI callbacks. A conflict is another run.
+    if ((next.status === 'success' || next.status === 'conflict') && next.runId) {
+      const run = activeRunSeed(alias, next.runId, next.runPageUrl);
+      markActive(next.status === 'success' ? run : { ...run, state: null });
+      refetch();
+    } else if (next.status === 'error' && next.uncertain) {
+      markUncertain(next.uncertain);
+    }
+    if (!active.current || intent.current.generation !== generation) return { status: 'idle' };
     setPhase(next);
     return next;
   }
 
   function reset() {
+    if (intent.current.generation !== generation) return;
+    intent.current = { generation: generation + 1, consumed: false };
+    setGeneration(generation + 1);
     setPhase({ status: 'idle' });
   }
 
   return { phase, trigger, reset };
+}
+
+async function submit(alias: string, params: TriggerParams | undefined, running: boolean): Promise<TriggerPhase> {
+  // Do not strip unexpected fields from a reviewed request to make it pass.
+  if (!validTriggerParams(alias, params)) return lockedError(TRIGGER_COPY.invalid);
+  const pin = queuedPin(alias, params);
+  if (running && !pin) return lockedError(TRIGGER_COPY.active);
+  const key = pin ? JSON.stringify([alias, params?.pin_action, params?.pin_scope, params?.pin_rank]) : alias;
+  if (pin ? pending.has(key) : [...pending.values()].includes(alias)) return lockedError(TRIGGER_COPY.pending);
+
+  pending.set(key, alias);
+  let requestId: string | undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    requestId = requestIdSchema.parse(crypto.randomUUID());
+    const controller = new AbortController();
+    // Bound both the POST and the body read. Aborting our wait does not cancel
+    // a Jobs run and is never evidence that nothing happened.
+    const timeout = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        controller.abort();
+        reject(new Error('Submission timeout'));
+      }, SUBMISSION_TIMEOUT_MS);
+    });
+    const response = fetch(`/api/jobs/${alias}/trigger`, {
+      method: 'POST',
+      redirect: 'error',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ request_id: requestId, params: cleanParams(params) }),
+      signal: controller.signal,
+    }).then(async (res) => ({ status: res.status, data: await res.json() as unknown }));
+    const { status, data } = await Promise.race([response, timeout]);
+    return triggerResponse(status, data, alias, requestId);
+  } catch {
+    return requestId ? uncertain(alias, requestId) : lockedError(TRIGGER_COPY.noRequestId);
+  } finally {
+    clearTimeout(timer);
+    pending.delete(key);
+  }
 }
 
 /** Drop undefined/empty params so an optional knob left blank is never sent. */

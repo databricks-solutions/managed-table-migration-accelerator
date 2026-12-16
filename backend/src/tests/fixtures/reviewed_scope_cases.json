@@ -1,0 +1,24 @@
+{
+  "plan_run_id": "plan_A",
+  "batch_id": "batch_01",
+  "expected_batch_digest": "95cd2ac09b137c89685d3bf639e1352154567349112cd4ad56755edf81e6d826",
+  "waves": [
+    {
+      "wave_id": "wave_02",
+      "bucket": "normal",
+      "scope_digest": "bd5c43af8d2a405bac0e3b423b8ccf246670ae56c6e024f23701c1b612bd8129",
+      "members": [
+        { "full_name": "c.a.𐀀", "eligibility": "ELIGIBLE", "state": "DRY_RUN_OK", "state_revision": "9007199254740993" },
+        { "full_name": "c.a.\uf900", "eligibility": "ELIGIBLE", "state": "CONVERTING", "state_revision": null }
+      ]
+    },
+    {
+      "wave_id": "wave_01",
+      "bucket": "normal",
+      "scope_digest": "e0a9d1e3353a44fde02c8b33ad2943a9fc6be22575afce6fd6fed7e5b168fdf3",
+      "members": [
+        { "full_name": "c.b.café", "eligibility": "ELIGIBLE", "state": "VALIDATED", "state_revision": "7" }
+      ]
+    }
+  ]
+}

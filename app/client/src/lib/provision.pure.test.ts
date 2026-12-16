@@ -11,6 +11,7 @@ import {
   type LedgerRow,
   type PlanLine,
   type Probes,
+  PLAN_RULES_VERSION,
   applyIdentityDrift,
   canGrantOn,
   coverage,
@@ -52,6 +53,7 @@ import {
 const FIXTURE = JSON.parse(
   readFileSync(resolve(dirname(fileURLToPath(import.meta.url)), '../../../../backend/src/tests/fixtures/provision_cases.json'), 'utf8'),
 ) as {
+  rules_version: string;
   options: unknown[];
   plans: { name: string; input: GrantPlanInput; lines: PlanLine[]; plan_id: string; counts: Record<string, number> }[];
   rights: { name: string; door: string; probes: Probes; report: unknown }[];
@@ -71,6 +73,7 @@ const FIXTURE = JSON.parse(
 
 describe('provision mirror equals the engine (golden fixture)', () => {
   it('options', () => {
+    expect(PLAN_RULES_VERSION).toBe(FIXTURE.rules_version);
     expect(optionsFixture()).toEqual(FIXTURE.options);
   });
 
@@ -134,7 +137,8 @@ describe('provision mirror equals the engine (golden fixture)', () => {
 
   it('handback_plan, its plan_id and action keys', () => {
     for (const c of FIXTURE.handback.filter((h) => 'plan' in h)) {
-      const plan = handbackPlan(c.ledger as LedgerRow[], c.states as never, c.scopes as string[], c.window_ends as Record<string, string>);
+      const plan = handbackPlan(c.ledger as LedgerRow[], c.states as never, c.scopes as string[],
+        c.window_ends as Record<string, string>, c.audit as AuditRecord[]);
       expect(plan).toEqual(c.plan);
       expect(handbackPlanId(plan.revokes)).toBe(c.plan_id);
       expect(plan.revokes.map(handbackActionKey)).toEqual(c.action_keys);

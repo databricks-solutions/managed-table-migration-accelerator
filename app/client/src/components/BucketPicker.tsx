@@ -46,7 +46,7 @@ export function BucketPicker({
     >
       <SelectTrigger
         id={id}
-        className="w-full"
+        className="h-auto! min-h-9 w-full min-w-0 text-left whitespace-normal [&_[data-slot=select-value]]:line-clamp-none"
         title={disabled && disabledHint ? disabledHint : undefined}
       >
         <SelectValue placeholder={disabled && disabledHint ? disabledHint : placeholder} />
@@ -55,7 +55,7 @@ export function BucketPicker({
         <SelectItem value={ANY}>Any bucket</SelectItem>
         {options.map((o) => (
           <SelectItem key={o.value} value={o.value} disabled={o.disabled}>
-            <div className="flex flex-col">
+            <div className="flex min-w-0 flex-col whitespace-normal [overflow-wrap:anywhere]">
               <span className="font-mono text-xs">
                 {o.value}
                 {o.disabled ? ' · not in plan' : ` · ${o.waveCount} wave${o.waveCount === 1 ? '' : 's'}`}

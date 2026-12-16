@@ -82,9 +82,7 @@ export function DashboardPage() {
               <div className="flex flex-col items-center gap-3 rounded-lg border border-dashed border-border bg-muted/40 p-10 text-center">
                 <Gauge className="size-8 text-muted-foreground" aria-hidden />
                 <p className="max-w-md text-sm text-muted-foreground">
-                  The workspace host isn’t available (typically local dev, where{' '}
-                  <code className="font-mono">DATABRICKS_HOST</code> is unset), so the live embed
-                  can’t be built. Deployed on Databricks Apps, the dashboard renders here.
+                  The app cannot build the dashboard link. Check the workspace host and dashboard ID.
                 </p>
               </div>
             </div>
@@ -92,9 +90,8 @@ export function DashboardPage() {
             <div className="flex flex-col items-center gap-3 rounded-lg border border-dashed border-border bg-muted/40 p-10 text-center">
               <Gauge className="size-8 text-muted-foreground" aria-hidden />
               <p className="max-w-md text-sm text-muted-foreground">
-                No dashboard is configured yet. It’s created and written to the control table
-                by <code className="font-mono">job_99_setup</code>. This page fills in after
-                that runs. If you just ran setup, check again — no reload needed.
+                No dashboard ID is available. Check the setup job and access to the configuration
+                records, then check again.
               </p>
               <Button
                 variant="outline"

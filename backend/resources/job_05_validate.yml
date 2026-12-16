@@ -22,6 +22,8 @@ resources:
           default: ""
       tasks:
         - task_key: validate
+          max_retries: 0
+          disable_auto_optimization: true
           notebook_task:
             notebook_path: ../notebooks/05_validate.py
             base_parameters:
@@ -29,6 +31,14 @@ resources:
               telemetry_enabled: ${var.telemetry_enabled}
               manifest_catalog: ${var.manifest_catalog}
               manifest_schema: ${var.manifest_schema}
+              job_id: "{{job.id}}"
+              job_run_id: "{{job.run_id}}"
+              receipt_workspace_id: "{{workspace.id}}"
+              receipt_task_key: "{{task.name}}"
+              receipt_task_run_id: "{{task.run_id}}"
+              receipt_execution_count: "{{task.execution_count}}"
+              receipt_repair_count: "{{job.repair_count}}"
+              receipt_stage: validate
               catalog_filter: "{{job.parameters.catalog_filter}}"
               schema_filter: "{{job.parameters.schema_filter}}"
               operator: "{{job.parameters.operator}}"
@@ -43,3 +53,26 @@ resources:
           run_if: ALL_DONE
           run_job_task:
             job_id: ${resources.jobs.job_08_conductor.id}
+        - task_key: check_outcome
+          depends_on:
+            - task_key: validate
+            - task_key: recompute_next_step
+          run_if: ALL_DONE
+          max_retries: 0
+          disable_auto_optimization: true
+          notebook_task:
+            notebook_path: ../notebooks/check_outcome.py
+            base_parameters:
+              worker_task: validate
+              worker_result: "{{tasks.validate.result_state}}"
+              conductor_result: "{{tasks.recompute_next_step.result_state}}"
+              manifest_catalog: ${var.manifest_catalog}
+              manifest_schema: ${var.manifest_schema}
+              job_id: "{{job.id}}"
+              job_run_id: "{{job.run_id}}"
+              receipt_workspace_id: "{{workspace.id}}"
+              receipt_task_key: "{{task.name}}"
+              receipt_task_run_id: "{{task.run_id}}"
+              receipt_execution_count: "{{task.execution_count}}"
+              receipt_repair_count: "{{job.repair_count}}"
+              receipt_stage: validate

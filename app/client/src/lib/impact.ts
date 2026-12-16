@@ -110,7 +110,7 @@ export function convertImpactSentence(
   impact: ConvertImpact,
 ): { headline: string; disclosure: string } {
   const total = impact.willAct + impact.alreadyDone + impact.skipped.blocked + impact.skipped.notReady;
-  const headline = `Convert ${impact.willAct} of ${total} ready tables in ${scope} to managed tables. Reversible for 14 days.`;
-  const disclosure = `${impact.skipped.blocked} blocked and ${impact.skipped.notReady} not yet dry-run will be skipped; ${impact.alreadyDone} already migrated.`;
+  const headline = `${impact.willAct} of ${total} tables in ${scope} passed the dry run or are marked as converting. Inspect any interrupted run first.`;
+  const disclosure = `${impact.skipped.blocked} blocked · ${impact.skipped.notReady} other states · ${impact.alreadyDone} already migrated.`;
   return { headline, disclosure };
 }

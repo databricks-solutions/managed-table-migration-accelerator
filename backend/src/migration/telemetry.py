@@ -129,9 +129,6 @@ COUNT_METRICS = (
 # the upstream modules) and guarded by test_notebook_wiring_telemetry.py so a new literal fails CI.
 _LITERAL_BLOCKERS = frozenset({
     "non_delta_format",
-    "recent_compaction_activity",
-    "recent_write_activity",
-    "recent_vacuum_activity",
     "rollback_failed",
     "VERIFICATION_FAILED",
     "ROLLBACK_FAILED",
@@ -162,7 +159,7 @@ BLOCKER_TOKENS = frozenset(
     | _constants(_xw, "BLOCKER_")
     | _constants(_rc, "BLOCKER_")
     | _constants(_pa, "BLOCKER_")
-    | {_cv.BLOCKER_UNEXPECTED_TABLE_TYPE}
+    | _cv.CONVERT_EVIDENCE_BLOCKERS
     | CONVERT_ERROR_CLASSES
     | _LITERAL_BLOCKERS
 )
@@ -178,7 +175,7 @@ OP_KINDS = _constants(_ex, "OP_") | _constants(_ex, "RESTORE_")
 # recorded with StageRun.trip just before the matching raise).
 LOCAL_GATES = frozenset({
     "RUNTIME", "PLAN_DRIFT", "STREAMING_LEAK", "PRE_CONVERT_ACTIONS", "MAX_TABLES",
-    "OWNING_WORKSPACE", "STREAMING_PLAN_UNAVAILABLE",
+    "OWNING_WORKSPACE", "STREAMING_PLAN_UNAVAILABLE", "VACUUM_WINDOW",
 })
 GATE_KINDS = frozenset(_ge.ALL_GATE_KINDS) | LOCAL_GATES
 ACTION_KINDS = frozenset(_ac.ALL_KINDS)

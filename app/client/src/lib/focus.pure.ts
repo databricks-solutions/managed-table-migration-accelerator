@@ -92,8 +92,8 @@ export function focusDoneCopy(
   kind: string | null | undefined,
   status?: string | null,
 ): { title: string; subtitle: string; description: string } | null {
-  if (!focus || (kind ?? '').toLowerCase() !== 'done') return null;
-  const s = (status ?? 'DONE').toUpperCase();
+  if (!focus || !status || (kind ?? '').toLowerCase() !== 'done') return null;
+  const s = status.toUpperCase();
   if (s === 'DONE') {
     return { title: FOCUS_COPY.doneTitle, subtitle: FOCUS_COPY.doneSubtitle, description: FOCUS_COPY.doneDescription };
   }
@@ -111,7 +111,8 @@ export function focusDoneCopy(
 /** The latest batch's row for `focus` (rows are already the latest batch), or `null`. */
 export function pickScopedRow<R extends ScopeRowLike>(rows: readonly R[], focus: string | null): R | null {
   if (!focus) return null;
-  return rows.find((r) => (r.scope_key ?? '') === focus) ?? null;
+  const matches = rows.filter((r) => r?.scope_key === focus);
+  return matches.length === 1 ? matches[0] : null;
 }
 
 export type PickerGroup = 'inProgress' | 'ready' | 'replan' | 'held' | 'done';

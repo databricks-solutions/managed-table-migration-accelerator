@@ -9,6 +9,9 @@
  * carries an INTRINSIC status (done ✓ / attention ! / current ● / pending); which stage is
  * SELECTED is separate dialog state, not a status.
  */
+import { WAVE_REVIEW_COPY } from './waveReviewCopy';
+
+const rail = WAVE_REVIEW_COPY.rail;
 
 export type GateStageId = 'readiness' | 'permissions' | 'freeze' | 'convert' | 'after';
 export type GateStageStatus = 'done' | 'attention' | 'current' | 'pending';
@@ -20,7 +23,7 @@ export interface GateStage {
   status: GateStageStatus;
 }
 
-/** The gate's convert-permission state: unevaluated = not read yet, so it needs an acknowledgement. */
+/** An unread permission is never something the user can waive. */
 export type PermissionSignal = 'covered' | 'gap' | 'unevaluated';
 
 export interface GateFlowInput {
@@ -40,12 +43,8 @@ export interface GateFlowInput {
   freezeState: 'held' | 'gap' | 'unevaluated';
   /** Whether the scope has attributed streams (changes the After stage sublabel). */
   isStreaming: boolean;
-  /** A freeze bracket is already applied for this scope (freeze_ledger FROZEN rows). */
-  frozenApplied?: boolean;
-  /** How many entities are currently frozen (for the "N paused" sublabel). */
-  frozenCount?: number;
-  /** How many gate requirements are still outstanding (unmet acks + type-to-confirm), for the
-   *  Convert node badge. Undefined/0 → the neutral "runs SET MANAGED" sublabel. */
+  inspectionOnly?: boolean;
+  /** Human confirmations still outstanding, including the exact typed ID. */
   outstandingCount?: number;
 }
 
@@ -54,9 +53,9 @@ function readinessStatus(passed: boolean | null | undefined): {
   sublabel?: string;
 } {
   if (passed === undefined) return { status: 'pending' };
-  if (passed === true) return { status: 'done', sublabel: 'passed' };
-  if (passed === false) return { status: 'attention', sublabel: 'blockers' };
-  return { status: 'attention', sublabel: 'not checked' }; // null
+  if (passed === true) return { status: 'done', sublabel: rail.passed };
+  if (passed === false) return { status: 'attention', sublabel: rail.blockers };
+  return { status: 'attention', sublabel: rail.unknown };
 }
 
 function permissionsStatus(
@@ -66,28 +65,25 @@ function permissionsStatus(
   readFailed?: boolean,
 ): { status: GateStageStatus; sublabel?: string } {
   if (signal === undefined) return { status: 'pending' };
-  if (signal === 'covered') return { status: 'done', sublabel: 'authorized' };
-  if (signal === 'unevaluated') return { status: 'attention', sublabel: readFailed ? 'could not read' : 'checking…' };
+  if (signal === 'covered') return { status: 'done', sublabel: rail.authorized };
+  if (signal === 'unevaluated') return { status: 'attention', sublabel: readFailed ? rail.failed : rail.checking };
   return {
     status: 'attention',
     sublabel: notAuthorized && notAuthorized > 0
-      ? `${notAuthorized} not authorized`
-      : unverified && unverified > 0 ? 'grant not verified' : 'not authorized',
+      ? rail.notAuthorized(notAuthorized)
+      : unverified && unverified > 0 ? rail.unverifiedGrant : rail.notAuthorized(),
   };
 }
 
 function freezeStatus(
   state: 'held' | 'gap' | 'unevaluated',
-  frozenApplied?: boolean,
-  frozenCount?: number,
 ): {
   status: GateStageStatus;
   sublabel?: string;
 } {
-  if (frozenApplied) return { status: 'done', sublabel: `${frozenCount ?? 0} paused` };
-  if (state === 'held') return { status: 'done', sublabel: 'frozen' };
-  if (state === 'gap') return { status: 'attention', sublabel: 'not frozen yet' };
-  return { status: 'pending', sublabel: 'not checked' };
+  if (state === 'held') return { status: 'done', sublabel: rail.checked };
+  if (state === 'gap') return { status: 'attention', sublabel: rail.unverified };
+  return { status: 'pending', sublabel: rail.unknown };
 }
 
 export function gateStages(input: GateFlowInput): GateStage[] {
@@ -98,33 +94,33 @@ export function gateStages(input: GateFlowInput): GateStage[] {
     input.permissionUnverified,
     input.permissionReadFailed,
   );
-  const f = freezeStatus(input.freezeState, input.frozenApplied, input.frozenCount);
+  const f = freezeStatus(input.freezeState);
+  const inspect = input.inspectionOnly || [r, p, f].some((step) => step.status !== 'done');
   return [
-    { id: 'readiness', label: 'Readiness', status: r.status, sublabel: r.sublabel },
-    { id: 'permissions', label: 'Permissions', status: p.status, sublabel: p.sublabel },
-    { id: 'freeze', label: 'Freeze', status: f.status, sublabel: f.sublabel },
+    { id: 'readiness', label: rail.readiness, status: r.status, sublabel: r.sublabel },
+    { id: 'permissions', label: rail.permissions, status: p.status, sublabel: p.sublabel },
+    { id: 'freeze', label: rail.freeze, status: f.status, sublabel: f.sublabel },
     {
       id: 'convert',
-      label: 'Convert',
-      status: 'current',
-      sublabel: (input.outstandingCount ?? 0) > 0 ? `${input.outstandingCount} to confirm` : 'runs SET MANAGED',
+      label: rail.convert,
+      status: inspect ? 'pending' : 'current',
+      sublabel: inspect ? rail.inspect : input.outstandingCount ? rail.remaining(input.outstandingCount) : rail.confirm,
     },
     {
       id: 'after',
-      label: 'After',
+      label: rail.after,
       status: 'pending',
-      sublabel: input.isStreaming ? 'streams restart' : 'auto-resumes',
+      sublabel: input.isStreaming ? rail.restart : rail.separate,
     },
   ];
 }
 
 /** Which stage the gate lands on when opened: surface the most common blocker first. */
 export function defaultGateStageId(input: GateFlowInput): GateStageId {
-  if (input.freezeState === 'gap') return 'freeze';
+  if (input.freezeState !== 'held') return 'freeze';
   if (input.ownershipSignal === 'gap' || input.ownershipSignal === 'unevaluated') return 'permissions';
   if (input.readinessPassed === false || input.readinessPassed === null) return 'readiness';
-  // An already-applied freeze (no higher-priority gap above) sends the operator on to convert.
-  if (input.frozenApplied) return 'convert';
+  if (input.inspectionOnly) return 'readiness';
   return 'convert';
 }
 

@@ -23,4 +23,9 @@ describe('READ_TOOLS', () => {
     expect(members?.args?.safeParse({ wave_id: 'w1' }).success).toBe(true);
     expect(members?.args?.safeParse({}).success).toBe(false);
   });
+  it.each(['mtm_list_schema_steps', 'mtm_list_waves', 'mtm_get_wave_members', 'mtm_get_readiness', 'mtm_get_streaming_waves'])(
+    '%s routes conversion review to preflight, not the advisory snapshot', (name) => {
+      expect(READ_TOOLS.find((t) => t.name === name)?.description).toContain('mtm_conversion_preflight');
+    },
+  );
 });

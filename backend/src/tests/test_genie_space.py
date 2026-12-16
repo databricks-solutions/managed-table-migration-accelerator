@@ -3,6 +3,7 @@
 import json
 import os
 import re
+import sqlite3
 import sys
 
 import pytest
@@ -42,6 +43,8 @@ def test_all_table_identifiers_bound_to_catalog_schema():
         "my_cat.my_sch.wave_status",
         "my_cat.my_sch.external_reader_readiness",
         "my_cat.my_sch.audit_log",
+        "my_cat.my_sch.migration_actions",
+        "my_cat.my_sch.freeze_ledger",
         "my_cat.my_sch.action_queue_open",
         "my_cat.my_sch.action_summary",
         "my_cat.my_sch.freeze_ledger_open",
@@ -174,6 +177,165 @@ def test_instructions_warn_about_external_readers_before_convert():
 def _sql_for(space, needle):
     return "".join(next(x for x in space["instructions"]["example_question_sqls"]
                         if needle in x["question"][0])["sql"])
+
+
+def test_genie_reads_dispositions_not_commands_or_percentages():
+    from migration import conductor, focus
+
+    space = _space()
+    fields = {"snapshot_id", "scope_key", "as_of", "plan_run_id", "evidence_complete", "disposition",
+              "remaining_reasons", "plan_finished", "directive", "next_step_kind", "next_selector"}
+    for name, producer in (("migration_next_actions", conductor.NEXT_ACTIONS_COLUMN_NAMES),
+                           ("migration_next_actions_by_scope", focus.BY_SCOPE_COLUMN_NAMES)):
+        columns = set(dict(gs._TABLE_COLUMNS)[name])
+        assert fields <= columns <= set(producer)
+        assert "exact_command" not in columns
+    for question in ("recommended next step", "next step for each schema", "team pinned"):
+        sql = _sql_for(space, question)
+        assert "exact_command" not in sql and "migration_next_actions" in sql and "wave_plan" in sql
+        assert {"snapshot_id", "plan_run_id", "evidence_complete", "disposition"} <= set(re.findall(r"\w+", sql))
+    text = "".join(space["instructions"]["text_instructions"][0]["content"])
+    for token in ("NOT_ASSESSED", "EMPTY", "NEEDS_PLAN", "ACTIVE", "REVIEW", "FINISHED", "UNKNOWN",
+                  "snapshot_id", "remaining_reasons", "plan_finished", "RECOVERY", "PENDING_RESTART",
+                  "no automatic resume"):
+        assert token in text
+    assert "estate_total_schemas = 0" not in text
+
+
+@pytest.mark.parametrize("focus", [False, True])
+def test_examples_only_return_current_complete_snapshots(focus):
+    """Exercise the actual query using SQLite's equivalent null-safe equality and local tables."""
+    from migration import lineage, manifest
+
+    db = sqlite3.connect(":memory:")
+    db.row_factory = sqlite3.Row
+    for table, cols in gs._TABLE_COLUMNS:
+        if table in {"migration_next_actions", "migration_next_actions_by_scope", "wave_plan", "wave_status",
+                     "table_manifest", "coverage_report", "migration_actions", "freeze_ledger", "audit_log"}:
+            if table == "table_manifest":
+                # Genie's column descriptions omit table_name; the physical manifest includes it.
+                assert set(cols) <= set(manifest.MANIFEST_COLUMN_NAMES)
+                cols = manifest.MANIFEST_COLUMN_NAMES
+            if table == "wave_plan":
+                # Likewise the allow-list omits wave_plan's catalog/schema; the publication checks them.
+                assert set(cols) <= set(lineage.WAVE_PLAN_COLUMN_NAMES)
+                cols = lineage.WAVE_PLAN_COLUMN_NAMES
+            # A case-insensitive join or comparison alone must not establish identity.
+            ddl = ", ".join("full_name COLLATE NOCASE" if c == "full_name" else c for c in cols)
+            db.execute(f"CREATE TABLE {table} ({ddl})")
+    estate, scope = "migration_next_actions", "migration_next_actions_by_scope"
+    sql = _sql_for(_space(), "next step for each schema" if focus else "recommended next step")
+    sql = sql.replace("my_cat.my_sch.", "").replace("<=>", "IS")
+
+    def results():
+        return [dict(r) for r in db.execute(sql)]
+
+    for name, key in ((estate, "*"), (scope, "cat.sch")):
+        db.execute(f"""INSERT INTO {name}
+                    (scope_key, snapshot_id, as_of, plan_run_id, evidence_complete, plan_finished,
+                     disposition, remaining_reasons, next_step_kind, directive, estate_discovered_tables, resume_needed,
+                     estate_remaining_tables, estate_blocked_tables, estate_ineligible_tables, estate_converted)
+                    VALUES (?, 'a', 1, 'plan', TRUE, TRUE, 'FINISHED', '[]', 'done', 'all clear', 1, FALSE,
+                            0, 0, 0, 0)""", (key,))
+    db.execute(f"UPDATE {scope} SET plan_stale_waves = 0")
+    db.execute("""INSERT INTO table_manifest(full_name,catalog,schema,table_name,state,updated_at,optimize_run_at)
+                  VALUES ('cat.sch.t','cat','sch','t','VALIDATED',1,1)""")
+    assert results() == []  # missing live plan
+    db.execute("SAVEPOINT no_plan")
+    for name in (estate, scope):
+        db.execute(f"""UPDATE {name} SET plan_run_id = NULL, plan_finished = FALSE, disposition = 'REVIEW',
+                       estate_ineligible_tables = 1,
+                       next_step_kind = 'blocked', remaining_reasons = '["HELD"]', directive = 'review held work'""")
+    assert [r["disposition"] for r in results()] == ["REVIEW"]
+    db.execute("UPDATE table_manifest SET state='ASSESSED', eligibility='NEEDS_REVIEW', optimize_run_at=NULL")
+    assert [r["disposition"] for r in results()] == ["REVIEW"]
+    db.execute("UPDATE table_manifest SET state = 'DROPPED'")
+    for name in (estate, scope):
+        db.execute(f"""UPDATE {name} SET disposition = 'EMPTY', next_step_kind = 'done', remaining_reasons = '[]',
+                       estate_ineligible_tables = 0, estate_discovered_tables = 0, directive = 'no active tables'""")
+    # A fresh empty estate is valid with or without dropped inventory; no wave certifies a scope.
+    assert [r["disposition"] for r in results()] == ([] if focus else ["EMPTY"])
+    db.execute("DELETE FROM table_manifest")
+    assert [r["disposition"] for r in results()] == ([] if focus else ["EMPTY"])
+    db.execute("ROLLBACK TO no_plan")
+    db.execute("""INSERT INTO wave_plan(plan_run_id,wave_id,group_key,bucket,full_name,planned_table_count,catalog,schema)
+                  VALUES ('plan', 'w', 'cat.sch', 'streaming','cat.sch.t',1,'cat','sch')""")
+    assert results() == []  # missing wave status
+    db.execute("""INSERT INTO wave_status(plan_run_id,wave_id,bucket,plan_stale,wave_state,fully_migrated,
+                  optimize_pending,open_post_convert_holding,open_reshare,open_compat,total_tables,dropped)
+                  VALUES ('plan','w','streaming',FALSE,'DONE',TRUE,FALSE,0,0,0,1,0)""")
+    assert [r["disposition"] for r in results()] == ["FINISHED"]
+    for mutation in ("UPDATE table_manifest SET updated_at = 2",
+                     "UPDATE wave_status SET total_tables=0, dropped=1",
+                     "INSERT INTO table_manifest(full_name,catalog,schema,table_name,state) VALUES ('CAT.SCH.T','CAT','SCH','T','DROPPED')",
+                     "INSERT INTO table_manifest(state) VALUES ('ASSESSED')",
+                     "INSERT INTO coverage_report(finished_at) VALUES (2)",
+                     "INSERT INTO wave_status SELECT * FROM wave_status",
+                     "INSERT INTO wave_plan(plan_run_id,wave_id,group_key,bucket) VALUES ('plan','w','x','streaming')",
+                     "INSERT INTO wave_status(plan_stale) VALUES (TRUE)",
+                     "UPDATE wave_plan SET full_name='cat.sch.T'",
+                     "UPDATE table_manifest SET table_name='T'",
+                     "INSERT INTO table_manifest(full_name,catalog,schema,state) VALUES ('cat.sch.U','cat','sch','DROPPED')",
+                     # P6b: the plan's own components, not only the manifest's.
+                     "UPDATE wave_plan SET catalog='CAT'", "UPDATE wave_plan SET schema='Sch'",
+                     "UPDATE wave_plan SET catalog=NULL", "UPDATE wave_plan SET schema=''",
+                     "UPDATE wave_plan SET group_key='cat.other'"):
+        db.execute("SAVEPOINT stale")
+        db.execute(mutation)
+        assert results() == [], mutation
+        db.execute("ROLLBACK TO stale")
+        db.execute("RELEASE stale")
+    for col, bad in (("as_of", None), ("snapshot_id", ""), ("plan_run_id", "old"), ("disposition", "UNKNOWN"),
+                     ("evidence_complete", None), ("evidence_complete", False), ("plan_finished", False),
+                     ("remaining_reasons", '["RECOVERY"]'), ("next_step_kind", "resume"), ("resume_needed", True),
+                     ("estate_remaining_tables", 1), ("estate_blocked_tables", 1), ("estate_ineligible_tables", 4),
+                     ("estate_converted", 1),
+                     ("next_wave_id", "w"), ("directive", None)):
+        db.execute("SAVEPOINT bad")
+        db.execute(f"UPDATE {scope if focus else estate} SET {col} = ?", (bad,))
+        assert results() == [], col
+        db.execute("ROLLBACK TO bad")
+        db.execute("RELEASE bad")
+    db.execute("SAVEPOINT active")
+    for name in (estate, scope):
+        db.execute(f"""UPDATE {name} SET disposition = 'ACTIVE', plan_finished = FALSE, next_step_kind = 'unfreeze',
+                       next_wave_id = 'w', next_group_key = 'cat.sch', next_selector = 'cat.sch', next_bucket = 'streaming',
+                       remaining_reasons = '["STREAMING","PENDING_RESTART"]', directive = 'verify restart'""")
+    assert [r["next_step_kind"] for r in results()] == ["unfreeze"]
+    # Nonterminal advice also requires intact membership. Neither an inflated
+    # join nor a second manifest row can be hidden by matching the raw count.
+    db.execute("SAVEPOINT ambiguous")
+    db.execute("INSERT INTO table_manifest SELECT * FROM table_manifest")
+    db.execute(f"UPDATE {estate} SET estate_discovered_tables=2")
+    db.execute("UPDATE wave_plan SET planned_table_count=2")
+    db.execute("UPDATE wave_status SET total_tables=2")
+    assert results() == []
+    db.execute("ROLLBACK TO ambiguous")
+    for col, bad in (("next_wave_id", "old"), ("next_bucket", "normal"), ("remaining_reasons", '["RECOVERY"]')):
+        db.execute("SAVEPOINT wrong_step")
+        db.execute(f"UPDATE {scope if focus else estate} SET {col} = ?", (bad,))
+        assert results() == [], col
+        db.execute("ROLLBACK TO wrong_step")
+    if focus:
+        db.execute(f"UPDATE {scope} SET plan_stale_waves = 1")
+        assert results() == []
+    db.execute("ROLLBACK TO active")
+    db.execute("SAVEPOINT mixed")
+    db.execute("INSERT INTO wave_plan(plan_run_id) VALUES (NULL), ('other')")
+    assert results() == []
+    db.execute("ROLLBACK TO mixed")
+    if focus:
+        db.execute(f"UPDATE {estate} SET snapshot_id = 'new'")
+        assert results() == []  # no older MAX(as_of) fallback, even if timestamps tie
+        db.execute(f"UPDATE {scope} SET snapshot_id = 'new'")
+        db.execute("SAVEPOINT duplicate")
+        db.execute(f"INSERT INTO {scope} SELECT * FROM {scope}")
+        assert results() == []
+        db.execute("ROLLBACK TO duplicate")
+    db.execute(f"INSERT INTO {estate} SELECT * FROM {estate}")
+    assert results() == []  # ambiguous estate
+    db.execute(f"UPDATE {estate} SET as_of = 2, evidence_complete = FALSE WHERE rowid = 2")
+    assert results() == []  # never step back past a newer invalid publication
 
 
 def test_convert_authority_is_exposed_with_the_rule_columns():

@@ -62,7 +62,9 @@ if "pyspark" not in sys.modules:
     sys.modules["pyspark.sql.types"] = _pt
 
 from migration import actions as ac  # noqa: E402
+from migration import coverage as cov, executor as ex, producer_evidence as pe  # noqa: E402
 from migration import path_access as pa  # noqa: E402
+from migration import runbook, streaming as st  # noqa: E402
 
 NOW = datetime(2026, 1, 1, 12, 0, 0)
 
@@ -510,11 +512,15 @@ def test_build_consumer_upgrade_remediation_pure():
 # Generator — streaming
 # --------------------------------------------------------------------------- #
 
-def test_stop_and_restart_stream_pair_per_relationship():
+@pytest.mark.parametrize("job_entity", ["JOB", "WORKFLOW"])
+@pytest.mark.parametrize("pipeline_entity", sorted(st.DLT_ENTITY_TYPES))
+def test_stop_and_restart_stream_pair_per_relationship(job_entity, pipeline_entity):
     streaming = [
-        {"job_or_pipeline_id": "j1", "type": "STRUCTURED_STREAMING", "role": "WRITE",
+        {"job_or_pipeline_id": "42", "type": "STRUCTURED_STREAMING", "role": "WRITE",
+         "entity_type": job_entity, "actor_workspace_id": "11",
          "owner": "u@x", "confidence": "high"},
         {"job_or_pipeline_id": "p1", "type": "DLT", "role": "READ",
+         "entity_type": pipeline_entity, "actor_workspace_id": "11",
          "owner": "v@x", "confidence": "high"},
     ]
     rows = ac.actions_from_manifest_row(_clean_row(), streaming_rows=streaming, now=NOW)
@@ -527,8 +533,79 @@ def test_stop_and_restart_stream_pair_per_relationship():
     assert all(r["phase"] == ac.PHASE_PRE_CONVERT for r in stops)
     assert all(r["phase"] == ac.PHASE_POST_CONVERT for r in restarts)
     by_target = {r["target_id"]: r for r in restarts}
-    assert by_target["j1"]["target_kind"] == ac.TARGET_JOB
+    assert by_target["42"]["target_kind"] == ac.TARGET_JOB
     assert by_target["p1"]["target_kind"] == ac.TARGET_PIPELINE
+    assert [op["op_kind"] for op in ex.plan_freeze(stops)[0]] == [ex.OP_STOP_STREAM_JOB, ex.OP_STOP_PIPELINE]
+    assert "job id=42" in by_target["42"]["remediation_api"]
+    assert "pipeline id=p1" in by_target["p1"]["remediation_api"]
+    assert "full_refresh=False" in by_target["p1"]["remediation_api"]
+
+
+@pytest.mark.parametrize("kind,entity,origin", [
+    ("STRUCTURED_STREAMING", "NOTEBOOK", "11"),
+    ("STRUCTURED_STREAMING", "UNKNOWN", "11"),
+    ("STRUCTURED_STREAMING", "PIPELINE", "11"),
+    ("STRUCTURED_STREAMING", None, None),
+    ("STRUCTURED_STREAMING", "JOB", None),
+    ("DLT", "JOB", "11"),
+    ("DLT", None, "11"),
+    ("DLT", "PIPELINE", None),
+    ("UNKNOWN", "JOB", "11"),
+])
+def test_unproven_stream_id_is_manual_not_job_or_pipeline_proof(kind, entity, origin):
+    stream = dict(full_name="c.s.t", type=kind, role="WRITE", entity_type=entity,
+                  actor_workspace_id=origin, job_or_pipeline_id="42", confidence="high")
+    stop, restart = ac.actions_from_manifest_row(_clean_row(), streaming_rows=[stream])
+    assert [stop["action_kind"], restart["action_kind"]] == [ac.KIND_STOP_STREAM, ac.KIND_RESTART_STREAM]
+    assert ex.plan_freeze([stop]) == ([], [stop])
+    assert ac.deleted_job_bracket_keys([stop, restart], {"42"}) == []
+    assert all(a["target_kind"] == ac.TARGET_NONE and a["target_id"] is None for a in (stop, restart))
+    before, after = [r["statement"] for r in runbook.entries_from_actions([stop, restart])]
+    assert "stop" in before.lower()
+    assert "restart" in after.lower() and "checkpoint" in after.lower()
+    for text in (before, after):
+        assert "MANUAL" in text and "owner" in text.lower()
+        assert "job id=" not in text.lower() and "pipeline id=" not in text.lower()
+    # The ID stays in discovery: it must not become the advisory no-ID case.
+    gate, *_ = cov.build_stream_coverage_row(
+        evaluated_at=NOW, plan_run_id="p", wave_id="w", group_key="c.s", source=cov.SOURCE_CONVERT,
+        stream_rows=[stream], ledger_rows=[], absent_target_ids={"42"}, workspace_id=11)
+    assert gate["verdict"] == "UNKNOWN" and not gate["passed"]
+
+
+def test_same_numbered_notebook_keeps_its_own_restart_after_conversion():
+    streams = st.streaming_plan_for_table(
+        full_name="c.s.t", streaming_history=True, lineage_events=[
+            dict(role="WRITE", entity_type=kind, entity_id="42", workspace_id=11)
+            for kind in ("JOB", "NOTEBOOK")])
+    actions = ac.generate_actions([_clean_row(state="CONVERTED")], streaming_by_table={"c.s.t": streams})
+    assert {(a["action_kind"], a["target_kind"]) for a in actions} == {
+        (ac.KIND_RESTART_STREAM, ac.TARGET_JOB), (ac.KIND_RESTART_STREAM, ac.TARGET_NONE)}
+    stale = ac.bracket_keys_to_obsolete({"c.s.t": "CONVERTED"}, actions)
+    assert all(a["action_key"] not in stale for a in actions)
+
+
+@pytest.mark.parametrize("entity,origin", [("NOTEBOOK", "11"), ("JOB", "22")])
+def test_same_numbered_stream_cannot_borrow_other_workloads_restore(entity, origin):
+    job = dict(full_name="c.s.t", type="STRUCTURED_STREAMING", role="WRITE", entity_type="JOB",
+               actor_workspace_id="11", job_or_pipeline_id="42")
+    streams = [job, dict(job, entity_type=entity, actor_workspace_id=origin)]
+    table = _clean_row(has_streaming_writer=True,
+                       producer_stream=pe.receipt("a" * 32, True, kind="stream", details=streams))
+    ledger = dict(full_name="c.s.t", catalog="c", schema="s", scope="TABLE", target_id="42",
+                  op_kind=ex.OP_STOP_STREAM_JOB, ledger_key="STOP_STREAM_JOB|c.s.t|42",
+                  status="UNFROZEN", dry_run=False, resource_key='["11","JOB","42"]')
+    assert ac.stream_restart_obligations(table, streams, [ledger]) == [(streams[0], ledger), (streams[1], None)]
+
+
+def test_manual_stream_runbook_covers_every_unverified_client_after_deduplication():
+    streams = [dict(type="STRUCTURED_STREAMING", role="WRITE", entity_type="NOTEBOOK",
+                    job_or_pipeline_id=tid, owner=tid, actor_workspace_id="11") for tid in ("42", "43")]
+    stop, restart = ac.generate_actions([_clean_row()], streaming_by_table={"c.s.t": streams})
+    for action in (stop, restart):
+        assert action["owner"] is None  # neither owner alone represents the table
+        assert "streaming_plan" in action["remediation_api"]
+        assert "each" in action["remediation_api"].lower()
 
 
 def test_stop_restart_stream_unattributed_still_emits_pair():
@@ -796,9 +873,16 @@ def test_bracket_keys_to_obsolete_stream_and_writer_brackets():
         open_bracket_actions=[stop_stream, stop_writer],
         frozen_target_ids=set())
     assert set(keys) == {
-        "STOP_STREAM|c.s.t|s-1", "RESTART_STREAM|c.s.t|s-1",
+        "STOP_STREAM|c.s.t|s-1",
         "STOP_WRITER_JOB|c.s.t|w-1", "RESTART_WRITER_JOB|c.s.t|w-1",
     }
+
+
+def test_conversion_never_establishes_that_a_stream_restarted():
+    for tid in (None, "7"):
+        post = _bracket_action(ac.KIND_RESTART_STREAM, target_id=tid)
+        stale = ac.bracket_keys_to_obsolete({"c.s.t": "VALIDATED"}, [post], set())
+        assert post["action_key"] not in stale
 
 
 # --------------------------------------------------------------------------- #
@@ -864,11 +948,10 @@ def test_scan_notebooks_wire_orphaned_bracket_reconcile():
     nb_dir = pathlib.Path(__file__).resolve().parents[2] / "notebooks"
     for name in ("00_profiler.py", "03b_compaction_scan.py"):
         src = (nb_dir / name).read_text()
-        assert "ex.frozen_target_ids(" in src, f"{name}: must derive frozen target ids from the ledger"
+        assert "ex.read_frozen_ledger_rows(" in src, f"{name}: must read outstanding obligations"
         assert "ax.read_open_bracket_actions(" in src, f"{name}: must read open bracket actions"
-        assert "ax.bracket_keys_to_obsolete(" in src, f"{name}: must compute orphaned bracket keys"
-        assert "bracket_stale" in src and "ax.mark_obsolete(" in src, (
-            f"{name}: must obsolete the orphaned bracket keys")
+        assert src.index("ax.protected_bracket_keys(") < src.index("ax.regeneration_obsolete_keys(")
+        assert src.index("ax.regeneration_obsolete_keys(") < src.index("ax.mark_obsolete(")
 
 
 def test_convert_notebook_retires_orphaned_brackets_on_success():
@@ -877,7 +960,7 @@ def test_convert_notebook_retires_orphaned_brackets_on_success():
     # "clear the open items before converting" step for an already-converted wave.
     import pathlib
     nb = (pathlib.Path(__file__).resolve().parents[2] / "notebooks" / "04_convert.py").read_text()
-    assert "ex.frozen_target_ids(" in nb
+    assert "ex.read_frozen_ledger_rows(" in nb
     assert "ax.read_open_bracket_actions(" in nb
     assert "ax.bracket_keys_to_obsolete(" in nb
     assert "ax.mark_obsolete(" in nb
@@ -935,14 +1018,15 @@ def test_stop_stream_is_a_declared_kind():
 
 
 def test_stop_stream_is_pre_convert_partner_of_restart():
-    streaming = [{"job_or_pipeline_id": "j1", "type": "STRUCTURED_STREAMING", "role": "WRITE"}]
+    streaming = [{"job_or_pipeline_id": "42", "type": "STRUCTURED_STREAMING", "role": "WRITE",
+                  "entity_type": "JOB", "actor_workspace_id": "11"}]
     rows = ac.actions_from_manifest_row(_clean_row(), streaming_rows=streaming, now=NOW)
     stop = next(r for r in rows if r["action_kind"] == ac.KIND_STOP_STREAM)
     restart = next(r for r in rows if r["action_kind"] == ac.KIND_RESTART_STREAM)
     assert stop["phase"] == ac.PHASE_PRE_CONVERT
     assert restart["phase"] == ac.PHASE_POST_CONVERT
     # Same target so freeze/unfreeze pair up on identity.
-    assert stop["target_id"] == restart["target_id"] == "j1"
+    assert stop["target_id"] == restart["target_id"] == "42"
 
 
 # --------------------------------------------------------------------------- #
@@ -1450,6 +1534,16 @@ def test_select_wave_freeze_actions_empty_scope_selects_nothing():
     assert ac.select_wave_freeze_actions([stop, po], member_full_names=[], wave_schemas=[]) == []
     # Table-scoped rows are never matched by schema membership alone.
     assert ac.select_wave_freeze_actions([stop], member_full_names=[], wave_schemas=[("c", "s")]) == []
+
+
+def test_select_wave_never_widens_a_table_actor_to_schema_or_resets_done():
+    done = dict(_freeze_action(ac.KIND_STOP_STREAM, scope="TABLE", full_name="c.s.t",
+                               target_kind="JOB", target_id="7"), status="DONE")
+    malformed = [dict(done, scope="SCHEMA"), dict(done, scope="UNKNOWN"),
+                 dict(done, scope="SCHEMA", action_kind=ac.KIND_FREEZE_COMPACTION, full_name=None)]
+    assert ac.select_wave_freeze_actions([done, *malformed], member_full_names=["c.s.t"],
+                                         wave_schemas=[("c", "s")]) == [done]
+    assert done["status"] == "DONE"
 
 
 def test_post_convert_deferred_kinds_are_exactly_the_four_non_holding_kinds():

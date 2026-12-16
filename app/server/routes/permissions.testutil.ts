@@ -65,8 +65,9 @@ function sqlFor(w: World) {
     if (s.includes('information_schema.catalogs')) return ok(w.catalogs);
     if (s.includes('information_schema.schemata')) return ok(w.schemata);
     if (s.includes('catalog_privileges') || s.includes('schema_privileges')) return ok([]);
-    if (s.startsWith('SELECT action, phase, detail, created_at FROM')) {
-      return ok(s.includes('get_json_object') ? w.jobsAudit : w.installAudit);
+    const counted = (rows: Record<string, unknown>[]) => ok(rows.map((r) => ({ scope_rows: String(rows.length), ...r })));
+    if (s.startsWith('SELECT action, phase, detail, created_at')) {
+      return s.includes('get_json_object') ? ok(w.jobsAudit) : counted(w.installAudit);
     }
     const member = groupMemberSql('').replace("'') AS m", '');
     if (s.startsWith(member)) {
@@ -74,9 +75,9 @@ function sqlFor(w: World) {
     }
     if (s === 'SELECT 1 AS ok') return w.warehouse ? ok([{ ok: '1' }]) : Promise.reject(new Error('no warehouse'));
     if (s.includes('information_schema.tables')) return ok(w.estate);
-    if (s.includes('.migration_scope') && s.startsWith('SELECT')) return ok(w.scopes);
-    if (s.includes('.ownership_ledger') && s.startsWith('SELECT')) return ok(w.ledger);
-    if (s.includes('.table_manifest')) return ok(w.manifest);
+    if (s.includes('.table_manifest')) return counted(w.manifest);
+    if (s.includes('.migration_scope') && s.startsWith('SELECT')) return counted(w.scopes);
+    if (s.includes('.ownership_ledger') && s.startsWith('SELECT')) return counted(w.ledger);
     if (s.includes("action = 'CONVERT'")) return ok([]);
     if (s.includes('.wave_plan')) return ok(w.wave);
     if (s.startsWith('INSERT INTO ctl.migration.audit_log')) {

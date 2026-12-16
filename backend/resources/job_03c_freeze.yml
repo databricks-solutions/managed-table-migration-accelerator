@@ -1,8 +1,8 @@
 # Stage 03c — FREEZE: pause compaction + stop streams before a convert (exactly reversible).
-# Reads the OPEN PRE_CONVERT freeze/stop actions for a wave (plan_run_id + wave_id) or a
+# Reads applicable PRE_CONVERT freeze/stop actions for a wave (plan_run_id + wave_id) or a
 # catalog.schema and pauses jobs / disables Predictive Optimization / stops streams, writing
-# the prior state to freeze_ledger so 05b_unfreeze_verify restores exactly. confirm_execute
-# defaults to false (dry-run: plan + capture prior state, no API calls). It only ever pauses/
+# the prior state to freeze_ledger for forward restore or exact rollback. confirm_execute
+# defaults to false (dry-run: plan + read prior state, no workload changes). It only ever pauses/
 # stops reversible metadata — never deletes data, moves a checkpoint, VACUUMs, or SET MANAGEDs.
 resources:
   jobs:
@@ -23,10 +23,14 @@ resources:
           default: ${var.target_schema}
         - name: confirm_execute
           default: ${var.confirm_execute}
+        - name: confirm_maintenance_workspace
+          default: ""
         - name: operator
           default: ""
       tasks:
         - task_key: freeze
+          max_retries: 0
+          disable_auto_optimization: true
           notebook_task:
             notebook_path: ../notebooks/03c_freeze.py
             base_parameters:
@@ -40,6 +44,7 @@ resources:
               wave_id: "{{job.parameters.wave_id}}"
               target_schema: "{{job.parameters.target_schema}}"
               confirm_execute: "{{job.parameters.confirm_execute}}"
+              confirm_maintenance_workspace: "{{job.parameters.confirm_maintenance_workspace}}"
               operator: "{{job.parameters.operator}}"
               parallelism: ${var.parallelism}
         # Auto-refresh the recommendation after this stage so migration_next_actions moves on
@@ -51,3 +56,16 @@ resources:
           run_if: ALL_DONE
           run_job_task:
             job_id: ${resources.jobs.job_08_conductor.id}
+        - task_key: check_outcome
+          depends_on:
+            - task_key: freeze
+            - task_key: recompute_next_step
+          run_if: ALL_DONE
+          max_retries: 0
+          disable_auto_optimization: true
+          notebook_task:
+            notebook_path: ../notebooks/check_outcome.py
+            base_parameters:
+              worker_task: freeze
+              worker_result: "{{tasks.freeze.result_state}}"
+              conductor_result: "{{tasks.recompute_next_step.result_state}}"

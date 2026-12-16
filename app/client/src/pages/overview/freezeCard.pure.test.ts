@@ -1,12 +1,18 @@
+import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
+import { reviewWorkloads, workloadPin } from '../../components/workloadReview.pure';
+import { member, waveFixture } from '../../lib/reviewWave.testutil';
 import {
   freezeCardPosture,
   freezeCtaModel,
   freezeDowntimeSummary,
   freezePlanHref,
   freezePlanRowPill,
+  freezeRowsForWave,
   headsUpNotes,
+  pauseImpact,
   parseScopeSelector,
+  scopedWorkloadRows,
   whatPausesGroups,
   whatPausesItemLabel,
   whatPausesKindLabel,
@@ -34,6 +40,103 @@ describe('parseScopeSelector', () => {
     expect(parseScopeSelector('bucket:streaming').ok).toBe(false);
     expect(parseScopeSelector(null).ok).toBe(false);
     expect(parseScopeSelector('cat').ok).toBe(false);
+  });
+});
+
+it('shows only wave members plus schema-wide PO, never a failed read as a wider plan', () => {
+  const plan = rows.map((r) => ({ ...r, scope_catalog: 'c', scope_schema: 's' }));
+  const names = new Set(['c.s.t1']);
+  expect(freezeRowsForWave(plan, names, 'c.s')).toEqual([plan[0], plan[1]]);
+  expect(freezeRowsForWave(plan, new Set(), 'c.s')).toBeNull();
+  expect(freezeRowsForWave(plan, names, 'c.other')).toBeNull();
+  expect(freezeRowsForWave(undefined, names, 'c.s')).toBeNull();
+});
+
+const cases = JSON.parse(readFileSync(
+  new URL('../../../../../backend/src/tests/fixtures/hardening_cases.json', import.meta.url), 'utf8',
+)) as { id: string; decision: string; inputs: { ledger: { scope: string; catalog: string; schema: string };
+  writers: { entity_id: string }[] } }[];
+
+describe('guided workload scope', () => {
+  it('W03 intersects schema effects and table names, regardless of a null or reused action pin', () => {
+    const sample = cases.find((c) => c.id === 'W03')!;
+    expect(sample.decision).toBe('REFUSED');
+    const other = { ...sample.inputs.ledger, full_name: null, wave_id: 'w' };
+    const po = { ...other, schema: 'b', wave_id: null };
+    const stream = { ...po, scope: 'TABLE', full_name: 'c.b.t' };
+    const selected = [other, po, stream, { ...stream, full_name: 'c.b.sibling', wave_id: 'w' }];
+    const tables = new Set(['c.b.t', 'c.d.t']);
+    const schemas = new Set(['c.b', 'c.d']);
+    expect(scopedWorkloadRows(selected, tables, schemas)).toEqual([po, stream]);
+    expect(scopedWorkloadRows([other], tables, schemas)).toEqual([]);
+    expect(scopedWorkloadRows([{ ...stream, schema: 'a' }], tables, schemas)).toBeNull();
+    expect(scopedWorkloadRows([stream], new Set(), schemas)).toBeNull();
+    expect(scopedWorkloadRows(null, tables, schemas)).toBeNull();
+  });
+});
+
+describe('pauseImpact', () => {
+  const { members } = waveFixture(['c.s.t1', 'c.s.t2'].map((full_name) => ({ ...member, full_name })));
+  const pin = workloadPin('freeze', { plan_run_id: 'p', wave_id: 'w', confirm_execute: true })!;
+  function impact(plans: unknown[], actions: unknown[]) {
+    return pauseImpact(reviewWorkloads(pin, members, actions, [], [plans]));
+  }
+  const job = { ...rows[0], scope_catalog: 'c', scope_schema: 's', has_open_freeze_action: true };
+  const action = { catalog: 'c', schema: 's', full_name: job.full_name, scope: 'TABLE', target_kind: 'JOB',
+    action_key: 'FREEZE_COMPACTION|c.s.t1|11', target_id: job.entity_id, action_kind: 'FREEZE_COMPACTION',
+    phase: 'PRE_CONVERT', status: 'OPEN' };
+  const po = { ...job, ...rows[1], full_name: 'c.s.t2' };
+  const schemaAction = { ...action, scope: 'SCHEMA', full_name: null, target_kind: 'NONE', target_id: null,
+    action_key: 'FREEZE_COMPACTION|c.s|-' };
+  it('counts one schema setting even across members, and never borrows attribution from a sibling', () => {
+    const sibling = { ...po, full_name: 'c.s.outside' };
+    expect(impact([sibling, po, { ...po, full_name: 'c.s.t1' }], [schemaAction]))
+      .toMatchObject({ issue: null, schemas: 1, jobs: 0, pipelines: 0 });
+    expect(impact([sibling], [schemaAction]).issue).toMatch(/selected table/i);
+    expect(impact([job, sibling], [action, schemaAction]).issue).toBeTruthy();
+    expect(impact([po], [{ ...schemaAction, schema: 'other' }]).issue).toBeTruthy();
+    expect(impact([po], [{ ...schemaAction, target_id: '11' }]).issue).toBeTruthy();
+    expect(impact([job, { ...sibling, has_open_freeze_action: false }], [action]))
+      .toMatchObject({ issue: null, jobs: 1, schemas: 0 });
+    expect(impact([job, { ...po, has_open_freeze_action: false }], [action]).issue).toBeTruthy();
+  });
+  it('W04 keeps each logical obligation for a possible shared job separate from a same-numbered pipeline', () => {
+    const sample = cases.find((c) => c.id === 'W04')!;
+    expect(sample.decision).toBe('SERIAL');
+    const id = sample.inputs.writers[0].entity_id;
+    const maintenance = { ...job, entity_id: id };
+    const writer = { ...job, ...rows[5], full_name: 'c.s.t2', entity_id: id };
+    const pipeline = { ...job, ...rows[2], entity_id: id };
+    const result = impact([maintenance, writer, pipeline], [
+      { ...action, target_id: id, action_key: `FREEZE_COMPACTION|c.s.t1|${id}` },
+      { ...action, full_name: writer.full_name, action_kind: 'STOP_WRITER_JOB', target_id: id,
+        action_key: `STOP_WRITER_JOB|c.s.t2|${id}` },
+      { ...action, full_name: pipeline.full_name, action_kind: 'STOP_STREAM', target_kind: 'PIPELINE', target_id: id,
+        action_key: `STOP_STREAM|c.s.t2|${id}` },
+    ]);
+    expect(result).toMatchObject({ issue: null, jobs: 2, pipelines: 1, schemas: 0 });
+    expect(result.names).toHaveLength(3);
+    expect(result.names.every((n) => n.includes(id))).toBe(true);
+  });
+  it('rejects both directions of drift, duplicate actions and same-count substitutions', () => {
+    expect(impact([job], [action]).issue).toBeNull();
+    expect(impact([], []).issue).toBeTruthy();
+    expect(impact([], [action]).issue).toBeTruthy();
+    expect(impact([job], []).issue).toBeTruthy();
+    expect(impact([job], [action, action]).issue).toBeTruthy();
+    for (const change of [{ target_kind: 'PIPELINE' }, { target_id: '12' }, { full_name: 'c.s.t2' },
+      { action_kind: 'STOP_WRITER_JOB' }, { phase: 'POST_CONVERT' }, { status: 'IN_PROGRESS' }]) {
+      expect(impact([job], [{ ...action, ...change }]).issue).toBeTruthy();
+    }
+  });
+  it('withdraws execution for unsupported, manual, incomplete and contradictory plan rows', () => {
+    for (const change of [{ op_kind: null }, { op_kind: 'PAUSE_WRITER_JOB' }, { safety_class: 'UNKNOWN' },
+      { safety_class: 'MANUAL' }, { safety_class: 'WONT_RUN' }, { entity_id: ' ' }, { entity_kind: 'FUTURE' },
+      { has_open_freeze_action: false }, { has_open_freeze_action: undefined }]) {
+      expect(impact([{ ...job, ...change }], [action]).issue).toBeTruthy();
+    }
+    expect(impact([job, { ...job, ...rows[3], full_name: 'c.s.t2', op_kind: null,
+      entity_id: null, safety_class: 'UNKNOWN' }], [action]).issue).toBeTruthy();
   });
 });
 
@@ -298,23 +401,20 @@ describe('freezeCtaModel', () => {
     expect(freezeCtaModel('FREEZABLE')).toEqual({
       primary: 'FREEZE',
       showFreeze: true,
-      freezeDemoted: false,
     });
   });
 
-  it('MANUAL_ONLY leads with Resolve open actions and keeps freeze only as a demoted escape', () => {
+  it('MANUAL_ONLY leads to inspection without executing an unverified pause', () => {
     expect(freezeCtaModel('MANUAL_ONLY')).toEqual({
       primary: 'RESOLVE_ACTIONS',
-      showFreeze: true,
-      freezeDemoted: true,
+      showFreeze: false,
     });
   });
 
-  it('EMPTY leads with Continue and does not offer the freeze trigger', () => {
+  it('EMPTY calls for inspection, never says to continue to conversion', () => {
     expect(freezeCtaModel('EMPTY')).toEqual({
-      primary: 'CONTINUE',
+      primary: 'RESOLVE_ACTIONS',
       showFreeze: false,
-      freezeDemoted: true,
     });
   });
 });

@@ -474,7 +474,7 @@ _exit_pending()
 # COMMAND ----------
 
 if ACTION in (pv.ACTION_REVOKE_CONVERT, pv.ACTION_UNINSTALL):
-    if not PREP:
+    if not PREP or PREP["records"]["errors"]:
         _stop("Could not read the install records — nothing was revoked.")
     if ACTION == pv.ACTION_REVOKE_CONVERT:
         RPLAN, _title = pio.handback_prepare(PREP, OPTS), "Hand-back plan"
@@ -485,7 +485,7 @@ if ACTION in (pv.ACTION_REVOKE_CONVERT, pv.ACTION_UNINSTALL):
     if OPTS["plan_id"] and OPTS["plan_id"] != RPLAN["plan_id"]:
         _exit_after(f"plan_id {OPTS['plan_id']} no longer matches ({RPLAN['plan_id']}) — nothing ran.")
     elif ACTION == pv.ACTION_UNINSTALL and RPLAN["refused"]:
-        _exit_after("Uninstall refused: a table is inside its 14-day rollback window.")
+        _exit_after("Uninstall refused: " + RPLAN["refused"])
     elif not CONFIRM:
         _exit_after(f"{_title} printed — set confirm_grants=true (and plan_id={RPLAN['plan_id']}) to revoke.",
                     tm.OUTCOME_OK)
@@ -495,19 +495,22 @@ if ACTION in (pv.ACTION_REVOKE_CONVERT, pv.ACTION_UNINSTALL):
 _exit_pending()
 if ACTION in (pv.ACTION_REVOKE_CONVERT, pv.ACTION_UNINSTALL):
     _rres = pio.revoke_items(RUN_SQL, RPLAN["revokes"], catalog=CATALOG, schema=SCHEMA,
-                             door=pv.DOOR_NOTEBOOK, pid=RPLAN["plan_id"], operator=PREP["context"].get("user"))
+                             door=pv.DOOR_NOTEBOOK, pid=RPLAN["plan_id"], operator=PREP["context"].get("user"),
+                             action=ACTION, scopes=OPTS["scope_list"])
     _rc = pio.outcome_counts(_rres)
     _TM_COUNTS.update({"revoked": _rc.get("revoked", 0), "failed": _rc.get("failed", 0) + _rc.get("not_run", 0)})
     for _r in _rres:
         print(f"  [{_r['outcome']}] {_r['statement']}" + (f"  — {_r['error'][:160]}" if _r.get("error") else ""))
-    if ACTION == pv.ACTION_UNINSTALL:
+    if ACTION == pv.ACTION_UNINSTALL and not _TM_COUNTS["failed"]:
         _err = pio.remove_scopes(RUN_SQL, catalog=CATALOG, schema=SCHEMA, scopes=PREP["stored_scopes"],
                                  operator=PREP["context"].get("user"))
         if _err:
-            print(f"  note: could not mark the scopes removed ({_err[:120]}).")
+            _stop(f"Could not mark the scopes removed ({_err[:120]}).")
         print("Data is untouched: converted tables stay MANAGED and the control schema stays.")
         print("Next: `databricks bundle destroy` removes the jobs, dashboard and app.")
-    if _TM_COUNTS["failed"]:
+    if RPLAN["refused"]:
+        _exit_after("Some rights cannot be handed back yet. Review the refused scopes above.", tm.OUTCOME_FAILED)
+    elif _TM_COUNTS["failed"]:
         _exit_after(f"{_TM_COUNTS['failed']} revoke(s) did not complete — see the lines above, then re-run.",
                     tm.OUTCOME_FAILED)
     else:

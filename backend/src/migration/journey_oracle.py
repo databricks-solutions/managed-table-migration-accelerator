@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Iterable, Mapping
+from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
 from migration import actions as ax
@@ -23,6 +24,7 @@ from migration import audit
 from migration import authority as authz
 from migration import eligibility as elig
 from migration import external_writes as ew
+from migration import recovery
 
 PASS, WARN, FAIL = "PASS", "WARN", "FAIL"
 Outcome = tuple[str, str]
@@ -54,7 +56,7 @@ MANAGED_STATES = frozenset({"CONVERTING", audit.STATE_ROLLING_BACK, *ax.MIGRATED
 # not here: a failed UNSET MANAGED can land in BLOCKED with the table still MANAGED.
 EXTERNAL_UNCONVERTED_STATES = frozenset({audit.STATE_DISCOVERED, audit.STATE_ASSESSED,
                                          audit.STATE_ELIGIBLE, audit.STATE_DRY_RUN_OK})
-ROLLBACK_WINDOW_MS = 14 * 24 * 3600 * 1000
+ROLLBACK_WINDOW_MS = recovery.ROLLBACK_WINDOW_DAYS * 24 * 3600 * 1000
 RECENCY_WINDOW_MIN = 120
 # Mirrors of conductor constants (pinned by test_journey_oracle.py).
 _RUNNABLE = ("READY", "IN_PROGRESS")
@@ -492,15 +494,19 @@ def external_base_outcome(base: str, used_count: int) -> Outcome:
 
 
 def rollback_window_outcome(converted_at_ms: int, now_ms: int, *, warn_hours: int = 48) -> Outcome:
-    converted = _i(converted_at_ms)
-    if converted <= 0:
-        return WARN, "no convert time; the rollback window cannot be checked"
-    if converted < 10**12:
-        return WARN, f"convert time {converted} looks like seconds, not ms; the rollback window cannot be checked"
-    left = converted + ROLLBACK_WINDOW_MS - _i(now_ms)
-    hours = left / 3_600_000
-    if left <= 0:
-        return FAIL, "past the 14-day rollback window: UNSET MANAGED is no longer possible; a human decides"
+    """WARN means still open; drivers stop only on FAIL, including unverifiable age."""
+    if any(type(t) is not int or t < 10**12 for t in (converted_at_ms, now_ms)):
+        return FAIL, "rollback requires both conversion and evaluation times in epoch milliseconds"
+    epoch = datetime(1970, 1, 1, tzinfo=timezone.utc)
+    try:
+        converted = epoch + timedelta(milliseconds=converted_at_ms)
+        now = epoch + timedelta(milliseconds=now_ms)
+    except OverflowError:
+        return FAIL, "rollback timestamp outside the supported range"
+    age = recovery.age_permissions(converted, converted, now)
+    if not age["rollback"]:
+        return FAIL, f"14-day rollback window not proven open ({age['reason']}); a human decides"
+    hours = (age["rollback_deadline"] - now) / timedelta(hours=1)
     if hours < warn_hours:
         return WARN, f"{hours:.0f}h left in the 14-day rollback window"
     return PASS, f"{hours / 24:.1f} days left in the rollback window"

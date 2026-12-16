@@ -33,9 +33,25 @@ def test_age_status_inside_window_not_eligible():
     assert "inside" in s["reason"].lower()
 
 
-def test_age_status_exactly_at_window_is_eligible():
-    s = cl.cleanup_age_status(_ago(14))
-    assert s["eligible"] is True
+def test_age_status_exactly_at_window_is_not_eligible():
+    now = datetime(2026, 1, 15, tzinfo=timezone.utc)
+    end = now - timedelta(days=14)
+    assert cl.cleanup_age_status(end, now=now)["eligible"] is False
+    with pytest.raises(ValueError, match="age guard"):
+        cl.assert_past_window(end, now=now)
+
+
+@pytest.mark.parametrize("age, limit, expected", [
+    (14, 1, False), (10, 0, False), (21, 21, False), (22, 21, True),
+    (15, None, False), (15, float("-inf"), False),
+])
+def test_cleanup_optional_limit_can_only_delay(age, limit, expected):
+    now = datetime(2026, 2, 1, tzinfo=timezone.utc)
+    end = now - timedelta(days=age)
+    assert cl.cleanup_age_status(end, now, min_age_days=limit)["eligible"] is expected
+    if not expected:
+        with pytest.raises(ValueError, match="age guard"):
+            cl.assert_past_window(end, now, min_age_days=limit)
 
 
 def test_age_status_past_window_eligible():
@@ -44,20 +60,25 @@ def test_age_status_past_window_eligible():
     assert s["days_elapsed"] >= 29.0
 
 
-def test_age_status_future_clamped_not_eligible():
+def test_age_status_future_not_eligible():
     s = cl.cleanup_age_status(datetime.now(timezone.utc) + timedelta(days=5))
     assert s["eligible"] is False
-    assert s["days_elapsed"] == 0.0
+    assert s["days_elapsed"] is None
 
 
 def test_age_status_mixed_naive_and_aware_datetimes():
-    # Regression: audit-log end_time collected from Spark is tz-naive while now is
-    # tz-aware UTC. The subtraction must not raise; naive is treated as UTC.
     now = datetime(2026, 2, 1, tzinfo=timezone.utc)
     end_naive = datetime(2026, 1, 1)  # 31 days earlier, naive
     s = cl.cleanup_age_status(end_naive, now=now)
-    assert s["eligible"] is True
-    assert s["days_elapsed"] == pytest.approx(31.0, abs=0.1)
+    assert s["eligible"] is False
+    assert s["days_elapsed"] is None
+
+
+@pytest.mark.parametrize("invalid_now", [None, "invalid", datetime(2026, 2, 1)])
+def test_age_status_invalid_clock(invalid_now):
+    end = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    with pytest.raises(ValueError, match="age guard"):
+        cl.assert_past_window(end, now=invalid_now)
 
 
 def test_age_status_inside_window_mixed_tz_not_eligible():

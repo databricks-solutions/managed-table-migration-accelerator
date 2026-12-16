@@ -7,14 +7,18 @@ import {
   useState,
   type ReactNode,
 } from 'react';
+import type { UncertainSubmission } from '../hooks/jobTriggerContract';
 import { useCatalog } from './CatalogProvider';
 import {
-  completedAliases,
+  departedRuns,
   hasNewerCompletion,
+  isSuccessResultState,
   latestCompletionWatermark,
-  mergeActiveRun,
-  newFailures,
-  newSuccesses,
+  parseActiveRuns,
+  parseRecentRuns,
+  reconcileRuns,
+  recordRun,
+  startTracking,
   type ActiveRun,
   type RecentRun,
 } from './activeRuns.pure';
@@ -27,14 +31,19 @@ import {
  * and every trigger control (disables itself when its job is already running, so the UI
  * agrees with the server's 409 de-dup before the operator even clicks).
  *
- * When a tracked run DISAPPEARS between polls it has finished, so the control tables it
- * wrote may have changed — we bump the global refresh token once so every screen re-reads.
- * That is the whole point of the "Refresh" story: you never stare at stale numbers after a
- * job lands.
+ * Disappearance can signal a control-table change. Refresh those reads but never
+ * call a job finished without a matching terminal Jobs observation.
  */
 
 interface ActiveRunsValue {
   runs: ActiveRun[];
+  pollStatus: 'loading' | 'ready' | 'unavailable';
+  /** Exact parents no longer in the active list, even when history has not caught up. */
+  tracked: RecentRun[];
+  /** Jobs browse results cannot confirm or clear these request IDs. */
+  uncertainSubmissions: UncertainSubmission[];
+  markUncertain: (submission: UncertainSubmission) => void;
+  dismissUncertain: (requestId: string) => void;
   /** True while a run of this alias is active — used to disable a re-trigger. */
   isActive: (alias: string) => boolean;
   /** Poll immediately (e.g. right after firing a job) so the pill appears without waiting. */
@@ -42,14 +51,12 @@ interface ActiveRunsValue {
   /** Optimistically record a just-triggered run so isActive + the open-run link are true at
    *  once (before the next poll observes it). The poll reconciles within one interval. */
   markActive: (run: ActiveRun) => void;
-  /** Terminal failures observed since load, newest last; dismissible. */
+  /** Terminal failures, cancellations and other non-success Jobs results, newest last. */
   failures: RecentRun[];
-  /** Remove a surfaced failure; its run_id stays "seen" so it never reappears. */
-  dismissFailure: (runId: number) => void;
-  /** Terminal successes observed since load, newest last; dismissible. */
+  dismissFailure: (runId: number, alias?: string) => void;
+  /** Jobs completions only, not verified operations. */
   successes: RecentRun[];
-  /** Remove a surfaced success; its run_id stays "seen" so it never reappears. */
-  dismissSuccess: (runId: number) => void;
+  dismissSuccess: (runId: number, alias?: string) => void;
 }
 
 const Ctx = createContext<ActiveRunsValue | null>(null);
@@ -67,15 +74,33 @@ const POLL_MS = 7000;
 const FOCUS_COALESCE_MS = 1000;
 const BUMP_DEBOUNCE_MS = 3000;
 
-// Keep only the most recent few outcome banners on screen. Older ones age out silently
-// (their run_id stays "seen" so they never re-surface) — a long session never stacks a wall
-// of confirmations. The Runs page remains the full, searchable chronology.
-const MAX_BANNERS = 5;
-
 export function ActiveRunsProvider({ children }: { children: ReactNode }) {
+  const { workspaceHost, workspaceId, user, catalog, schema } = useCatalog();
+  // Navigation and refresh retain Activity. Identity changes retire the old
+  // provider, including any in-flight callbacks bound to its state.
+  const scope = JSON.stringify([workspaceHost, workspaceId, user, catalog, schema]);
+  return <ScopedActivity key={scope}>{children}</ScopedActivity>;
+}
+
+function ScopedActivity({ children }: { children: ReactNode }) {
   const { bumpRefresh } = useCatalog();
-  const [runs, setRuns] = useState<ActiveRun[]>([]);
-  const prevAliases = useRef<string[]>([]);
+  const [uncertainSubmissions, setUncertain] = useState<UncertainSubmission[]>([]);
+  const markUncertain = useCallback(({ alias, requestId }: UncertainSubmission) => {
+    setUncertain((prev) => prev.some((s) => s.requestId === requestId) ? prev : [{ alias, requestId }, ...prev]);
+  }, []);
+  const dismissUncertain = useCallback((requestId: string) => {
+    setUncertain((prev) => prev.filter((s) => s.requestId !== requestId));
+  }, []);
+  const [pollStatus, setPollStatus] = useState<ActiveRunsValue['pollStatus']>('loading');
+  const [watch, setWatch] = useState(startTracking);
+  const current = useRef(watch);
+  const publish = useCallback((next: typeof watch) => {
+    current.current = next;
+    setWatch(next);
+  }, []);
+  const { runs, tracked, notices } = watch;
+  const successes = notices.filter((r) => isSuccessResultState(r.result_state));
+  const failures = notices.filter((r) => !isSuccessResultState(r.result_state));
   // Bumping this state re-runs the effect, forcing an immediate poll on demand.
   const [pollNow, setPollNow] = useState(0);
   const refetch = useCallback(() => setPollNow((n) => n + 1), []);
@@ -94,82 +119,54 @@ export function ActiveRunsProvider({ children }: { children: ReactNode }) {
     lastWatermarkRef.current = Date.now();
   }, []);
 
-  // Terminal failures surfaced since load. seenFailureIds persists across polls so a given
-  // run's failure is shown exactly once — and a dismissed failure never reappears (its id
-  // stays in the set even after it leaves `failures`).
-  const [failures, setFailures] = useState<RecentRun[]>([]);
-  const seenFailureIds = useRef<Set<number>>(new Set());
+  const dismiss = useCallback((runId: number, alias?: string) => {
+    const prev = current.current;
+    publish({ ...prev, notices: prev.notices.filter((r) => r.run_id !== runId || (alias && r.alias !== alias)) });
+  }, [publish]);
 
-  const dismissFailure = useCallback((runId: number) => {
-    setFailures((prev) => prev.filter((f) => f.run_id !== runId));
-  }, []);
-
-  // Terminal successes surfaced since load, mirroring failures: seenSuccessIds keeps a run's
-  // confirmation to exactly once, and a dismissed success never reappears.
-  const [successes, setSuccesses] = useState<RecentRun[]>([]);
-  const seenSuccessIds = useRef<Set<number>>(new Set());
-
-  const dismissSuccess = useCallback((runId: number) => {
-    setSuccesses((prev) => prev.filter((s) => s.run_id !== runId));
-  }, []);
-
-  // Optimistic seed: show the run immediately and record its alias so the existing
-  // completion-detection (a tracked alias vanishing between polls -> bumpRefresh) still fires
-  // when this run finishes. The immediate poll below reconciles with canonical data.
   const markActive = useCallback((run: ActiveRun) => {
-    setRuns((prev) => mergeActiveRun(prev, run));
-    if (!prevAliases.current.includes(run.alias)) prevAliases.current = [...prevAliases.current, run.alias];
-  }, []);
+    publish(recordRun(current.current, run));
+  }, [publish]);
 
   useEffect(() => {
     let cancelled = false;
     let timer: number | undefined;
 
     async function poll() {
+      const previous = current.current.runs;
       try {
         const res = await fetch('/api/jobs/active', { headers: { accept: 'application/json' } });
-        const data = (await res.json().catch(() => ({ runs: [] }))) as { runs?: ActiveRun[] };
-        if (cancelled) return;
-        const next = data.runs ?? [];
-        const nextAliases = next.map((r) => r.alias);
-        // A tracked run vanished → it finished → its control-table writes may be visible now.
-        const done = completedAliases(prevAliases.current, nextAliases);
-        if (done.length > 0) {
-          bumpRefresh();
-          // Record the bump so the focus/visibility path debounces against it and does not
-          // re-rotate the token for a completion the poll already caught.
-          lastWatermarkRef.current = Date.now();
-          lastBumpAtRef.current = Date.now();
-          // Read the outcome of the just-finished run(s); surface genuinely new failures.
+        const next = res.ok ? parseActiveRuns(await res.json()) : null;
+        if (!next) throw new Error('Active jobs unavailable');
+        if (cancelled || previous !== current.current.runs) return;
+        const aliases = new Set(departedRuns(previous, next).map((r) => r.alias));
+        let recent: RecentRun[] = [];
+        if (aliases.size) {
           try {
-            const rr = await fetch(`/api/jobs/recent?aliases=${encodeURIComponent(done.join(','))}`, {
+            const rr = await fetch(`/api/jobs/recent?aliases=${encodeURIComponent([...aliases].join(','))}`, {
               headers: { accept: 'application/json' },
             });
-            const rd = (await rr.json().catch(() => ({ runs: [] }))) as { runs?: RecentRun[] };
-            if (!cancelled) {
-              const recentRuns = rd.runs ?? [];
-              const fresh = newFailures(recentRuns, done, seenFailureIds.current);
-              if (fresh.length > 0) {
-                fresh.forEach((f) => seenFailureIds.current.add(f.run_id));
-                setFailures((prev) => [...prev, ...fresh].slice(-MAX_BANNERS));
-              }
-              const freshOk = newSuccesses(recentRuns, done, seenSuccessIds.current);
-              if (freshOk.length > 0) {
-                freshOk.forEach((s) => seenSuccessIds.current.add(s.run_id));
-                setSuccesses((prev) => [...prev, ...freshOk].slice(-MAX_BANNERS));
-              }
-            }
+            if (rr.ok) recent = parseRecentRuns(await rr.json()) ?? [];
           } catch {
-            // Best-effort: a failed recent-read never blocks the active poll loop.
+            // Preserve the parent for inspection with no terminal observation.
           }
         }
-        prevAliases.current = nextAliases;
-        setRuns(next);
+        // A trigger may have returned while either read was in flight. Never
+        // overwrite its parent or re-show a notice dismissed during the read.
+        if (cancelled || previous !== current.current.runs) return;
+        const updated = reconcileRuns(current.current, next, recent);
+        publish(updated);
+        setPollStatus('ready');
+        if (departedRuns(previous, updated.runs).length) {
+          bumpRefresh();
+          lastWatermarkRef.current = Date.now();
+          lastBumpAtRef.current = Date.now();
+        }
       } catch {
-        // Transient (network / cold start). Keep the last-known runs so the pill never
-        // flickers to empty on a single failed poll; try again next tick.
+        if (!cancelled) setPollStatus('unavailable');
+      } finally {
+        if (!cancelled) timer = window.setTimeout(() => void poll(), POLL_MS);
       }
-      if (!cancelled) timer = window.setTimeout(() => void poll(), POLL_MS);
     }
 
     void poll();
@@ -177,7 +174,7 @@ export function ActiveRunsProvider({ children }: { children: ReactNode }) {
       cancelled = true;
       if (timer) window.clearTimeout(timer);
     };
-  }, [bumpRefresh, pollNow]);
+  }, [bumpRefresh, pollNow, publish]);
 
   // Focus/visibility completion-refresh: a backgrounded/asleep tab throttles the poll above, so
   // a run that finishes while you are away — or is triggered from another tab / the CLI — is
@@ -196,8 +193,8 @@ export function ActiveRunsProvider({ children }: { children: ReactNode }) {
         try {
           const res = await fetch('/api/jobs/recent', { headers: { accept: 'application/json' } });
           if (!res.ok) return;
-          const data = (await res.json()) as { runs?: RecentRun[] };
-          const recent = data.runs ?? [];
+          const recent = parseRecentRuns(await res.json());
+          if (!recent) return;
           if (Date.now() - lastBumpAtRef.current < BUMP_DEBOUNCE_MS) return; // don't double-fire with the poll
           if (hasNewerCompletion(recent, lastWatermarkRef.current)) {
             bumpRefresh();
@@ -221,7 +218,9 @@ export function ActiveRunsProvider({ children }: { children: ReactNode }) {
 
   return (
     <Ctx.Provider
-      value={{ runs, isActive, refetch, markActive, failures, dismissFailure, successes, dismissSuccess }}
+      value={{ runs, tracked, pollStatus, isActive, refetch, markActive, uncertainSubmissions, markUncertain,
+        dismissUncertain, failures, dismissFailure: dismiss,
+        successes, dismissSuccess: dismiss }}
     >
       {children}
     </Ctx.Provider>

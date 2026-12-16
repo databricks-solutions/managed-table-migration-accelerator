@@ -109,7 +109,7 @@ def _random_estate(rng: random.Random):
 def test_started_runnable_is_runnable_and_started_only():
     rows = [_started(wave_id="a"), _ready(wave_id="b"), _finishing(wave_id="c"),
             _started(wave_id="s", bucket="streaming")]
-    assert [r["wave_id"] for r in c.started_runnable(rows)] == ["a"]
+    assert [r["wave_id"] for r in c.started_runnable(rows)] == ["a", "s"]
     assert {r["wave_id"] for r in c.started_runnable(rows, include_streaming=True)} == {"a", "s"}
 
 
@@ -168,12 +168,12 @@ def test_scoped_step_equals_estate_step_for_the_owning_scope_over_random_estates
 # Scoped steps — multi-wave schemas, statuses, positions
 # --------------------------------------------------------------------------- #
 
-def test_scope_resumes_its_started_wave_before_a_ready_sibling():
+def test_scope_reviews_its_interrupted_wave_before_a_ready_sibling():
     rows = [_ready(wave_id="w1", wave_order=1), _started(wave_id="w2", wave_order=2)]
-    d = f.resolve_scoped_steps(rows, has_plan=True)["cat.sch"]
-    assert d["kind"] == c.STEP_RESUME and d["wave"]["wave_id"] == "w2"
+    d = f.resolve_scoped_steps(rows, has_plan=True, evidence_complete=True)["cat.sch"]
+    assert d["kind"] == c.STEP_BLOCKED and d["wave"]["wave_id"] == "w2"
     assert (d["wave_index"], d["wave_count"]) == (2, 2)
-    assert d["status"] == f.SCOPE_ACTIVE
+    assert d["status"] == f.SCOPE_BLOCKED and d["disposition"] == "REVIEW"
 
 
 def test_scope_finishes_its_converted_wave_before_starting_the_next():
@@ -187,7 +187,7 @@ def test_scopes_are_independent():
     rows = [_started(wave_id="a1", group_key="cat.a", wave_order=1),
             _ready(wave_id="b1", group_key="cat.b", wave_order=2)]
     scoped = f.resolve_scoped_steps(rows, has_plan=True)
-    assert scoped["cat.a"]["kind"] == c.STEP_RESUME
+    assert scoped["cat.a"]["kind"] == c.STEP_BLOCKED
     assert scoped["cat.b"]["kind"] == c.STEP_CONVERT
     assert scoped["cat.b"]["wave"]["wave_id"] == "b1"
 
@@ -200,7 +200,7 @@ def test_done_scope_reads_done():
 def test_streaming_only_scope_is_held_elsewhere_not_done():
     rows = [_done(wave_id="w1"), _ready(wave_id="w2", bucket="streaming", wave_order=2)]
     d = f.resolve_scoped_steps(rows, has_plan=True)["cat.sch"]
-    assert d["kind"] == c.STEP_DONE
+    assert d["kind"] == c.STEP_BLOCKED
     assert d["status"] == f.SCOPE_HELD_ELSEWHERE
     assert d["held_streaming_waves"] == 1
     assert d["wave_count"] == 1  # streaming is off the happy path unless opted in
@@ -308,7 +308,7 @@ def test_pin_waits_behind_a_started_wave_elsewhere():
     rows = [_started(wave_id="a1", group_key="cat.a", wave_order=1),
             _ready(wave_id="b1", group_key="cat.b", wave_order=2)]
     got = f.resolve_with_pins(_estate(rows), rows, [_pin("cat.b")], has_plan=True)
-    assert got["kind"] == c.STEP_RESUME and got["wave"]["wave_id"] == "a1"
+    assert got["kind"] == c.STEP_BLOCKED and got["wave"]["wave_id"] == "a1"
     assert got["pin_applied_scope"] is None
     assert got["pin_statuses"][0]["status"] == f.PIN_WAITING
 
@@ -508,9 +508,9 @@ def test_build_scoped_rows_one_row_per_scope_with_wave_pinned_commands():
     rows = [_ready(wave_id="a1", group_key="cat.a", wave_order=1),
             _finishing(wave_id="b1", group_key="cat.b", wave_order=2, open_post_convert=1),
             _ready(wave_id="b2", group_key="cat.b", wave_order=3)]
-    scoped = f.resolve_scoped_steps(rows, has_plan=True)
+    scoped = f.resolve_scoped_steps(rows, has_plan=True, evidence_complete=True)
     out = f.build_scoped_rows(
-        scoped, rows, as_of="T", plan_run_id="p1",
+        scoped, rows, as_of="T", snapshot_id="id", plan_run_id="p1",
         members_by_wave={"a1": [{"full_name": "cat.a.t", "est_data_copy_minutes": 8.0,
                                  "est_downtime_minutes": 1.0, "downstream_consumer_count": 2}]},
         gate_rows=[{"wave_id": None, "gate_kind": "CAMPAIGN_GO_NOGO", "group_key": "cat.a"}],
@@ -522,8 +522,8 @@ def test_build_scoped_rows_one_row_per_scope_with_wave_pinned_commands():
     assert set(a) == set(f.BY_SCOPE_COLUMN_NAMES)
     assert a["as_of"] == "T" and a["plan_run_id"] == "p1"
     assert a["next_step_kind"] == c.STEP_CONVERT and a["next_wave_id"] == "a1"
-    assert "--params wave_ids=a1,confirm_compaction_paused=true" in a["exact_command"]
-    assert "-t e2e" in a["exact_command"]
+    assert a["exact_command"] == "" and a["disposition"] == "ACTIVE"
+    assert "-t e2e" in b["exact_command"] and "confirm_execute=false" in b["exact_command"]
     assert a["downstream_count"] == 2 and a["eta_copy_min"] == 2.0
     assert a["readiness_evaluated"] is True
     assert (a["held_review_tables"], a["held_blocked_tables"]) == (2, 1)
@@ -534,34 +534,36 @@ def test_build_scoped_rows_one_row_per_scope_with_wave_pinned_commands():
     assert "plan_run_id=p1,wave_id=b1" in b["exact_command"]
     assert (b["wave_index"], b["wave_count"], b["scope_status"]) == (1, 2, f.SCOPE_ACTIVE)
     # The directive names the wave the pinned command runs (a multi-wave schema reads clearly).
-    assert a["directive"].startswith("NEXT: Convert schema cat.a (wave a1) — ")
+    assert a["directive"].startswith("NEXT: Review conversion cat.a (wave a1) — ")
     assert "unfreeze cat.b (wave b1) — " in b["directive"]
 
 
 def test_a_finished_scope_never_claims_the_whole_migration_is_complete():
     rows = [_done(wave_id="a1", group_key="cat.a"), _ready(wave_id="b1", group_key="cat.b", wave_order=2)]
-    scoped = f.resolve_scoped_steps(rows, has_plan=True)
-    by = {r["scope_key"]: r for r in f.build_scoped_rows(scoped, rows, as_of="T", plan_run_id="p1")}
+    scoped = f.resolve_scoped_steps(rows, has_plan=True, evidence_complete=True)
+    by = {r["scope_key"]: r for r in f.build_scoped_rows(scoped, rows, as_of="T", snapshot_id="id", plan_run_id="p1")}
     assert by["cat.a"]["next_step_kind"] == c.STEP_DONE
     assert by["cat.a"]["directive"] == f.SCOPE_DONE_DIRECTIVE
     assert by["cat.a"]["next_step_title"] == f.SCOPE_DONE_TITLE
     assert by["cat.b"]["next_step_title"] == c.build_next_action_row(
-        as_of="T", plan_run_id="p1", estate={}, next_step_kind=c.STEP_CONVERT, next_wave=None,
+        as_of="T", snapshot_id="id", plan_run_id="p1", estate=scoped["cat.b"]["estate"],
+        next_step_kind=c.STEP_CONVERT, next_wave=scoped["cat.b"]["wave"],
         implications={}, blockers=[], prev_summary="", exact_command="", directive="")["next_step_title"]
     assert "in-scope schemas" not in by["cat.a"]["directive"]
 
 
-def test_a_done_step_that_is_not_done_says_why_never_schema_complete():
+def test_held_and_unplanned_scopes_never_publish_done():
     rows = [_done(wave_id="a1", group_key="cat.a"),
             _ready(wave_id="s1", group_key="cat.s", bucket=c.BUCKET_STREAMING),
             _done(wave_id="r1", group_key="cat.r", wave_order=3)]
-    scoped = f.resolve_scoped_steps(rows, has_plan=True, extras={"cat.r": {"unplanned_tables": 2}})
-    by = {r["scope_key"]: r for r in f.build_scoped_rows(scoped, rows, as_of="T", plan_run_id="p1")}
+    scoped = f.resolve_scoped_steps(rows, has_plan=True, evidence_complete=True,
+                                    extras={"cat.r": {"unplanned_tables": 2}})
+    by = {r["scope_key"]: r for r in f.build_scoped_rows(scoped, rows, as_of="T", snapshot_id="id", plan_run_id="p1")}
     held, replan = by["cat.s"], by["cat.r"]
-    assert (held["next_step_kind"], held["scope_status"]) == (c.STEP_DONE, f.SCOPE_HELD_ELSEWHERE)
-    assert (held["next_step_title"], held["directive"]) == f.SCOPE_DONE_COPY[f.SCOPE_HELD_ELSEWHERE]
-    assert (replan["next_step_kind"], replan["scope_status"]) == (c.STEP_DONE, f.SCOPE_NEEDS_REPLAN)
-    assert (replan["next_step_title"], replan["directive"]) == f.SCOPE_DONE_COPY[f.SCOPE_NEEDS_REPLAN]
+    assert (held["next_step_kind"], held["scope_status"]) == (c.STEP_BLOCKED, f.SCOPE_HELD_ELSEWHERE)
+    assert held["disposition"] == "REVIEW" and "explicit opt-in" in held["directive"] and not held["exact_command"]
+    assert (replan["next_step_kind"], replan["scope_status"]) == (c.STEP_REPLAN, f.SCOPE_NEEDS_REPLAN)
+    assert replan["disposition"] == "NEEDS_PLAN" and "wave planner" in replan["directive"]
     assert by["cat.a"]["next_step_title"] == f.SCOPE_DONE_TITLE
     assert f.SCOPE_DONE_TITLE not in (held["next_step_title"], replan["next_step_title"])
 
@@ -575,16 +577,16 @@ def test_every_scope_status_a_done_step_can_have_has_its_own_copy():
 
 def test_scoped_prep_directive_names_only_the_schema():
     rows = [_ws(wave_id="a1", group_key="cat.a", dry_run_ok=0, wave_state="PLANNED")]
-    scoped = f.resolve_scoped_steps(rows, has_plan=True)
-    (a,) = f.build_scoped_rows(scoped, rows, as_of="T", plan_run_id="p1")
+    scoped = f.resolve_scoped_steps(rows, has_plan=True, evidence_complete=True)
+    (a,) = f.build_scoped_rows(scoped, rows, as_of="T", snapshot_id="id", plan_run_id="p1")
     assert a["next_step_kind"] == c.STEP_PREP
     assert "(wave " not in a["directive"]
 
 
 def test_scoped_rows_do_not_mutate_the_shared_wave_rows():
     rows = [_ready(wave_id="a1")]
-    scoped = f.resolve_scoped_steps(rows, has_plan=True)
-    f.build_scoped_rows(scoped, rows, as_of="T", plan_run_id="p1", convert_run_as="sp@x")
+    scoped = f.resolve_scoped_steps(rows, has_plan=True, evidence_complete=True)
+    f.build_scoped_rows(scoped, rows, as_of="T", snapshot_id="id", plan_run_id="p1", convert_run_as="sp@x")
     assert "convert_run_as" not in rows[0]
 
 

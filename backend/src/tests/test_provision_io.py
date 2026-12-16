@@ -2,6 +2,8 @@
 
 from types import SimpleNamespace as NS
 
+import pytest
+
 from migration import provision as pv
 from migration import provision_io as pio
 
@@ -188,36 +190,96 @@ def test_scope_and_ledger_records():
     assert "INSTALL|SCHEMA sales.orders|MANAGE|" in sql.calls[-1]
 
 
+class HandbackSql(FakeSql):
+    def __init__(self, status=pv.LEDGER_STATUS_HANDBACK_READY):
+        super().__init__()
+        self.status = status
+
+    def __call__(self, s):
+        rows = super().__call__(s)
+        if s == pv.manifest_states_sql("main", "migration"):
+            return [dict(scope_rows="1", catalog="sales", schema="orders", table_name="t",
+                         full_name="sales.orders.t", state="CLEANED", operation_id=None)]
+        if s == pv.stored_scopes_sql("main", "migration"):
+            return [{"scope_rows": "1", "scope": "sales.orders"}]
+        if s == pv.installer_ledger_sql("main", "migration"):
+            return [{"ledger_key": "INSTALL|SCHEMA sales.orders|MANAGE|" + SP, "op_kind": "GRANT",
+                     "scope": "SCHEMA", "catalog": "sales", "schema": "orders", "scope_rows": "1",
+                     "securable_type": "SCHEMA", "securable_name": "sales.orders", "privilege": "MANAGE",
+                     "grantee": SP, "status": self.status, "dry_run": "false", "added": "true",
+                     "prior_held": "false"}]
+        return rows
+
+
 def test_records_read_through_statement_execution_coerce_ledger_booleans():
     key = "INSTALL|SCHEMA sales.orders|MANAGE|" + SP
-
-    class StringSql(FakeSql):
-        def __call__(self, s):
-            if "ownership_ledger" in s and s.startswith("SELECT"):
-                return [{"ledger_key": key, "op_kind": "GRANT", "securable_type": "SCHEMA",
-                         "securable_name": "sales.orders", "privilege": "MANAGE", "grantee": SP,
-                         "status": pv.LEDGER_STATUS_GRANTED, "dry_run": "false", "added": "true",
-                         "prior_held": "false"}]
-            return super().__call__(s)
-
-    rec = pio.read_records(StringSql(), "main", "migration")
+    rec = pio.read_records(HandbackSql(pv.LEDGER_STATUS_GRANTED), "main", "migration")
     assert rec["ledger"][0]["dry_run"] is False and rec["ledger"][0]["added"] is True
     plan = pio.handback_prepare({"records": rec}, {"scope_list": ["sales.orders"]})
     assert [r["ledger_key"] for r in plan["revokes"]] == [key]
 
 
-def test_revoke_audits_first_and_flips_the_ledger():
+@pytest.mark.parametrize("action", [pv.ACTION_REVOKE_CONVERT, pv.ACTION_UNINSTALL])
+def test_revoke_audits_first_and_flips_only_the_ledger(action):
     item = {"ledger_key": "INSTALL|SCHEMA sales.orders|MANAGE|" + SP, "securable_type": "SCHEMA",
             "securable": "sales.orders", "privilege": "MANAGE", "grantee": SP,
             "statement": pv.revoke_sql("MANAGE", "SCHEMA", "sales.orders", SP)}
-    sql = FakeSql()
-    out = pio.revoke_items(sql, [item], catalog="main", schema="migration", door="cli", pid="p", operator="ann@x.com")
+    sql = HandbackSql()
+    sql.fail = ("UPDATE main.migration.migration_actions",)
+    if action == pv.ACTION_UNINSTALL:
+        item["set"] = pv.SET_CHANGE
+    out = pio.revoke_items(sql, [item], catalog="main", schema="migration", door="cli", pid="p",
+                           operator="ann@x.com", action=action)
     assert out[0]["outcome"] == "revoked"
     i = sql.calls.index(item["statement"])
-    assert "INSTALL_REVOKE" in sql.calls[i - 1] and "'STARTED'" in sql.calls[i - 1]
-    assert sql.calls[-2].startswith("UPDATE main.migration.ownership_ledger SET status = 'REVOKED'")
-    assert sql.calls[-1].startswith("UPDATE main.migration.migration_actions SET status = 'DONE'")
-    assert f"'RESTORE_OWNERSHIP|sales.orders|MANAGE:{SP}'" in sql.calls[-1]
+    assert "INSTALL_REVOKE" in sql.calls[0] and "'STARTED'" in sql.calls[0]
+    assert sql.calls[i - 1] == pv.manifest_states_sql("main", "migration")
+    assert sql.calls[-1].startswith("UPDATE main.migration.ownership_ledger SET status = 'REVOKED'")
+    assert not any("migration_actions" in s for s in sql.calls)
+    sql.status = pv.LEDGER_STATUS_REVOKED
+    assert not pio.handback_prepare({"records": pio.read_records(sql, "main", "migration")}, {})["revokes"]
+    assert sql.grants() == [item["statement"]]
+
+
+def test_effective_privilege_continuation_is_not_a_missing_grant():
+    w = _w()
+    w.grants = NS(get_effective=lambda **kw: NS(privilege_assignments=[], next_page_token="more"))
+    sql = FakeSql()
+    with pytest.raises(RuntimeError, match="incomplete"):
+        pio.prepare(w, sql, opts=_opts(), catalog="main", schema="migration", deployment=DEPLOY, door="cli")
+    assert all(s.startswith("SELECT") for s in sql.calls)
+
+
+def test_statement_evidence_requires_every_chunk_and_does_not_degrade_to_absence():
+    manifest = NS(total_row_count=2, total_chunk_count=2, truncated=False, schema=NS(columns=[NS(name="scope")]))
+    first = NS(data_array=[["sales.orders"]], next_chunk_index=1, chunk_index=0, row_offset=0)
+    last = NS(data_array=[["sales.returns"]], next_chunk_index=None, chunk_index=1, row_offset=1)
+    resp = NS(manifest=manifest, result=first, statement_id="offline")
+    api = NS(get_statement_result_chunk_n=lambda *a: last)
+    assert pio._statement_rows(api, resp) == [{"scope": "sales.orders"}, {"scope": "sales.returns"}]
+    for obj, attr, bad in [(manifest, "truncated", True), (manifest, "truncated", None),
+                           (manifest, "total_row_count", None), (manifest, "total_chunk_count", 1),
+                           (first, "next_chunk_index", None), (first, "next_chunk_index", 0),
+                           (last, "row_offset", 0), (last, "data_array", [[]])]:
+        old = getattr(obj, attr)
+        setattr(obj, attr, bad)
+        with pytest.raises(RuntimeError, match="incomplete"):
+            pio._try(lambda s: pio._statement_rows(api, resp), "SELECT scope")
+        setattr(obj, attr, old)
+
+
+def test_partial_scope_read_cannot_become_install_scope():
+    class Partial(HandbackSql):
+        def __call__(self, s):
+            rows = super().__call__(s)
+            if s == pv.stored_scopes_sql("main", "migration"):
+                rows[0]["scope_rows"] = "2"
+            return rows
+
+    sql = Partial()
+    with pytest.raises(RuntimeError, match="incomplete"):
+        pio.prepare(_w(), sql, opts=_opts(), catalog="main", schema="migration", deployment=DEPLOY, door="cli")
+    assert not sql.grants()
 
 
 def test_read_held_marks_owner_and_unknown():
@@ -293,7 +355,7 @@ class AuditSql(FakeSql):
     def __call__(self, s):
         if s == pv.install_audit_sql("main", "migration"):
             self.calls.append(s)
-            return self.audit
+            return [dict(r, scope_rows=len(self.audit)) for r in self.audit]
         return super().__call__(s)
 
 
@@ -324,11 +386,7 @@ def test_apply_stage_never_tries_a_line_the_person_cannot_grant():
 
 
 def test_handback_and_uninstall_prepare_fingerprint_their_plans():
-    rows = [{"ledger_key": "INSTALL|SCHEMA sales.orders|MANAGE|" + SP, "securable_type": "SCHEMA",
-             "securable_name": "sales.orders", "privilege": "MANAGE", "grantee": SP, "added": True,
-             "prior_held": False, "dry_run": False, "status": pv.LEDGER_STATUS_HANDBACK_READY}]
-    prep = {"records": {"ledger": rows, "audit": [], "states": {"sales.orders": {"CLEANED": 3}},
-                        "window_ends": {}}, "context": {"user": "ann@x.com"}}
+    prep = {"records": pio.read_records(HandbackSql(), "main", "migration"), "context": {"user": "ann@x.com"}}
     hb = pio.handback_prepare(prep, _opts())
     assert len(hb["revokes"]) == 1 and hb["plan_id"] == pio.handback_pid(hb["revokes"])
     un = pio.uninstall_prepare(prep)
@@ -338,11 +396,11 @@ def test_handback_and_uninstall_prepare_fingerprint_their_plans():
 
 
 def test_remove_scopes_marks_rows_and_skips_when_empty():
-    sql = FakeSql()
+    sql = HandbackSql(pv.LEDGER_STATUS_REVOKED)
     assert pio.remove_scopes(sql, catalog="main", schema="migration", scopes=[], operator="a") is None
     assert sql.calls == []
     pio.remove_scopes(sql, catalog="main", schema="migration", scopes=["sales.orders"], operator="a")
-    assert "migration_scope" in sql.calls[-1]
+    assert sql.calls[-1].startswith("UPDATE main.migration.migration_scope")
 
 
 def test_read_held_counts_privileges_held_through_a_group():

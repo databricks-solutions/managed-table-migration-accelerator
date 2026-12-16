@@ -5,12 +5,14 @@ import { RECOMMENDATION_ORDER } from './waveJourney.pure';
 describe('WAVE_JOURNEY', () => {
   it('reads as the agreed one-wave journey', () => {
     expect(journeyLine()).toBe(
-      'dry-run → [freeze] → [authorize] → convert → validate → [unfreeze] → [re-share] → [compat] → [optimize] → next wave',
+      'Check readiness → [Pause affected workloads] → [Grant missing permissions] → Review conversion → Verify results → [Restart and verify] → [Re-share] → [External readers] → [Review optimization] → Review remaining work',
     );
   });
 
-  it('has exactly one mutating step, and it is convert', () => {
-    expect(WAVE_JOURNEY.filter((s) => s.mutates).map((s) => s.id)).toEqual(['convert']);
+  it('highlights the conversion review without promising a launch or verified restart', () => {
+    expect(WAVE_JOURNEY.filter((s) => s.phase === 'convert' && s.id !== 'validate').map((s) => s.id)).toEqual(['convert']);
+    expect(WAVE_JOURNEY.find((s) => s.id === 'unfreeze')?.when).toContain('checkpoint');
+    expect(JSON.stringify([WAVE_JOURNEY, RECOMMENDATION_ORDER])).not.toMatch(/resume|already on after|never stay paused|only step that changes/i);
   });
 
   it('names a job for every step except the terminal next-wave marker', () => {

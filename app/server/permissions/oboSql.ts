@@ -6,6 +6,13 @@ export const OBO_SQL_TIMEOUT_MS = 45000;
 
 export type OboSql = (statement: string) => Promise<Record<string, unknown>[]>;
 
+/** Never downgrade a partial read to "unknown" and continue with a grant. */
+export class IncompleteSqlResult extends Error {
+  constructor() {
+    super('Incomplete or truncated installer SQL result. No permission decision can use these rows.');
+  }
+}
+
 /** The signed-in user's forwarded token, or null. Never the app's own credentials. */
 export function forwardedToken(req: Pick<Request, 'headers'>): string | null {
   const raw = req.headers['x-forwarded-access-token'];
@@ -47,6 +54,15 @@ export function oboSql(token: string, env: NodeJS.ProcessEnv = process.env): Obo
       OBO_SQL_TIMEOUT_MS,
       `statement timed out after ${OBO_SQL_TIMEOUT_MS}ms`,
     );
-    return rowObjects(requireSucceeded(outcome));
+    const { truncated, columns, rows } = requireSucceeded(outcome);
+    // The installer consumes only acknowledgement for its writes. A successful
+    // DDL/DML statement need not have a result manifest.
+    if (/^\s*(?:INSERT|UPDATE|MERGE|GRANT|REVOKE)\b/i.test(statement)) return [];
+    if (truncated !== false || columns.some((c) => !c.trim())
+      || new Set(columns.map((c) => c.toLowerCase())).size !== columns.length
+      || rows.some((r) => !columns.length || r.length !== columns.length)) {
+      throw new IncompleteSqlResult();
+    }
+    return rowObjects(outcome);
   };
 }

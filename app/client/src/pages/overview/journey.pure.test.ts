@@ -1,147 +1,38 @@
 import { describe, expect, it } from 'vitest';
 import { STEP_COPY } from '../../lib/sectionCopy';
-import { cardLayout, cardSpine, detailsSummary, isConvertStep, journeyNow, journeySteps, mutationBadge, stepPresentation, type CardBlock } from './journey.pure';
+import { cardLayout, cardSpine, detailsSummary, displayStage, isConvertStep, journeyNow, journeySteps, mutationBadge, stepPresentation, type CardBlock } from './journey.pure';
 import { hasReadinessVerdict } from './readinessVerdict.pure';
 
 const BASE = { discovered: 20, planned: 18, frozenOwed: 0, converted: 0, validated: 0 };
 
-function statuses(kind: string | null, extras: Partial<Omit<Parameters<typeof journeySteps>[0], 'kind'>> = {}) {
-  return journeySteps({ kind, ...BASE, ...extras }).map(
-    (s) => `${s.id}:${s.status}${s.sublabel ? `:${s.sublabel}` : ''}`,
-  );
-}
-
-describe('journeySteps', () => {
-  it('highlights converting — not freezing — when the conductor says convert', () => {
-    expect(statuses('convert')).toEqual([
-      'profiled:done:20 discovered',
-      'planned:done:18 planned',
-      'freezing:pending:optional',
-      'converting:active:0 converted',
-      'validated:pending:0 validated',
-      'finishing:pending',
-    ]);
+describe('displayStage', () => {
+  it('maps permission and restart without changing the job vocabulary', () => {
+    expect(displayStage('lease')).toBe('Prepare');
+    expect(displayStage('convert')).toBe('Convert');
+    expect(displayStage('resume')).toBeNull();
+    expect(displayStage('validate')).toBe('Verify');
+    expect(displayStage('unfreeze')).toBe('Finish');
+    expect(displayStage('done')).toBeNull();
+    expect(displayStage('unexpected')).toBeNull();
   });
 
-  it('highlights freezing only when the conductor says freeze, showing the owed count', () => {
-    expect(statuses('freeze', { frozenOwed: 3 })).toEqual([
-      'profiled:done:20 discovered',
-      'planned:done:18 planned',
-      'freezing:active:3 items to pause',
-      'converting:pending:0 converted',
-      'validated:pending:0 validated',
-      'finishing:pending',
-    ]);
-  });
-
-  // The owed count is freeze/stop ACTIONS (estate_open_pre_convert), not tables, so it never
-  // reads like a table count beside "132 discovered" / "121 planned".
-  it('names the owed freeze work as items to pause, singular for one', () => {
-    const sub = (owed: number | string) =>
-      journeySteps({ ...BASE, kind: 'freeze', frozenOwed: owed }).find((s) => s.id === 'freezing')?.sublabel;
-    expect(sub(1)).toBe('1 item to pause');
-    expect(sub('337')).toBe('337 items to pause');
-    expect(sub('0')).toBe('optional');
-  });
-
-  it('maps lease into the prep (freezing) bracket — same rail slot as freeze', () => {
-    expect(statuses('lease')).toEqual([
-      'profiled:done:20 discovered',
-      'planned:done:18 planned',
-      'freezing:active:optional',
-      'converting:pending:0 converted',
-      'validated:pending:0 validated',
-      'finishing:pending',
-    ]);
-  });
-
-  it('is a monotone funnel — Converting (cumulative) is never less than Validated', () => {
-    // estate_migrated_tables (cumulative) as `converted`, estate_validated_tables as `validated`.
-    // The old transient-bucket wiring produced Converting < Validated; the funnel forbids it.
-    const steps = journeySteps({ kind: 'validate', ...BASE, converted: 31, validated: 24 });
-    const conv = Number(steps.find((s) => s.id === 'converting')?.sublabel?.split(' ')[0]);
-    const val = Number(steps.find((s) => s.id === 'validated')?.sublabel?.split(' ')[0]);
-    expect(conv).toBeGreaterThanOrEqual(val);
-    expect(steps.find((s) => s.id === 'converting')?.sublabel).toBe('31 converted');
-    expect(steps.find((s) => s.id === 'validated')?.sublabel).toBe('24 validated');
-  });
-
-  it('treats resume as converting in flight', () => {
-    const steps = journeySteps({ kind: 'resume', ...BASE, converted: 3 });
-    expect(steps.find((s) => s.id === 'freezing')?.status).toBe('pending');
-    expect(steps.find((s) => s.id === 'converting')?.status).toBe('active');
-    expect(steps.find((s) => s.id === 'converting')?.sublabel).toBe('3 converted');
-  });
-
-  it('does not use converting==0 to pick freeze when kind is absent', () => {
-    const steps = journeySteps({ kind: null, ...BASE });
-    expect(steps.find((s) => s.id === 'freezing')?.status).toBe('pending');
-    expect(steps.find((s) => s.id === 'planned')?.status).toBe('active');
-  });
-
-  it('resolves a fully-migrated estate to validated (not converting) when kind is absent', () => {
-    // converted is CUMULATIVE now, so "everything migrated + some validated" must land on
-    // validated even though converted > 0 (which would otherwise short-circuit to converting).
-    const steps = journeySteps({ kind: null, ...BASE, converted: 18, validated: 18 });
-    expect(steps.find((s) => s.id === 'validated')?.status).toBe('active');
-    expect(steps.find((s) => s.id === 'converting')?.status).toBe('done');
-  });
-
-  it('falls back to freeze only when wave_state is AWAITING_ACTIONS and kind is absent', () => {
-    const steps = journeySteps({ kind: null, waveState: 'AWAITING_ACTIONS', ...BASE });
-    expect(steps.find((s) => s.id === 'freezing')?.status).toBe('active');
-    expect(steps.find((s) => s.id === 'converting')?.status).toBe('pending');
-  });
-
-  it('lets next_step_kind win when it disagrees with wave_state', () => {
-    const steps = journeySteps({ kind: 'convert', waveState: 'AWAITING_ACTIONS', ...BASE });
-    expect(steps.find((s) => s.id === 'converting')?.status).toBe('active');
-    expect(steps.find((s) => s.id === 'freezing')?.status).toBe('pending');
-  });
-
-  it('marks validate/done as the last phase', () => {
-    const done = journeySteps({ kind: 'done', ...BASE, converted: 18, validated: 18 });
-    expect(done.find((s) => s.id === 'converting')?.status).toBe('done');
-    expect(done.find((s) => s.id === 'validated')?.status).toBe('done');
-  });
-
-  it('puts every post-convert finish step on the sixth Finishing stage, naming the step', () => {
-    const cases: Array<[string, string]> = [
-      ['unfreeze', 'restart streams'],
-      ['reshare', 're-share'],
-      ['compat', 'external readers'],
-      ['optimize', 'optimize'],
-    ];
-    for (const [kind, sub] of cases) {
-      const steps = journeySteps({ kind, ...BASE, converted: 18, validated: 18 });
-      expect(steps.map((s) => s.id)).toEqual([
-        'profiled', 'planned', 'freezing', 'converting', 'validated', 'finishing',
-      ]);
-      expect(steps.find((s) => s.id === 'finishing')).toMatchObject({ status: 'active', sublabel: sub });
-      expect(steps.find((s) => s.id === 'validated')?.status).toBe('done');
-      expect(steps.find((s) => s.id === 'converting')?.status).toBe('done');
+  it('includes local discovery and planning labels, not job aliases or normalized guesses', () => {
+    expect(displayStage('profile')).toBe('Discover');
+    expect(displayStage('replan')).toBe('Prepare');
+    for (const value of ['profiler', 'lease_ownership', 'CONVERT', ' convert', 'constructor', '']) {
+      expect(displayStage(value), value).toBeNull();
     }
-  });
-
-  it('marks Finishing done only when the conductor says done', () => {
-    expect(journeySteps({ kind: 'done', ...BASE }).find((s) => s.id === 'finishing')?.status).toBe('done');
-    const v = journeySteps({ kind: 'validate', ...BASE }).find((s) => s.id === 'finishing');
-    expect(v?.status).toBe('pending');
-    expect(v?.sublabel).toBeUndefined();
   });
 });
 
 describe('stepPresentation', () => {
-  it('presents convert/resume with every convert fact LIVE', () => {
-    for (const kind of ['convert', 'resume']) {
-      const p = stepPresentation(kind);
-      expect(p.recommendedCompute).toBe('live');
-      expect(p.reversible).toBe('live');
-      expect(p.downtime).toBe('live');
-      expect(p.blastRadius).toBe('live');
-      expect(p.followUps).toBe('live');
-      expect(p.description).toMatch(/14 days/);
-    }
+  it('presents conversion facts for review only on convert, never legacy resume', () => {
+    expect(isConvertStep('convert')).toBe(true);
+    expect(stepPresentation('convert')).toMatchObject({
+      recommendedCompute: 'live', reversible: 'live', downtime: 'live', blastRadius: 'live', followUps: 'live',
+    });
+    expect(isConvertStep('resume')).toBe(false);
+    expect(cardLayout('resume').details).not.toContain('convertWaves');
   });
 
   it('presents prep convert facts as PREVIEW and reversible as N/A (read-only dry-run)', () => {
@@ -150,10 +41,8 @@ describe('stepPresentation', () => {
     expect(p.blastRadius).toBe('preview');
     expect(p.downtime).toBe('preview');
     expect(p.followUps).toBe('preview');
-    // A dry-run changes nothing — reversibility does not apply (never "Reversible: No").
     expect(p.reversible).toBe('na');
-    expect(p.description).toMatch(/checks every table/i);
-    expect(p.description).toMatch(/changes no tables/i);
+    expect(p.description).toBe(STEP_COPY.prep.description);
   });
 
   it('presents validate as fully read-only (no convert facts)', () => {
@@ -163,7 +52,7 @@ describe('stepPresentation', () => {
     expect(p.downtime).toBe('na');
     expect(p.blastRadius).toBe('na');
     expect(p.followUps).toBe('na');
-    expect(p.description).toMatch(/converted table/i);
+    expect(p.description).toBe(STEP_COPY.validate.description);
   });
 
   it('treats freeze/unfreeze as restore-only: reversible metadata, no compute/downtime/blast', () => {
@@ -179,13 +68,13 @@ describe('stepPresentation', () => {
     expect(stepPresentation('freeze').followUps).toBe('preview');
   });
 
-  it('treats Authorize as reversible-metadata prep: no compute/downtime/blast, no SET MANAGED', () => {
+  it('does not promise automatic reversal of a permissions change', () => {
     const p = stepPresentation('lease');
     expect(p.recommendedCompute).toBe('na');
     expect(p.downtime).toBe('na');
     expect(p.blastRadius).toBe('na');
-    expect(p.reversible).toBe('preview'); // recorded grants, revoked at cleanup
-    expect(p.description).toMatch(/Ownership never changes/);
+    expect(p.reversible).toBe('na');
+    expect(p.description).toBe(STEP_COPY.lease.description);
   });
 
   it('presents reshare/compat as post-convert follow-ups with no convert sizing', () => {
@@ -197,24 +86,25 @@ describe('stepPresentation', () => {
     }
   });
 
-  it('presents optimize as a reversible-metadata follow-up with no convert sizing', () => {
+  it('does not promise a reversible change for optimization', () => {
     const p = stepPresentation('optimize');
     expect(p.recommendedCompute).toBe('na');
     expect(p.downtime).toBe('na');
     expect(p.blastRadius).toBe('na');
-    expect(p.reversible).toBe('preview');
+    expect(p.reversible).toBe('na');
     expect(p.followUps).toBe('live');
-    expect(p.description).toMatch(/Predictive Optimization/);
+    expect(p.description).toBe(STEP_COPY.optimize.description);
   });
 
   it('defaults unknown/absent kinds to a read-only profile (never live convert facts)', () => {
-    for (const kind of [null, undefined, '', 'some_future_kind']) {
+    for (const kind of [null, undefined, '', 'some_future_kind', 'constructor', 'resume', 'done']) {
       const p = stepPresentation(kind);
       expect(p.recommendedCompute).toBe('na');
       expect(p.reversible).toBe('na');
       expect(p.downtime).toBe('na');
       expect(p.blastRadius).toBe('na');
       expect(p.followUps).toBe('na');
+      expect(p.description).not.toMatch(/migration complete|all planned tables|changes no data/i);
     }
   });
 
@@ -239,17 +129,22 @@ describe('mutationBadge', () => {
     }
   });
 
-  it('labels lease/freeze/unfreeze as reversible metadata — not "changes no tables"', () => {
-    for (const kind of ['lease', 'freeze', 'unfreeze', 'optimize', 'LEASE']) {
+  it('names changes to workloads, grants and finish settings without promising reversal', () => {
+    for (const kind of ['lease', 'freeze', 'unfreeze', 'optimize', 'LEASE', 'compat', 'reshare']) {
       const b = mutationBadge(kind, false);
       expect(b.tone).toBe('metadata');
-      expect(b.label).toBe('Reversible metadata change');
+      expect(b.label).not.toMatch(/reversible|no data/i);
     }
+    expect(mutationBadge('lease', false).label).toMatch(/permission/i);
+    expect(mutationBadge('freeze', false).label).toMatch(/workload/i);
   });
 
-  it('labels genuinely read-only kinds (and bootstrap cards) as "Changes no data"', () => {
-    for (const kind of ['prep', 'validate', 'actions', 'replan', null, undefined, '']) {
-      expect(mutationBadge(kind, false)).toEqual({ label: 'Changes no data', tone: 'readonly' });
+  it('distinguishes writing migration records from inspecting an unknown step', () => {
+    for (const kind of ['profile', 'prep', 'validate', 'replan']) {
+      expect(mutationBadge(kind, false).label).toMatch(/migration records/i);
+    }
+    for (const kind of ['actions', 'resume', null, undefined, '', 'new_kind']) {
+      expect(mutationBadge(kind, false)).toEqual({ label: 'Review only', tone: 'readonly' });
     }
   });
 });
@@ -270,9 +165,7 @@ describe('cardLayout', () => {
       ['maxDowntime', p.downtime === 'live'],
       ['recommendedCompute', p.recommendedCompute === 'live'],
       ['blastRadius', p.blastRadius === 'live'],
-      // Liquid-clustering step M4 (deliberate): a finish step acts on CONVERTED tables, so the
-      // "tables still to convert" count (0 there) is hidden instead of reading "Tables 0".
-      ['tables', kind !== 'prep' && !['unfreeze', 'reshare', 'compat', 'optimize'].includes(kind ?? '')],
+      ['tables', ['convert', 'freeze', 'lease'].includes(kind ?? '')],
       ['prepWaves', kind === 'prep'],
       ['convertWaves', isConvertStep(kind)],
       ['upcomingConvert', [p.recommendedCompute, p.downtime, p.blastRadius].includes('preview')],
@@ -307,7 +200,7 @@ describe('cardLayout', () => {
     });
     expect(cardLayout('prep').face).toEqual(['spine', 'scope', 'prepWaves']);
     expect(cardLayout('freeze').face).toEqual(['verdict', 'scope', 'tables', 'reversible']);
-    expect(cardLayout('done').face).toEqual(['scope', 'tables']);
+    expect(cardLayout('done').face).toEqual(['scope']);
     expect(cardLayout('prep').details).toContain('upcomingConvert');
   });
 
@@ -326,8 +219,8 @@ describe('cardLayout', () => {
 
 describe('journeyNow', () => {
   it('names the highlighted stage and its place, for the closed journey row', () => {
-    expect(journeyNow(journeySteps({ ...BASE, kind: 'convert' }))).toBe('Now at: Converting · 4 of 6');
-    expect(journeyNow(journeySteps({ ...BASE, kind: 'prep' }))).toBe('Now at: Planned · 2 of 6');
+    expect(journeyNow(journeySteps({ ...BASE, kind: 'convert' }))).toBe('Now at: Convert · 3 of 5');
+    expect(journeyNow(journeySteps({ ...BASE, kind: 'prep' }))).toBe('Now at: Prepare · 2 of 5');
   });
 
   it('says nothing rather than guess when no stage is highlighted', () => {
@@ -336,82 +229,34 @@ describe('journeyNow', () => {
   });
 });
 
-describe('cardSpine', () => {
-  const KINDS: (string | null)[] = [...Object.keys(STEP_COPY), null, 'something_new'];
+describe('one group rail', () => {
   const ACTIVE: Record<string, string> = {
-    prep: 'prep',
-    freeze: 'freeze',
-    lease: 'freeze',
-    convert: 'convert',
-    resume: 'convert',
-    validate: 'validate',
-    unfreeze: 'cleanup',
-    reshare: 'cleanup',
-    compat: 'cleanup',
-    optimize: 'cleanup',
+    prep: 'Prepare', freeze: 'Prepare', lease: 'Prepare',
+    convert: 'Convert', validate: 'Verify',
+    unfreeze: 'Finish', reshare: 'Finish', compat: 'Finish', optimize: 'Finish',
   };
-  const NO_BAR = ['done', 'replan', 'blocked', 'actions'];
-
-  const show = (kind: string) => cardSpine(kind)?.map((s) => `${s.id}:${s.status}${s.sublabel ? `:${s.sublabel}` : ''}`);
+  const NO_BAR = ['done', 'resume', 'replan', 'blocked', 'actions'];
 
   it('maps every step kind to a bar or explicitly to none', () => {
-    for (const kind of Object.keys(STEP_COPY)) {
-      expect(kind in ACTIVE || NO_BAR.includes(kind), kind).toBe(true);
-    }
+    expect(Object.keys(STEP_COPY).sort()).toEqual([...Object.keys(ACTIVE), ...NO_BAR].sort());
   });
 
-  it.each(Object.entries(ACTIVE))('marks exactly one step active for %s: %s', (kind, active) => {
+  it.each(Object.entries(ACTIVE))('names %s within %s without claiming earlier jobs ran', (kind, active) => {
+    expect(displayStage(kind)).toBe(active);
     const steps = cardSpine(kind)!;
-    expect(steps.map((s) => s.id)).toEqual(['prep', 'freeze', 'convert', 'validate', 'cleanup']);
-    expect(steps.filter((s) => s.status === 'active').map((s) => s.id)).toEqual([active]);
+    expect(steps.map((s) => s.label)).toEqual(['Discover', 'Prepare', 'Convert', 'Verify', 'Finish']);
+    expect(steps.filter((s) => s.status === 'active')).toMatchObject([
+      { label: active, sublabel: STEP_COPY[kind].title },
+    ]);
+    expect(steps.some((s) => s.status === 'done')).toBe(false);
+    expect(journeySteps({ ...BASE, kind, frozenOwed: 337, waveState: 'DONE' })).toEqual(steps);
   });
 
-  it.each(NO_BAR)('draws no bar for %s, so it can never mislead', (kind) => {
+  it.each([...NO_BAR, 'profile', 'CONVERT', 'something_new', null, undefined])('does not infer a group stage for %s', (kind) => {
     expect(cardSpine(kind)).toBeNull();
-  });
-
-  it('draws no bar for a missing or unknown kind', () => {
-    expect(cardSpine(null)).toBeNull();
-    expect(cardSpine('something_new')).toBeNull();
-    for (const kind of KINDS) expect(cardSpine(kind) === null, String(kind)).toBe(!(String(kind) in ACTIVE));
-  });
-
-  it('produces exactly the freeze card\'s bar on a freeze step', () => {
-    expect(cardSpine('freeze')).toEqual([
-      { id: 'prep', label: 'Prep', status: 'done' },
-      { id: 'freeze', label: 'Freeze', sublabel: 'you are here', status: 'active' },
-      { id: 'convert', label: 'Convert', status: 'pending' },
-      { id: 'validate', label: 'Validate', status: 'pending' },
-      { id: 'cleanup', label: 'Cleanup', status: 'pending' },
-    ]);
-  });
-
-  it('marks the freeze optional, never done, when the step is not the freeze', () => {
-    expect(show('convert')).toEqual([
-      'prep:done',
-      'freeze:pending:optional',
-      'convert:active:you are here',
-      'validate:pending',
-      'cleanup:pending',
-    ]);
-    expect(show('prep')).toEqual([
-      'prep:active:you are here',
-      'freeze:pending:optional',
-      'convert:pending',
-      'validate:pending',
-      'cleanup:pending',
-    ]);
-    expect(show('optimize')).toEqual([
-      'prep:done',
-      'freeze:pending:optional',
-      'convert:done',
-      'validate:done',
-      'cleanup:active:you are here',
-    ]);
-  });
-
-  it('reads the kind case-insensitively, like the rest of the card', () => {
-    expect(cardSpine('CONVERT')).toEqual(cardSpine('convert'));
+    for (const waveState of ['AWAITING_ACTIONS', 'DONE', 'IN_PROGRESS']) {
+      expect(journeySteps({ ...BASE, kind, waveState, converted: 18, validated: 18 })).toEqual([]);
+    }
   });
 });
 
@@ -422,6 +267,6 @@ describe('cardLayout on finish steps', () => {
       expect(cardLayout(kind).face, kind).not.toContain('tables');
     }
     expect(cardLayout('convert').face).toContain('tables');
-    expect(cardLayout('validate').face).toContain('tables');
+    expect(cardLayout('validate').face).not.toContain('tables');
   });
 });

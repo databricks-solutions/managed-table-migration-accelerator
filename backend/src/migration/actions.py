@@ -34,6 +34,7 @@ from . import concurrency as _cc
 from . import eligibility as _elig
 from . import optimization as _opt
 from . import path_access as _pa
+from . import streaming as _st
 
 # --------------------------------------------------------------------------- #
 # Vocabulary
@@ -297,13 +298,125 @@ def select_wave_freeze_actions(
     }
     out: list[dict] = []
     for r in action_rows or []:
-        scope = (r.get("scope") or SCOPE_TABLE).strip().upper()
+        scope = r.get("scope")
         if scope == SCOPE_SCHEMA:
-            if (r.get("catalog"), r.get("schema")) in schemas:
+            if (r.get("action_kind") == KIND_FREEZE_COMPACTION and r.get("full_name") is None
+                    and r.get("target_id") is None and r.get("target_kind") in (None, TARGET_NONE)
+                    and (r.get("catalog"), r.get("schema")) in schemas):
                 out.append(r)
-        elif r.get("full_name") in names:
+        elif scope == SCOPE_TABLE and r.get("full_name") in names:
             out.append(r)
     return out
+
+
+def verified_local_restore(row: dict, workspace_id, *, conversion_end=None, group=None) -> Optional[dict]:
+    """Return the original workload only for an attributable, verified forward restore.
+
+    A local lookup cannot establish the origin of a job ID. Require both the
+    physical key and the persisted workspace decision before consulting that API.
+    """
+    import json
+    from datetime import timezone
+    from . import executor as ex, resource_claims as rc, workload_platform as platform
+    from .actor_origin import local_decision
+
+    def utc(value):
+        if value.utcoffset() is None:
+            raise ValueError("Ambiguous workload restore timestamp")
+        return value.astimezone(timezone.utc)
+
+    try:
+        if (row["status"] != ex.LEDGER_UNFROZEN or row.get("target_kind") not in (TARGET_JOB, TARGET_PIPELINE)
+                or rc.resource_key(row, workspace_id) != row["resource_key"]):
+            return None
+        if group is None:
+            group = [row]
+        if row not in group or not ex.valid_coverage_ledger(group):
+            return None
+        ex._validate_ledger_group(group)
+        evidence = json.loads(row["evidence"])
+        origin = evidence["origin"]
+        started = utc(row["restore_started_at"])
+        if (evidence["workspace_id"] != str(workspace_id) or evidence["ledger_key"] != row["ledger_key"]
+                or not local_decision(origin, workspace_id)
+                or evidence["restore"]["policy"] != ex.POLICY_PREFER_PO
+                or evidence["restore_started_at"] != started.isoformat()
+                or not utc(row["verified_at"]) <= started <= utc(row["restore_verified_at"])
+                or (conversion_end is not None and not utc(row["verified_at"]) <= utc(conversion_end) < started)):
+            return None
+        original = json.loads(row["original_json"])
+        platform._checked(group, original)
+        if all(row.get(k) == original[k] for k in ("prior_run_id", "prior_pause_status", "trigger_type")):
+            return original
+    except (AttributeError, KeyError, TypeError, ValueError, RecursionError, OverflowError):
+        pass
+    return None
+
+
+def local_retirement_ledger(rows, workspace_id) -> dict[str, dict]:
+    """Index unambiguous local maintenance restores by the advisory's exact action key."""
+    from . import executor as ex
+
+    selected = [r for r in rows if r.get("op_kind") == ex.OP_PAUSE_JOB]
+    if not ex.valid_coverage_ledger(selected):
+        return {}
+    return {action_key(KIND_RETIRE_MAINTENANCE_JOB, r["full_name"], r["target_id"]): r
+            for r in selected if r.get("prior_pause_status") == ex.PAUSE_UNPAUSED
+            and verified_local_restore(r, workspace_id) is not None}
+
+
+def _stream_stop_unit(stream):
+    """Require the same namespace and ID evidence as coverage. 03c still checks locality."""
+    from . import coverage, executor as ex, writers
+
+    if (not coverage._valid_source(stream, "stream")
+            or writers.canonical_workspace_id(stream.get("actor_workspace_id")) is None):
+        return None
+    return ex.required_stream_stop_unit(stream)
+
+
+def stream_resource_key(stream):
+    """Physical identity for matching a verified restore, never a bare lineage id."""
+    from . import executor as ex, resource_claims
+
+    unit = _stream_stop_unit(stream)
+    if not unit:
+        return None
+    kind = TARGET_PIPELINE if unit["op_kind"] == ex.OP_STOP_PIPELINE else TARGET_JOB
+    return resource_claims.resource_key(dict(unit, scope=SCOPE_TABLE, target_kind=kind),
+                                       stream["actor_workspace_id"])
+
+
+def stream_restart_obligations(table, streams, ledger):
+    """Pair each discovered stream with its exact restore; never omit an unresolved stop.
+
+    None as the result means inventory unknown. A None paired with a specific
+    stream means the relationship is known but the restore cannot be proved.
+    """
+    from . import executor as ex, producer_evidence as pe, streaming as st
+
+    name = table["full_name"]
+    if (not name or any(r.get("full_name") != name for r in streams)
+            or not pe.details_match(table, "stream", streams)
+            or table.get("has_streaming_writer") is not st.has_streaming_writer(streams)):
+        return None
+    active = [r for r in ledger if r.get("op_kind") in (ex.OP_STOP_STREAM_JOB, ex.OP_STOP_PIPELINE)
+              and r.get("status") not in (ex.LEDGER_PLANNED, ex.LEDGER_ROLLED_BACK)]
+    if any(r.get("full_name") != name for r in active) or not ex.valid_coverage_ledger(active):
+        return None
+    by_target = {(r["op_kind"], r["target_id"]): r for r in active}
+    pairs = []
+    for stream in streams:
+        unit = _stream_stop_unit(stream)
+        restore = by_target.get((unit["op_kind"], unit["target_id"])) if unit else None
+        if restore and (not restore.get("resource_key")
+                        or not ex._resource_matches(restore, stream["actor_workspace_id"])):
+            restore = None
+        pairs.append((stream, restore))
+    matched = {r["ledger_key"] for _, r in pairs if r}
+    if any(r["ledger_key"] not in matched for r in active):
+        return None
+    return pairs
 
 
 # --------------------------------------------------------------------------- #
@@ -707,38 +820,55 @@ def _target_kind_for_actor(actor_kind: Optional[str]) -> str:
 
 
 def _restart_actions(row, streaming_rows, common) -> list[dict]:
-    """STOP_STREAM (pre-convert) + RESTART_STREAM (post-convert) pair per relationship.
+    """Bracket each attributed stream and keep a mandatory manual bracket for the rest."""
+    from . import executor as ex
 
-    Streaming brackets the conversion: stop the writer/reader during SET MANAGED (no
-    concurrent writes into a moving location) and restart it afterwards from its own
-    checkpoint. Unattributed relationships (no job/pipeline id) still emit the pair but
-    stay MANUAL (target NONE, low confidence) — surfaced, never auto-operated.
-    """
-    out: list[dict] = []
+    targets, manual = [], []
     for s in streaming_rows or []:
-        jid = s.get("job_or_pipeline_id")
-        stype = (s.get("type") or "").strip().upper()
-        target_kind = TARGET_PIPELINE if stype == "DLT" else (TARGET_JOB if jid else TARGET_NONE)
-        conf = s.get("confidence") or (CONF_HIGH if jid else CONF_LOW)
-        role = s.get("role") or ""
-        note = None
-        if not jid:
-            note = ("Streaming proven by history but lineage could not attribute a job/"
-                    "pipeline — identify the streaming client manually before stop/restart.")
+        unit = _stream_stop_unit({"full_name": common["full_name"], **s})
+        if unit:
+            targets.append((s, unit))
+        else:
+            manual.append(s)
+    # A lineage ID is not an operation target. All manual rows share the null-target
+    # key, so don't let deduplication pick one client's owner or hide a same-ID job.
+    if manual:
+        targets.append((manual[0] if len(manual) == 1 else {}, None))
+
+    out: list[dict] = []
+    for s, unit in targets:
+        if unit:
+            jid = unit["target_id"]
+            target_kind = TARGET_PIPELINE if unit["op_kind"] == ex.OP_STOP_PIPELINE else TARGET_JOB
+            client = f"{s['type']} {s['role']} client"
+            target = f"{target_kind.lower()} id={jid} in workspace {s['actor_workspace_id']}"
+            stop = f"Stop {target} before conversion."
+            restart = f"Restart {target} with the same configuration and checkpoint."
+            if target_kind == TARGET_PIPELINE:
+                restart += " Use full_refresh=False."
+            else:
+                stop += " Pause launch triggers and cancel all active runs."
+            note = None
+        else:
+            jid, target_kind = None, TARGET_NONE
+            client = "unverified streaming clients"
+            note = ("MANUAL: For each unverified stream in streaming_plan, confirm the client "
+                    "and workspace with its owner.")
+            stop = f"{note} Stop it before conversion and preserve its checkpoint."
+            restart = (f"{note} Restart it with the same configuration and existing checkpoint "
+                       "after conversion and after any rollback.")
+        conf = s.get("confidence") or (CONF_HIGH if unit else CONF_LOW)
         out.append(build_action_row(
             action_kind=KIND_STOP_STREAM,
             scope=SCOPE_TABLE,
             phase=PHASE_PRE_CONVERT,
-            title=f"Stop {stype or 'streaming'} {role} client touching {common['full_name']}",
+            title=f"Stop {client} touching {common['full_name']}",
             target_kind=target_kind,
             target_id=jid,
             blocking=False,
             detail=("Gracefully stop the stream for the conversion window (checkpoint preserved); "
                     "no concurrent writes while SET MANAGED moves the location."),
-            remediation_api=(
-                f"Stop {target_kind.lower()} id={jid} (pause schedule, cancel active run / stop pipeline)"
-                if jid else "Identify and stop the streaming client (no attributed id)."
-            ),
+            remediation_api=stop,
             owner=s.get("owner"),
             confidence=conf,
             notes=note,
@@ -748,16 +878,13 @@ def _restart_actions(row, streaming_rows, common) -> list[dict]:
             action_kind=KIND_RESTART_STREAM,
             scope=SCOPE_TABLE,
             phase=PHASE_POST_CONVERT,
-            title=f"Restart {stype or 'streaming'} {role} client touching {common['full_name']}",
+            title=f"Restart {client} touching {common['full_name']}",
             target_kind=target_kind,
             target_id=jid,
             blocking=False,
             detail=("Start a new stream with the same configuration so it resumes from its "
                     "checkpoint and stops pointing at the old location (repeat after any rollback)."),
-            remediation_api=(
-                f"Restart {target_kind.lower()} id={jid} (start with same config / full_refresh=False)"
-                if jid else "Identify and restart the streaming client (no attributed id)."
-            ),
+            remediation_api=restart,
             owner=s.get("owner"),
             confidence=conf,
             notes=note,
@@ -785,6 +912,10 @@ def _writer_stop_actions(row, writer_rows, common) -> list[dict]:
     for w in writer_rows or []:
         wc = (w.get("writer_class") or "").strip().upper()
         jid = w.get("entity_id")
+        if _st.is_dlt_entity(w.get("entity_type")):
+            # A pipeline WRITE also appears in streaming_plan. Both gates
+            # require its STOP_PIPELINE; this is never a second Jobs target.
+            continue
         if wc not in _STOPPABLE_WRITER_CLASSES or not jid:
             continue
         jid = str(jid)
@@ -1304,7 +1435,7 @@ def actions_from_manifest_row(
     """Generate every action row implied by one manifest row's signals (pure).
 
     All signals already live on the manifest / its detail tables:
-      - streaming_rows      -> RESTART_STREAM (one per relationship; unattributed still emits)
+      - streaming_rows      -> RESTART_STREAM (attributed targets plus a shared manual reminder)
       - is_delta_shared     -> RESHARE_D2D
       - needs_compatibility_mode + compat_mode_sql -> ENABLE_COMPAT
       - has_path_based_access -> FIX_PATH_ACCESS (blocking)
@@ -1446,10 +1577,56 @@ def obsolete_keys(existing_open_keys: Iterable[str], generated_keys: Iterable[st
                    if k and k not in gen and not _pv.is_handback_action_key(k)})
 
 
+def protected_bracket_keys(ledger_rows: Iterable[dict]) -> set[str]:
+    """Both logical action keys for each possible real effect, including schema PO.
+
+    This is not coverage proof. Even a legacy null dry-run bit requires inspection.
+    A malformed identity must abort retirement, not look like an empty ledger.
+    """
+    from . import executor as ex
+
+    keys = set()
+    for row in ledger_rows:
+        if row.get("status") not in ex._RESTORE_OBLIGATIONS or row.get("dry_run") is True:
+            continue
+        post = ex.paired_action_key(row)
+        schema_op = row.get("op_kind") == ex.OP_DISABLE_PO
+        if (not post or not row.get("catalog") or not row.get("schema")
+                or (schema_op and (row.get("scope") != SCOPE_SCHEMA or row.get("target_id") is not None))
+                or (not schema_op and (row.get("scope") != SCOPE_TABLE or not row.get("full_name")
+                                       or not row.get("target_id")))):
+            raise ValueError("Unresolved workload obligation; preserve the action queue")
+        kind, ref_target = post.split("|", 1)
+        pre = f"{_FREEZE_BRACKET_PARTNER[kind]}|{ref_target}"
+        if row.get("action_key") not in (None, pre):
+            raise ValueError("Inconsistent ledger/action identity; preserve the action queue")
+        keys.update((pre, post))
+    return keys
+
+
+def regeneration_obsolete_keys(open_actions, complete, schemas, manifest_rows, generated_keys,
+                               open_brackets, protected_keys):
+    """Apply producer completeness and exact restore protection to both retirement paths."""
+    from . import producer_evidence as pe
+
+    states = {r["full_name"]: r["state"] for r in manifest_rows if r["full_name"] in complete}
+    # The older target-id-only filter cannot distinguish sibling tables, roles or null PO ids.
+    candidates = pe.retirable_keys(open_actions, complete, schemas, (), (), manifest_rows)
+    stale = set(obsolete_keys(candidates, generated_keys))
+    stale.update(bracket_keys_to_obsolete(states, open_brackets))
+    # A skipped stop, or a missing relationship on a later scan, is never proof of restart.
+    stale.difference_update(a["action_key"] for a in open_actions
+                            if a["action_kind"] == KIND_RESTART_STREAM
+                            and states.get(a["full_name"]) in MIGRATED_STATES)
+    return sorted(stale - protected_keys)
+
+
 def bracket_keys_to_obsolete(
     state_by_full_name: dict,
     open_bracket_actions: Iterable[dict],
-    frozen_target_ids: Iterable,
+    frozen_target_ids: Iterable = (),
+    *,
+    protected_keys: Iterable[str] = (),
 ) -> list[str]:
     """Freeze/stop bracket ``action_key``s to flip to OBSOLETE because their table has
     migrated and the bracket was never executed — pure, no Spark.
@@ -1461,15 +1638,12 @@ def bracket_keys_to_obsolete(
     * a PRE_CONVERT pause is meaningless after ``SET MANAGED``, and
     * a never-executed POST_CONVERT resume has nothing to restore.
 
-    Both halves are closed (via ``_FREEZE_BRACKET_PARTNER``) so the wave can reach DONE. This
-    is the ledger-aware complement to the generator's PRE-suppression: it also retires the
-    *skipped* POST half that a signal-only generator would otherwise keep re-emitting.
+    A stream restart is mandatory even if its stop was skipped. It is never retired here.
 
     Guards that preserve real work (no regression):
 
-    * A bracket that was **frozen for real** — its ``target_id`` is in ``frozen_target_ids``
-      (derived from FROZEN, non-dry-run ``freeze_ledger`` rows) — is LEFT OPEN, because its
-      POST_CONVERT restore is genuine work owned by ``05b_unfreeze``.
+    * ``protected_keys`` preserves pending, failed and legacy effects as well as verified
+      freezes. ``frozen_target_ids`` is retained for older callers.
     * **SCHEMA-scoped** brackets (schema-wide Predictive Optimization) are never closed here —
       one table's state cannot prove the whole schema is migrated. The state-aware generator
       plus the regeneration/obsolete path handle those.
@@ -1494,18 +1668,20 @@ def bracket_keys_to_obsolete(
         if tid is not None and str(tid) in frozen:
             continue  # genuinely frozen -> 05b_unfreeze owns the restore
         key = a.get("action_key")
-        if key:
+        if key and kind != KIND_RESTART_STREAM:
             out.add(key)
         partner = _FREEZE_BRACKET_PARTNER.get(kind)
-        if partner:
+        if partner and partner != KIND_RESTART_STREAM:
             out.add(action_key(partner, fn or "", tid))
-    return sorted(out)
+    return sorted(out.difference(protected_keys))
 
 
 def deleted_job_bracket_keys(
     open_bracket_actions: Iterable[dict],
     deleted_ids: Iterable,
     frozen_target_ids: Iterable = (),
+    *,
+    protected_keys: Iterable[str] = (),
 ) -> list[str]:
     """Freeze/stop bracket ``action_key``s to close because their target JOB is proven deleted —
     pure, no Spark.
@@ -1542,7 +1718,7 @@ def deleted_job_bracket_keys(
         partner = _FREEZE_BRACKET_PARTNER.get(kind)
         if partner:
             out.add(action_key(partner, fn, tid))
-    return sorted(out)
+    return sorted(out.difference(protected_keys))
 
 
 # --------------------------------------------------------------------------- #
@@ -1931,13 +2107,21 @@ def set_action_progress(
         sets.append(f"resolution = {_lit(resolution)}")
     if evidence is not None:
         sets.append(f"evidence = {_lit(evidence)}")
+    # Only an explicit executor transition starts a new bracket cycle. A
+    # generator MERGE must never reopen an operator's completed action.
+    starting_bracket = status == STATUS_IN_PROGRESS and all(
+        k.partition("|")[0] in _FREEZE_BRACKET_KINDS for k in keys)
     if completed_by is not None:
         sets.append(f"completed_by = {_lit(completed_by)}")
+    elif starting_bracket:
+        sets.append("completed_by = NULL")
     if completed_at is not None:
         ca = completed_at.strftime("%Y-%m-%d %H:%M:%S")
         sets.append(f"completed_at = TIMESTAMP '{ca}'")
     elif status == STATUS_DONE:
         sets.append(f"completed_at = TIMESTAMP '{ts_lit}'")
+    elif starting_bracket:
+        sets.append("completed_at = NULL")
 
     update_sql = f"""
         UPDATE {fqn}
@@ -2095,10 +2279,9 @@ def set_path_fix_status(
 
 def read_open_bracket_actions(
     spark, manifest_catalog: str, manifest_schema: str,
-    *, where_predicate: Optional[str] = None,
+    *, where_predicate: Optional[str] = None, expected_actions: Optional[Iterable[dict]] = None,
 ) -> list[dict]:
-    """Full OPEN/IN_PROGRESS freeze/stop bracket action rows (dicts). Thin edge feeding
-    :func:`bracket_keys_to_obsolete` so a migrated table's skipped bracket can be retired."""
+    """Read open brackets. During regeneration both queue reads must agree before writing."""
     fqn = actions_fqn(manifest_catalog, manifest_schema)
     kinds = ", ".join("'" + k + "'" for k in sorted(_FREEZE_BRACKET_KINDS))
     pred = f" AND ({where_predicate})" if where_predicate else ""
@@ -2107,4 +2290,9 @@ def read_open_bracket_actions(
         f"WHERE status IN ('{STATUS_OPEN}', '{STATUS_IN_PROGRESS}') "
         f"AND action_kind IN ({kinds}){pred}"
     ).collect()
-    return [r.asDict() for r in rows]
+    brackets = [r.asDict() for r in rows]
+    if expected_actions is not None:
+        expected = sorted(a["action_key"] for a in expected_actions if a["action_kind"] in _FREEZE_BRACKET_KINDS)
+        if sorted(a["action_key"] for a in brackets) != expected:
+            raise ValueError("Open bracket actions changed during refresh; preserve the queue")
+    return brackets

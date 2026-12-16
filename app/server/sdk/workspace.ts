@@ -12,8 +12,9 @@
  */
 import { getExecutionContext, getWarehouseId } from '@databricks/appkit';
 import { createTaggedWorkspaceClient } from '../telemetry/client.js';
+import { receiptPin } from './runIterations.js';
 import type { JobParam } from '../jobs/run-variant.js';
-import type { AclEntry, JobInfo, RunInfo, StatementOutcome, StatementRequest, WorkspaceApi } from './types.js';
+import type { AclEntry, JobInfo, JobTaskInfo, ReceiptRun, RunInfo, StatementOutcome, StatementRequest, WorkspaceApi } from './types.js';
 
 export type RawClient = ReturnType<typeof createTaggedWorkspaceClient>;
 
@@ -62,11 +63,57 @@ async function* mapRuns(runs: AsyncIterable<RawRun>): AsyncIterable<RunInfo> {
   for await (const run of runs) yield toRunInfo(run);
 }
 
-type RawStatement = {
-  status?: { state?: string; error?: { message?: string; errorCode?: string } };
-  manifest?: { schema?: { columns?: { name?: string; position?: number }[] } };
-  result?: { dataArray?: unknown[][] };
-};
+/** Dynamic task values, not the template, attempt_number, or an inferred default repair. */
+function receiptRun(run: Awaited<ReturnType<RawClient['jobs']['getRun']>>): ReceiptRun {
+  return {
+    ...toRunInfo(run),
+    job_id: toNumber(run.jobId, 'job_id'),
+    job_run_id: toNumber(run.jobRunId, 'job_run_id'),
+    partial: !!(run.hasMore || run.nextPageToken),
+    repairs: run.repairHistory?.map((r) => ({ type: r.type, task_run_ids: r.taskRunIds?.map(String) })),
+    tasks: run.tasks?.map((task) => {
+      const resolved = task.resolvedValues?.resolved;
+      const p = resolved?.$case === 'notebookTask' ? resolved.notebookTask.baseParameters : undefined;
+      const child = task.task?.$case === 'forEachTask' ? task.task.forEachTask.task : undefined;
+      return {
+        task_key: task.taskKey,
+        task_run_id: task.runId?.toString(),
+        kind: task.task?.$case,
+        worker_task: p?.worker_task,
+        worker_key: child?.task?.$case === 'notebookTask' ? child.taskKey : undefined,
+        depends_on: task.dependsOn?.map((d) => d.outcome === undefined ? d.taskKey : undefined),
+        run_if: task.runIf,
+        result_state: task.state?.resultState,
+        receipt: p && receiptPin(p),
+      };
+    }),
+  };
+}
+
+type RawStatement = Awaited<ReturnType<RawClient['statementExecution']['executeStatement']>>;
+
+/** Both the result and the manifest chunk can carry independent continuation markers. */
+function singleChunk(chunk: NonNullable<RawStatement['result']>, rows: bigint): boolean {
+  return !!chunk && typeof chunk === 'object' && !Array.isArray(chunk)
+    && chunk.nextChunkIndex === undefined && chunk.nextChunkInternalLink === undefined
+    && (chunk.chunkIndex === undefined || chunk.chunkIndex === 0)
+    && (chunk.rowOffset === undefined || chunk.rowOffset === 0n)
+    && (chunk.rowCount === undefined || chunk.rowCount === rows);
+}
+
+/** We consume only the inline JSON array, never a follow-up chunk or external link. */
+function completeInline({ manifest, result }: RawStatement, rows: number): boolean {
+  const count = BigInt(rows);
+  if (manifest?.truncated !== false || manifest.totalRowCount !== count) return false;
+  if (manifest.format !== undefined && manifest.format !== 'JSON_ARRAY') return false;
+  const { totalChunkCount, chunks } = manifest;
+  if (totalChunkCount !== 1 && !(totalChunkCount === 0 && rows === 0)) return false;
+  if (chunks !== undefined && (!Array.isArray(chunks) || chunks.length !== totalChunkCount
+    || (totalChunkCount === 1 && !singleChunk(chunks[0], count)))) return false;
+  if (result === undefined) return totalChunkCount === 0;
+  return singleChunk(result, count) && result.attachment === undefined
+    && (result.externalLinks === undefined || (Array.isArray(result.externalLinks) && result.externalLinks.length === 0));
+}
 
 /** A JSON_ARRAY cell as the string (or null) the API sends; anything else is stringified. */
 function cellOf(v: unknown): string | null {
@@ -78,36 +125,42 @@ function cellOf(v: unknown): string | null {
 
 /** Column names in position order (a column with no name keeps its slot as ''). */
 export function toStatementOutcome(resp: RawStatement): StatementOutcome {
-  const cols = resp.manifest?.schema?.columns ?? [];
+  const schema = resp.manifest?.schema;
+  const cols = Array.isArray(schema?.columns) ? schema.columns : [];
+  const data = resp.result?.dataArray;
   const columns: string[] = [];
+  let malformed = schema?.columnCount !== undefined && schema.columnCount !== cols.length;
   cols.forEach((c, i) => {
-    columns[c.position ?? i] = c.name ?? '';
+    const position = c?.position ?? i;
+    if (!c || !Number.isInteger(position) || position < 0 || position >= cols.length || position in columns) {
+      malformed = true;
+      return;
+    }
+    columns[position] = c.name ?? '';
   });
+  const rows = Array.isArray(data) ? data.map((row) => {
+    if (!Array.isArray(row) || row.length !== cols.length || !cols.length) malformed = true;
+    return Array.isArray(row) ? row.map(cellOf) : [];
+  }) : [];
+  if (data !== undefined && !Array.isArray(data)) malformed = true;
+  const state = resp.status?.state ?? null;
   return {
-    state: resp.status?.state ?? null,
+    state,
     errorCode: resp.status?.error?.errorCode ?? null,
     errorMessage: resp.status?.error?.message ?? null,
     columns: Array.from(columns, (c) => c ?? ''),
-    rows: (resp.result?.dataArray ?? []).map((row) => row.map(cellOf)),
+    rows,
+    ...(state === 'SUCCEEDED' && { truncated: malformed || !completeInline(resp, rows.length) }),
   };
 }
 
-type RawRunAsIdentity =
-  | { $case: 'userName'; userName: string }
-  | { $case: 'servicePrincipalName'; servicePrincipalName: string }
-  | { $case: 'groupName'; groupName: string };
-
-type RawJob = {
-  runAsUserName?: string;
-  creatorUserName?: string;
-  settings?: {
-    runAs?: { identity?: RawRunAsIdentity };
-    tasks?: { task?: { $case: string; notebookTask?: { notebookPath?: string } } }[];
-  };
-};
+type RawJob = Awaited<ReturnType<RawClient['jobs']['getJob']>>;
+type RawSettings = NonNullable<RawJob['settings']>;
+type RawTask = NonNullable<RawSettings['tasks']>[number];
+type RawRunAsIdentity = NonNullable<RawSettings['runAs']>['identity'];
 
 /** The job's run_as identity in the REST field names the app reads (identityFromRunAs). */
-function runAsOf(identity: RawRunAsIdentity | undefined): Record<string, unknown> | undefined {
+function runAsOf(identity: RawRunAsIdentity): Record<string, unknown> | undefined {
   switch (identity?.$case) {
     case 'userName':
       return { user_name: identity.userName };
@@ -120,17 +173,43 @@ function runAsOf(identity: RawRunAsIdentity | undefined): Record<string, unknown
   }
 }
 
+function toJobTaskInfo(t: RawTask): JobTaskInfo {
+  const notebook = t.task?.$case === 'notebookTask' ? t.task.notebookTask : undefined;
+  const loop = t.task?.$case === 'forEachTask' ? t.task.forEachTask : undefined;
+  const run = t.task?.$case === 'runJobTask' ? t.task.runJobTask : undefined;
+  // The SDK materializes absent parameter fields as undefined. Anything else
+  // besides jobId (including legacy task-specific parameters) is not a bare run.
+  const overrides = run && Object.entries(run).some(([key, value]) => key !== 'jobId' && value !== undefined);
+  return {
+    task_key: t.taskKey,
+    depends_on: t.dependsOn?.map((d) => ({ task_key: d.taskKey, outcome: d.outcome })),
+    run_if: t.runIf,
+    disabled: t.disabled,
+    max_retries: t.maxRetries,
+    retry_on_timeout: t.retryOnTimeout,
+    disable_auto_optimization: t.disableAutoOptimization,
+    notebook_task: notebook && { notebook_path: notebook.notebookPath, base_parameters: notebook.baseParameters },
+    for_each_task: loop && { inputs: loop.inputs, concurrency: loop.concurrency, task: loop.task && toJobTaskInfo(loop.task) },
+    run_job_task: run && {
+      job_id: toNumber(run.jobId, 'run_job_task.job_id'),
+      ...(overrides && { has_overrides: true }),
+    },
+  };
+}
+
 export function toJobInfo(job: RawJob): JobInfo {
   return {
+    job_id: toNumber(job.jobId, 'job_id'),
+    has_more: job.hasMore,
+    next_page_token: job.nextPageToken,
     run_as_user_name: job.runAsUserName,
     creator_user_name: job.creatorUserName,
     settings: job.settings
       ? {
           run_as: runAsOf(job.settings.runAs?.identity),
-          tasks: job.settings.tasks?.map((t) => ({
-            notebook_task:
-              t.task?.$case === 'notebookTask' ? { notebook_path: t.task.notebookTask?.notebookPath } : undefined,
-          })),
+          tags: job.settings.tags,
+          parameters: job.settings.parameters?.map((p) => ({ name: p.name, default: p.default })),
+          tasks: job.settings.tasks?.map(toJobTaskInfo),
         }
       : undefined,
   };
@@ -185,7 +264,13 @@ export function bindWorkspace(raw: RawClient): WorkspaceApi {
       });
       return { run_id: toNumber(waiter.runId, 'run_id') };
     },
-    getRun: async (runId) => ({ run_page_url: (await raw.jobs.getRun({ runId: BigInt(runId) })).runPageUrl }),
+    getRun: async (runId, options) => {
+      const run = await raw.jobs.getRun({
+        runId: BigInt(runId),
+        ...(options?.receipts && { includeHistory: true, includeResolvedValues: true }),
+      });
+      return options?.receipts ? receiptRun(run) : { run_page_url: run.runPageUrl };
+    },
     getJob: async (jobId) => toJobInfo(await raw.jobs.getJob({ jobId: BigInt(jobId) })),
     // The AppKit client has no permissions service, so read the job ACL over REST (its body
     // keeps the REST snake_case names).

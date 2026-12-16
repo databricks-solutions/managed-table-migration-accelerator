@@ -8,6 +8,9 @@ import { PERMISSION_STATUS_LABEL, parseAuthorityRow, STATUS_NEEDS_GRANT, STATUS_
 
 export interface PermissionRow {
   full_name: string;
+  actor: string | null;
+  evaluatedAt: string | null;
+  missing: string[];
   /** null = not checked yet (no stored verdict). */
   status: AuthorityStatus | null;
   /** authority.authority_text — rendered verbatim. */
@@ -39,6 +42,9 @@ export function splitPermissions(raw: readonly Record<string, unknown>[]): Permi
     if (v?.status === 'AUTHORIZED') continue;
     out.rows.push({
       full_name: fn,
+      actor: v?.actor ?? null,
+      evaluatedAt: v?.evaluated_at ?? null,
+      missing: v?.missing ?? [],
       status: v?.status ?? null,
       reason: v?.reason ?? null,
       asks: (v?.grant_requests ?? []).filter((g) => !g.self_grantable).map((g) => g.ask_text),

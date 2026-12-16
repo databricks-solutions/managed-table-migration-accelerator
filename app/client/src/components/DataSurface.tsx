@@ -20,8 +20,7 @@ import { ControlPlaneStaleCard } from './ControlPlaneStaleCard';
 /**
  * DataSurface — the one place the required data states are rendered, so every screen treats
  * them identically:
- *   - error              → destructive Alert (sanitized message; the verbatim Databricks
- *                          error lives on Connection & policy → Query health)
+ *   - error              → destructive Alert with a recovery hint and expandable long diagnostics
  *   - warehouse cold-start → an explicit "warehouse starting" note (never a bare spinner)
  *   - loading            → Skeleton rows (also shown briefly while the readiness verdict is
  *                          pending after an error, so a fresh deploy never flashes red)
@@ -92,11 +91,14 @@ export function DataSurface<T>({
         <Alert variant="destructive">
           <CircleX className="size-4" aria-hidden />
           <AlertTitle>Couldn’t load this data</AlertTitle>
-          <AlertDescription>
-            {shown}{' '}
-            <span className="text-xs opacity-80">
-              (the full Databricks error is on Connection &amp; policy → Query health)
-            </span>
+          <AlertDescription className="min-w-0 [overflow-wrap:anywhere]">
+            <p>Use Refresh to try again. If the error persists, check Connection &amp; policy → Query health.</p>
+            {shown.length > 160 ? (
+              <details className="mt-2">
+                <summary className="cursor-pointer py-1 font-medium">Error details: {shown.slice(0, 80)}…</summary>
+                <p className="mt-2 whitespace-pre-wrap">{shown}</p>
+              </details>
+            ) : <p>{shown}</p>}
           </AlertDescription>
         </Alert>
       );
@@ -107,19 +109,21 @@ export function DataSurface<T>({
           <Spinner className="size-4" aria-hidden />
           <AlertTitle>SQL warehouse starting…</AlertTitle>
           <AlertDescription>
-            The first query wakes the warehouse — this can take up to a minute. It’ll load
-            on its own.
+            A query can wake an idle warehouse. Startup time varies.
           </AlertDescription>
         </Alert>
       );
     case 'loading':
       return (
-        <div className="flex flex-col gap-2" aria-busy="true">
-          {Array.from({ length: skeletonRows }).map((_, i) => (
-            // eslint-disable-next-line react/no-array-index-key -- fixed decorative skeleton, never reorders
-            <Skeleton key={i} className="h-9 w-full" />
-          ))}
-        </div>
+        <>
+          <span role="status" className="sr-only">Loading migration data…</span>
+          <div className="flex flex-col gap-2" aria-busy="true">
+            {Array.from({ length: skeletonRows }).map((_, i) => (
+              // eslint-disable-next-line react/no-array-index-key -- fixed decorative skeleton, never reorders
+              <Skeleton key={i} className="h-9 w-full" />
+            ))}
+          </div>
+        </>
       );
     case 'stale':
       // Post-update schema skew (missing column on an existing table): offer a one-click,

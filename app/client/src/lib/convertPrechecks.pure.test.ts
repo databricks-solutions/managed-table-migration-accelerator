@@ -84,13 +84,17 @@ describe('convertPrechecks', () => {
     expect(blockedFreeze.status).toBe('blocked');
     expect(passedFreeze.status).toBe('pass');
     expect(blockedFreeze.detail).not.toEqual(passedFreeze.detail);
-    expect(blockedFreeze.detail).toContain('not yet frozen');
+    expect(blockedFreeze.detail).toMatch(/not verified.*inspect/i);
+    expect(passedFreeze.detail).toMatch(/verified or not required.*not live/i);
+    expect(passed.checks.find((c) => c.id === 'location')!.detail).toMatch(/not proof/i);
     // dry_run + location details are also status-aware (blocked never asserts the positive).
     const dryBlocked = convertPrechecks({ verdict: 'NEEDS_DRY_RUN', blockers: [] });
     expect(dryBlocked.checks.find((c) => c.id === 'dry_run')!.status).toBe('blocked');
     expect(dryBlocked.checks.find((c) => c.id === 'dry_run')!.detail).toContain('run one first');
     const locBlocked = convertPrechecks({ blockers: [{ full_name: 'c.s.a', blocker_code: 'no_managed_location' }] });
-    expect(locBlocked.checks.find((c) => c.id === 'location')!.detail).toContain('No managed storage location');
+    expect(locBlocked.checks.find((c) => c.id === 'location')!.detail).toMatch(/missing or unresolved/i);
+    const unresolved = convertPrechecks({ blockers: [{ full_name: 'c.s.a', blocker_code: 'managed_location_unresolved' }] });
+    expect(unresolved.checks.find((c) => c.id === 'location')!.detail).not.toMatch(/No managed storage location/i);
   });
 
   it('tables not checked yet block (fail-closed): they count in not_authorized', () => {

@@ -5,6 +5,7 @@
 // so both MCP answers pick the same step, send the same args, and list the same remaining path.
 
 import { OPEN_APIS_DOC_URL, OPEN_APIS_REASON } from '../../client/src/lib/compatOpenApis.pure.js';
+import { count, reviewId } from './reviewedScope.pure.js';
 
 export type FinishKind = 'unfreeze' | 'reshare' | 'compat' | 'optimize';
 
@@ -63,6 +64,28 @@ const str = (v: unknown): string => {
 const num = (v: unknown): number => Number(str(v) || 0) || 0;
 const truthy = (v: unknown): boolean => str(v).toLowerCase() === 'true';
 
+function conflicted(w: WaveFinishRow): boolean {
+  return ('plan_stale' in w && w.plan_stale !== false && w.plan_stale !== 'false')
+    || ('membership_complete' in w && !truthy(w.membership_complete))
+    || ['converting', 'rolling_back', 'claimed', 'manual_restart'].some((k) => k in w && count(w[k]) !== 0);
+}
+
+export function currentWaveEvidence(wave: WaveFinishRow): boolean {
+  return !conflicted(wave) && 'plan_stale' in wave && truthy(wave.membership_complete)
+    && count(wave.converting) === 0 && count(wave.rolling_back) === 0 && count(wave.claimed) === 0;
+}
+
+/** Check the selected wave's identity and current ownership, not the conductor's
+ * decision. The ledger-only pending_restore signal is NOT a wave_status column. */
+export function matchesCurrentWave(row: WaveFinishRow, wave: WaveFinishRow | null): boolean {
+  return !!wave && wave.plan_run_id === row.plan_run_id && wave.wave_id === row.next_wave_id
+    && wave.group_key === row.next_group_key && wave.bucket === row.next_bucket
+    && currentWaveEvidence(wave)
+    // 08c can stamp the last table between the publication and pinned wave reads.
+    && (row.next_step_kind !== 'optimize' || (waveFinishStep(wave) === 'optimize'
+      && count(wave.open_post_convert_holding) === 0 && count(wave.open_reshare) === 0 && count(wave.open_compat) === 0));
+}
+
 /** Restore work that holds the wave, minus the re-share / Compat executors. A row without
  *  open_post_convert_holding uses the lumped open_post_convert (never read as 0). */
 function restoreCount(w: WaveFinishRow): number {
@@ -75,7 +98,7 @@ function restoreCount(w: WaveFinishRow): number {
  * (AWAITING_ACTIONS + fully migrated). Same rule as the app's waveFinishStep (parity-tested).
  */
 export function waveFinishStep(w: WaveFinishRow | null | undefined): FinishKind | null {
-  if (!w) return null;
+  if (!w || conflicted(w)) return null;
   if (str(w.wave_state).toUpperCase() !== 'AWAITING_ACTIONS' || !truthy(w.fully_migrated)) return null;
   if (restoreCount(w) > 0) return 'unfreeze';
   if (num(w.open_reshare) > 0) return 'reshare';
@@ -107,22 +130,20 @@ export function remainingPipeline(pipeline: readonly string[], tool: string, w?:
   return pipeline.slice(i + 1).filter((t) => !finish.includes(t) || needed.has(t));
 }
 
-/** The wave_plan_status row for (planRunId, waveId); waveId alone matches when planRunId is blank. */
+/** A wave ID is reusable; require exactly one current (plan, wave) pair. */
 export function pickWaveRow(rows: readonly WaveFinishRow[], planRunId: unknown, waveId: unknown): WaveFinishRow | null {
-  const wid = str(waveId).trim();
-  if (!wid) return null;
-  const prid = str(planRunId).trim();
-  return rows.find((r) => str(r.wave_id) === wid && (!prid || str(r.plan_run_id) === prid)) ?? null;
+  if (!reviewId(planRunId) || !reviewId(waveId)) return null;
+  const matches = rows.filter((r) => r.wave_id === waveId && r.plan_run_id === planRunId);
+  return matches.length === 1 && !conflicted(matches[0]) ? matches[0] : null;
 }
 
 /**
- * Finish-step selector (design §8 Q1, same as the app's finishScope): a complete wave pin wins,
- * else a full catalog.schema as target_schema, else {} (the step is not offered).
+ * A schema selector is valid only if no wave pin was intended. A broken pin
+ * returns {} (the step is not offered), never a wider scope.
  */
 export function finishSelector(planRunId: unknown, waveId: unknown, targetSchema: unknown): Record<string, string> {
-  const prid = str(planRunId).trim();
-  const wid = str(waveId).trim();
-  if (prid && wid) return { plan_run_id: prid, wave_id: wid };
+  if (reviewId(planRunId) && reviewId(waveId)) return { plan_run_id: planRunId, wave_id: waveId };
+  if (planRunId || waveId) return {};
   const ts = str(targetSchema).trim();
   const parts = ts.split('.');
   if (parts.length === 2 && parts.every(Boolean)) return { target_schema: ts };

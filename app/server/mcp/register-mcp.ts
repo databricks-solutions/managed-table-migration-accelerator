@@ -5,6 +5,8 @@ import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 import { randomUUID } from 'node:crypto';
 import { triggerAlias, TriggerError } from '../jobs/trigger-alias.js';
+import { rollbackImpactArgs } from '../jobs/job-params.js';
+import { getRollbackImpact } from './rollback-impact.js';
 import { runControlQuery } from './read-query.js';
 import { SCOPE_ARGS, toReadExtra } from './readScope.pure.js';
 import { toInputSchema, withConfirmProperty, withEstateConfirmProperty } from './schema.js';
@@ -12,6 +14,7 @@ import { READ_TOOLS } from './read-tools.js';
 import {
   batchLaunchableAliases, DEPRECATED_TOOL_ALIASES, exposedAliases, isMutating, MCP_HIDDEN_TOOLS, MCP_PATH_REDIRECT_SCHEMA, mcpParamsSchema,
   PATH_REDIRECT_DESCRIPTION, PATH_REDIRECT_TOOL_NAME, pathRedirectProfilerParams, TOOL_DESCRIPTION, TOOL_NAME,
+  BULK_CONVERT_REVIEW, CLEANUP_CONFIRMATION, CONVERT_CONFIRMATIONS, CONVERT_REVIEW, ROLLBACK_REVIEW,
   MCP_PIN_SCHEMA, PIN_TOOL_DESCRIPTION, PIN_TOOL_NAME, pinConductorParams,
 } from './job-tools.js';
 import { mcpTier } from './tiers.js';
@@ -20,13 +23,11 @@ import { BULK_STATUS_ARGS, BULK_STATUS_DESCRIPTION, BULK_STATUS_TOOL_NAME, getBu
 import { CONVERT_PERMISSIONS_ARGS, CONVERT_PERMISSIONS_DESCRIPTION, CONVERT_PERMISSIONS_TOOL_NAME, getConvertPermissions } from './convert-permissions.js';
 import { ESTATE_GATED_READS, estateConfirmMessage, isUnscopedEstateRead } from './estateGate.pure.js';
 import { PREFLIGHT_ARGS, PREFLIGHT_DESCRIPTION, PREFLIGHT_TOOL_NAME, resolvePreflightTarget, runPreflight } from './preflight.js';
-import { buildEstateNextStep, estateImpactsScope } from './estateNextStep.pure.js';
-import { scopedNextStep } from './focusNextStep.pure.js';
-import { pickWaveRow } from './finishSteps.pure.js';
+import { buildEstateNextStep, decisionFor, estateImpactsScope, unknownRecommendation } from './estateNextStep.pure.js';
+import { reviewedAdvice, scopedNextStep } from './focusNextStep.pure.js';
+import { matchesCurrentWave, pickWaveRow } from './finishSteps.pure.js';
 import { OPEN_APIS_REASON } from '../../client/src/lib/compatOpenApis.pure.js';
-import { rowNeedsProfile } from '../../client/src/lib/needsProfile.pure.js';
-import type { ConvertImpacts } from './convertImpacts.pure.js';
-import { getRunStatus } from './run-status.js';
+import { getExactRunStatus, getRunStatus } from './run-status.js';
 import {
   GRANT_PERMISSIONS_ARGS, GRANT_PERMISSIONS_DESCRIPTION, GRANT_PERMISSIONS_TOOL_NAME, HAND_BACK_ARGS, HAND_BACK_DESCRIPTION,
   HAND_BACK_TOOL_NAME, PERMISSIONS_ARGS, PERMISSIONS_DESCRIPTION, PERMISSIONS_TOOL_NAME, getPermissions, grantPermissionsTool,
@@ -67,24 +68,29 @@ export const MCP_INSTRUCTIONS = [
   '- Trust the returned `verdict`/`recommendation` for the scope: e.g. an already-assessed schema',
   '  returns NEEDS_DRY_RUN (\u2192 run a dry run), NOT NEEDS_PROFILE. Do not re-run a stage the scope has',
   '  already completed just because an earlier answer suggested it.',
-  '  A converted scope returns NEEDS_VALIDATE (\u2192 mtm_validate), then NEEDS_FINISH (\u2192 the finish',
-  '  tool in `next_step`) until the wave is finished; only then ALREADY_DONE.',
+  '  NEEDS_VALIDATE points to mtm_validate, NEEDS_FINISH to the finish tool in `next_step`.',
+  '  A preflight ALREADY_DONE is not proof of completion. Check the scope disposition with mtm_get_next_step.',
   '- After you trigger a stage, or when asked "is it done / run status" \u2192 call mtm_get_run_status',
-  '  (optionally scoped by `alias`) and report its `summary`; do not guess whether a run finished.',
+  '  with the returned `alias` and `run_id` and report its `summary`. Jobs success alone is not operation success.',
   '- Most read tools (estate status, blockers, open actions, runbook, readiness, waves) accept an',
   '  OPTIONAL schema/catalog to scope the result to one schema in context (e.g. schema="e2e_real_bronze"',
   '  or "catalog.schema"). Use it to answer "for THIS schema" questions; it does NOT replace',
   '  mtm_get_next_step for "what next".',
   '',
   'Relaying recommendations:',
-  '- These tools return `recommendation` (one imperative sentence), `next_step` (the exact tool + args),',
+  '- Relay disposition, remaining_reasons and scope_key. A finished PLAN does not mean a finished estate.',
+  '  Only FINISHED confirms completion. EMPTY means an assessment found no active tables.',
+  '  On REVIEW or UNKNOWN do not launch a stage, repeat planning, or infer completion from percentages.',
+  '  Inspect interrupted operations; never resume or resubmit them. Starting streaming work requires explicit opt-in.',
+  '  Validation and required restarts still apply even when new streaming work is excluded.',
+  '- These tools return `recommendation`, `next_step` (the tool + proposed args),',
   '  `then` (the remaining pipeline), and `do_not` (guardrails). Relay them VERBATIM \u2014 including the',
   '  scope exactly as given (it leads with the schema/wave; never shorten or drop it).',
-  '- Call `next_step.tool` with `next_step.args` EXACTLY as given \u2014 do NOT rename, add, drop, or guess',
-  '  parameter keys. Scope keys differ by stage on purpose: profiler / dry_run / validate scope by',
-  '  `catalog_filter` + `schema_filter`; convert / freeze / campaign use `target_schema`; authorize uses',
-  '  `wave_id`; convert also accepts `wave_ids`; the finish steps (unfreeze / reshare / compat / optimize)',
-  '  use `plan_run_id` + `wave_id` when both are known, else `target_schema`. If a tool rejects an',
+  '- Preserve `next_step.args` exactly except for required human confirmations. Never rename, drop or',
+  '  guess scope keys. They differ by stage on purpose: profiler / dry_run / validate scope by',
+  '  `catalog_filter` + `schema_filter`; campaign uses `target_schema`; freeze, authorize and',
+  '  the finish steps (unfreeze / reshare / compat / optimize)',
+  '  use `plan_run_id` + `wave_id` when pinned. Never replace a partial pin with a schema. If a tool rejects an',
   '  argument, do NOT retry with a',
   '  different key or drop the scope (that silently widens it to the whole estate) \u2014 use `next_step.args`.',
   '- NEVER invent, reorder, or skip stages. In particular: do not add a "re-profile" step, and do not',
@@ -103,6 +109,13 @@ export const MCP_INSTRUCTIONS = [
   '  approvable step (say it may take a while) with confirm_estate=true.',
   '- Every MUTATING tool requires confirm=true; the job re-checks all gates and fails closed. Present a',
   '  mutating next_step as an approvable tool call \u2014 do not silently trigger it.',
+  '- READY_TO_CONVERT is not approval. An estate or focus recommendation alone never authorizes a launch.',
+  `  ${CONVERT_REVIEW}`,
+  '  Only submit mtm_convert when preflight proposes that exact wave. No schema, bucket, CLI fallback or automatic retry.',
+  '  Obtain all three explicit human confirmations for this exact scope before every launch or retry.',
+  `  ${CONVERT_CONFIRMATIONS}`,
+  `- Rollback: ${ROLLBACK_REVIEW}`,
+  `- Cleanup: ${CLEANUP_CONFIRMATION}`,
   '',
   'Convert permission:',
   '- The convert identity (the convert job\u2019s run_as) needs USE CATALOG + USE SCHEMA, ownership or MANAGE',
@@ -249,22 +262,55 @@ export function resolveAllowedOrigin(env: NodeJS.ProcessEnv = process.env): stri
   return false;
 }
 
-/** Optional scope for mtm_get_next_step — canonical `target` plus the same aliases as preflight. */
-const NEXT_STEP_ARGS = z
-  .object({
-    target: z.string().optional().describe('Optional: scope the recommendation to a catalog.schema or catalog.schema.table. Omit for the estate-wide next step.'),
-    scope: z.string().optional().describe('Alias for `target`.'),
-    schema: z.string().optional().describe('Alias for `target`.'),
-    table: z.string().optional().describe('Alias for `target`.'),
-  })
-  .strict();
+/** Only omission selects the estate; a supplied scope must pass the same checks as preflight. */
+const NEXT_STEP_ARGS = z.object(PREFLIGHT_ARGS.shape).strict().refine(
+  (args) => Object.keys(args).length === 0 || PREFLIGHT_ARGS.safeParse(args).success,
+  { message: 'Provide one nonblank target (or alias), or omit all scope fields for estate advice.' },
+);
 
-/** Optional single-stage filter for mtm_get_run_status. */
+/** Browse by alias or request the receipts for one exact run. */
 const RUN_STATUS_ARGS = z
   .object({
     alias: z.string().optional().describe('Optional: scope to one stage (profiler, wave_planner, dry_run, convert, validate, freeze, …). Omit for all stages.'),
+    run_id: z.number().int().positive().optional().describe('Exact Jobs run ID from the trigger. Requires its alias.'),
   })
-  .strict();
+  .strict().refine(({ alias, run_id }) => run_id === undefined || !!alias?.trim(), 'A run_id requires its alias.');
+
+const reviewGuidance: Record<string, string> = {
+  convert: `${CONVERT_REVIEW} ${CONVERT_CONFIRMATIONS}`,
+  bulk_convert: `${BULK_CONVERT_REVIEW} ${CONVERT_CONFIRMATIONS}`,
+  rollback: ROLLBACK_REVIEW,
+  cleanup: CLEANUP_CONFIRMATION,
+};
+
+/** The read layer binds both pins before its row cap. A missing/mixed result is
+ * not a reason to retry with just the wave id or a wider schema. */
+async function readRecommendedWave(row: Record<string, unknown>) {
+  const { plan_run_id, next_wave_id } = row;
+  if (typeof plan_run_id !== 'string' || typeof next_wave_id !== 'string') return null;
+  const rows = await runControlQuery('wave_plan_status', {
+    scope_plan_run_id: plan_run_id, scope_wave_id: next_wave_id,
+  });
+  return rows.length === 1 ? pickWaveRow(rows, plan_run_id, next_wave_id) : null;
+}
+
+async function estateNextStep() {
+  try {
+    const rows = await runControlQuery('migration_next_actions');
+    const row = rows.length === 1 ? rows[0] : undefined;
+    if (!row || decisionFor(row, '*')?.disposition !== 'ACTIVE') return buildEstateNextStep(row);
+    const wave = await readRecommendedWave(row);
+    if (!matchesCurrentWave(row, wave)) return unknownRecommendation();
+    const target = estateImpactsScope(row);
+    // Impact enumeration is optional, but an explicit generation mismatch is stale evidence.
+    const preview = target ? await runPreflight(target).catch(() => null) : null;
+    if (preview && (preview.plan_run_id !== row.plan_run_id || preview.wave_id !== row.next_wave_id
+      || (preview.bucket && preview.bucket !== row.next_bucket))) return unknownRecommendation();
+    return buildEstateNextStep(row, { wave, impacts: preview?.impacts });
+  } catch {
+    return unknownRecommendation();
+  }
+}
 
 /** Every tool this server can serve, withheld ones included (tests read it; tools/list never does). */
 export function allToolDefs(env: NodeJS.ProcessEnv = process.env): ToolDef[] {
@@ -278,98 +324,73 @@ export function allToolDefs(env: NodeJS.ProcessEnv = process.env): ToolDef[] {
     handler: async (args) => {
       const parsed = PREFLIGHT_ARGS.safeParse(args);
       if (!parsed.success) throw new TriggerError(400, 'Invalid arguments', parsed.error.issues);
-      return runPreflight(resolvePreflightTarget(parsed.data));
+      return reviewedAdvice(await runPreflight(resolvePreflightTarget(parsed.data)));
+    },
+  });
+
+  defs.push({
+    name: 'mtm_get_rollback_impact',
+    description: 'Read-only historical rollback review. Supply one exact full_name OR both historical plan_run_id and wave_id. ' +
+      'For an interrupted operation, include recover_operation_id only with full_name. Relay every member, disposition, reason and deadline. ' +
+      'Stop if incomplete or expected_recovery_digest is absent. A digest is not approval.',
+    inputSchema: toInputSchema(rollbackImpactArgs),
+    handler: async (args) => {
+      const parsed = rollbackImpactArgs.safeParse(args);
+      if (!parsed.success) throw new TriggerError(400, 'Invalid historical rollback selector.', parsed.error.issues);
+      return getRollbackImpact(parsed.data);
     },
   });
 
   // Next step — the entry point for "what next / suggest next steps / how do I proceed".
-  // With a target it returns the wave-aware, gated plan for that scope (preflight); without a
-  // target it returns the conductor's estate-wide recommendation from migration_next_actions.
+  // Estate and focus follow the conductor. Only explicit wave/table targets bypass focus.
   defs.push({
     name: 'mtm_get_next_step',
     description:
       "START HERE for any 'what next / suggest next steps / how do I proceed' question. With `target` " +
-      '(a catalog.schema or catalog.schema.table; aliases scope/schema/table) it returns the wave-aware, ' +
-      'gated plan for that scope — a one-line `recommendation`, the exact `next_step` (tool + args), the ' +
+      '(a catalog.schema, catalog.schema.table or wave:<id>; use only one of target/scope/schema/table) it returns the wave-aware, ' +
+      'gated plan for that scope — a `recommendation`, the proposed `next_step` (tool + args), the ' +
       'remaining `then` pipeline, and `do_not` caveats. Without `target` it returns the conductor\u2019s ' +
       'estate-wide recommended next step. Relay `recommendation`, `next_step`, and `then` VERBATIM; do ' +
       'not invent, reorder, or skip stages (e.g. do not add a re-profile step). ' +
       'Without `target`, the estate result also includes `hints` (short, actionable caveats: open ' +
-      'pre-convert actions, resume-in-flight, DBR-floor consumers, writer-schedule slack, and the ' +
-      'post-convert follow-ups) and, when the recommended step is gate-adjacent (convert / resume / ' +
+      'pre-convert actions, DBR-floor consumers, writer-schedule slack, and the ' +
+      'post-convert follow-ups) and, when the recommended step is gate-adjacent (convert / ' +
       'freeze / authorize), an `impacts` block ' +
       'enumerating the convert permission (`impacts.authority`) / freeze (compaction actors + streams + writer jobs) / post-convert ' +
-      'blast-radius for the recommended scope. Relay `hints` and `impacts` too; they are advisory. ' +
+      'blast-radius for the recommended scope. Relay `hints` and `impacts` too. For convert, ' +
+      'review the exact current wave in mtm_conversion_preflight before asking for approval. ' +
       'With a schema `target` that is in the plan, the answer is pinned to the wave the plan works on ' +
       'next for THAT schema (finish a converted wave before starting the next) and carries a `focus` ' +
       'block (the schema\u2019s status, position "wave i of n", work held elsewhere, drift, team pin rank). ' +
-      'Read-only; triggers nothing.',
+      'Relay disposition and remaining_reasons. REVIEW or UNKNOWN never authorizes a launch. Read-only; triggers nothing.',
     inputSchema: toInputSchema(NEXT_STEP_ARGS),
     handler: async (args) => {
       const parsed = NEXT_STEP_ARGS.safeParse(args);
       if (!parsed.success) throw new TriggerError(400, 'Invalid arguments', parsed.error.issues);
       const target = resolvePreflightTarget(parsed.data);
-      // Focus mode: a schema target in the plan answers for the wave the conductor picks for it
-      // (scopedNextStep); tables, waves and unplanned scopes go to the preflight as before.
-      if (target) {
-        return scopedNextStep(target, { readScopedRows: () => runControlQuery('schema_steps'), runPreflight });
-      }
-      // Estate-wide: wrap the conductor's row in the SAME structured shape as preflight
-      // (recommendation/next_step/then/do_not + estate summary), naming the scope schema-first
-      // so a client truncation can't hide the target.
-      const rows = await runControlQuery('migration_next_actions');
-      const row = rows[0];
-      // Estate parity: enumerate the convert blast-radius for the RECOMMENDED scope by reusing the
-      // scoped preflight (best-effort — a failed scoped read never breaks the estate recommendation).
-      const impactsScope = estateImpactsScope(row);
-      let impacts: ConvertImpacts | undefined;
-      if (impactsScope) {
-        try {
-          impacts = (await runPreflight(impactsScope)).impacts;
-        } catch {
-          // Omit impacts; the recommendation itself is still returned (read-only, advisory).
-        }
-      }
-      // The recommended wave's finish counts, so `then` lists only the finish steps it still needs
-      // (best-effort — a failed read lists all four).
-      let wave: Record<string, unknown> | null = null;
-      if (row?.next_wave_id) {
-        try {
-          wave = pickWaveRow(await runControlQuery('wave_plan_status'), row.plan_run_id, row.next_wave_id);
-        } catch {
-          // Omit it; the recommendation itself is unaffected.
-        }
-      }
-      // A first-profile row can predate the profile (a normal profile does not refresh the
-      // conductor), so re-check the live manifest (best-effort — a failed read keeps the row's step).
-      let liveDiscoveredTables: number | null = null;
-      if (rowNeedsProfile(row)) {
-        try {
-          const n = Number((await runControlQuery('estate_discovery'))[0]?.tables_discovered ?? 0);
-          liveDiscoveredTables = Number.isFinite(n) ? n : null;
-        } catch {
-          // Keep the row's recommendation.
-        }
-      }
-      return buildEstateNextStep(row, { impacts, wave, liveDiscoveredTables });
+      if (!target) return estateNextStep();
+      return scopedNextStep(target, {
+        readEstateRows: () => runControlQuery('migration_next_actions'),
+        readScopedRows: () => runControlQuery('migration_next_actions_by_scope'),
+        readWave: readRecommendedWave,
+        runPreflight,
+      });
     },
   });
 
-  // Run status — close the loop after triggering a stage: what is RUNNING now + the outcome of the
-  // most recent completed run per stage. Read-only.
+  // Run status — exact receipts or a Jobs-only browse view. Read-only in both tiers.
   defs.push({
     name: 'mtm_get_run_status',
     description:
-      'Check migration job runs: what is RUNNING now and the outcome (SUCCESS/FAILED) of the most ' +
-      'recent completed run per stage, each with a run URL and the scope it acted on. Call this after ' +
-      'triggering a stage (e.g. the profiler) to report progress or completion instead of guessing. ' +
-      'Optional `alias` (profiler, wave_planner, dry_run, convert, validate, freeze, …) scopes it to one ' +
-      'stage. Read-only; triggers nothing.',
+      'After a trigger pass its alias and run_id for exact Jobs status and operation receipts (convert, validate, ' +
+      'unfreeze). Without run_id, browse active and recent Jobs states only. Jobs success is not operation proof. ' +
+      'Read-only; do not retry work when evidence is unknown.',
     inputSchema: toInputSchema(RUN_STATUS_ARGS),
     handler: async (args) => {
       const parsed = RUN_STATUS_ARGS.safeParse(args);
       if (!parsed.success) throw new TriggerError(400, 'Invalid arguments', parsed.error.issues);
       const alias = parsed.data.alias?.trim();
+      if (alias && parsed.data.run_id !== undefined) return getExactRunStatus(alias, parsed.data.run_id);
       return getRunStatus(alias ? [alias] : []);
     },
   });
@@ -504,12 +525,13 @@ export function allToolDefs(env: NodeJS.ProcessEnv = process.env): ToolDef[] {
     });
   }
 
-  // Job tools (tier-filtered). `convert` advertises the tightened schema (no downgrade knobs), and
+  // Job tools (tier-filtered). `convert` advertises one reviewed wave, and
   // the batch-scoped aliases advertise theirs without batch_id (mcpParamsSchema).
   for (const alias of exposedAliases(env)) {
     const base = mcpParamsSchema(alias);
     if (!base) continue;
     const mutating = isMutating(alias);
+    const review = reviewGuidance[alias];
     const baseJson = toInputSchema(base);
     const estateGated = ESTATE_GATED_READS.has(alias);
     const inputSchema = mutating
@@ -526,25 +548,21 @@ export function allToolDefs(env: NodeJS.ProcessEnv = process.env): ToolDef[] {
           return {
             needs_confirmation: true,
             alias,
-            note: 'Set confirm=true to trigger. This is a MUTATING action; the job re-checks all gates and fails closed.',
+            note: review ?? 'Set confirm=true to trigger. This is a MUTATING action; the job re-checks all gates and fails closed.',
           };
         }
-        const { confirm: _c, confirm_estate: _ce, ...params } = args;
+        const { confirm: _c, ...params } = args;
+        // Reviewed jobs reject every unadvertised field, even another tool's approval.
+        if (!review) delete params.confirm_estate;
         // Estate-scope guardrail: an UNSCOPED heavy read (profiler/dry_run/validate) would sweep the
         // ENTIRE workspace — slow/costly on a real estate — so require an explicit confirm_estate=true,
         // mirroring the mutating confirm gate. A scoped call (catalog_filter/schema_filter) is frictionless.
         if (estateGated && args.confirm_estate !== true && isUnscopedEstateRead(alias, params)) {
           return { needs_confirmation: true, scope: 'estate', alias, note: estateConfirmMessage(alias) };
         }
-        // Enforce the ADVERTISED schema, not just the looser alias schema that
-        // triggerAlias re-validates against. For `convert` these diverge:
-        // MCP_CONVERT_SCHEMA is .strict() and omits the gate-downgrade knobs
-        // (require_compaction_frozen/require_streams_stopped/
-        // require_pre_convert_actions_cleared), so a client cannot smuggle
-        // require_*=false past the MCP surface to weaken machine-verified gates. The
-        // batch-scoped aliases omit batch_id, so a batch scope never reaches the jobs over MCP.
+        // Validate exactly what this tool advertises before entering the shared trigger.
         const parsed = base.safeParse(params);
-        if (!parsed.success) throw new TriggerError(400, 'Invalid arguments', parsed.error.issues);
+        if (!parsed.success) throw new TriggerError(400, review ? `Invalid arguments. ${review}` : 'Invalid arguments', parsed.error.issues);
         return triggerAlias(alias, parsed.data, { headers: req.headers, requestId: randomUUID(), surface: 'mcp' });
       },
     });

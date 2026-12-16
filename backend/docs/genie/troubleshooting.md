@@ -18,6 +18,12 @@ This document routes a stuck migration from the symptom to the evidence to read,
   - the wave belongs to an older plan generation, superseded by a re-plan.
 - **Fix:** clear the open actions it waits on (`action_queue_open`; [Next step and operations](next_step_and_operations.md) explains each kind), or run the freeze for it ([Freeze, streams and writers](freeze_streams_and_writers.md)). Why a re-plan invalidates pinned plan and wave ids is in [Planning and eligibility](planning_and_eligibility.md).
 
+## Why is the recommendation missing or out of date?
+
+- **Read:** the unique latest estate publication and the requested scope from that same `snapshot_id`, `as_of` and current `plan_run_id`. Check `evidence_complete`, `disposition` and all `remaining_reasons`.
+- **Likely cause:** the plan or inventory changed, a read failed, a deployment is mixed, or only the estate publication succeeded.
+- **Fix:** report `UNKNOWN`, verify the deployment and evidence, then refresh Conductor (08). Never reuse an older step or issue a launch command. See [Next step and operations](next_step_and_operations.md).
+
 ## Why did the convert fail?
 
 - **Read:** the wave's failed convert rows in `audit_log`, its `wave_status`, the managed-location verdict and its open blocking work.
@@ -27,13 +33,13 @@ This document routes a stuck migration from the symptom to the evidence to read,
   - a compaction actor or an attributed stream not verified frozen;
   - recent OPTIMIZE or VACUUM activity on the table;
   - open blocking pre-convert actions.
-- **Fix:** resolve that gate, then re-run the convert with the same selector. The convert fails loud after persisting state, so a re-run resumes rather than converting twice. The gates and their fixes: managed location, authorization and the dry-run checks in [Stages and gates](stages_and_gates.md); compaction, VACUUM and stream gates in [Freeze, streams and writers](freeze_streams_and_writers.md).
+- **Fix:** first check individual effects, operation ownership, live state and audit evidence. A failed run can have partial results. `RECOVERY`, `CONVERTING` or an outstanding claim needs deliberate inspection, not a new conversion. Resolve the gate and refresh the recommendation before any fresh review. See [Stages and gates](stages_and_gates.md) and [Freeze, streams and writers](freeze_streams_and_writers.md).
 
 ## Why did the convert fail with FILE_VALIDATION_FAILED?
 
 - **Read:** the failed convert row in `audit_log` (error `DELTA_ALTER_TABLE_SET_MANAGED_FAILED.FILE_VALIDATION_FAILED`) and the table's recent `DESCRIBE HISTORY` for VACUUM commits.
 - **Likely cause:** a VACUUM ran on the table at the same time as `SET MANAGED`. VACUUM deleted files while the convert was validating and copying the latest snapshot.
-- **Fix:** pause the VACUUM source (a scheduled VACUUM job is frozen like an OPTIMIZE job), wait until the recent-VACUUM gate clears, then re-run the convert for the same selector; it resumes the table. Why the convert blocks recent VACUUM and how VACUUM jobs are frozen is in [Freeze, streams and writers](freeze_streams_and_writers.md). Never run VACUUM yourself inside the rollback window.
+- **Fix:** inspect the interrupted operation and the source files. Verify the VACUUM source is paused, resolve the cause, and recheck the full window before any fresh review. Never replay the prior launch or run VACUUM inside the rollback window. See [Freeze, streams and writers](freeze_streams_and_writers.md).
 
 ## Why did validation fail?
 

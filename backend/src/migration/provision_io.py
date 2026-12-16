@@ -42,6 +42,50 @@ def spark_runner(spark) -> RunSql:
     return lambda s: [r.asDict() for r in spark.sql(s).collect()]
 
 
+class IncompleteResult(RuntimeError):
+    """A partial successful read must never become a missing grant or an empty scope."""
+
+    def __init__(self):
+        super().__init__("Installer evidence is incomplete; cannot determine permission scope.")
+
+
+def _statement_rows(api, resp) -> List[dict]:
+    """Consume a contiguous JSON result, including every advertised continuation."""
+    manifest = resp.manifest
+    total = getattr(manifest, "total_row_count", None)
+    chunks = getattr(manifest, "total_chunk_count", None)
+    if (getattr(manifest, "truncated", None) is not False or type(total) is not int or total < 0
+            or type(chunks) is not int or chunks < 0 or (total and not chunks)):
+        raise IncompleteResult()
+    cols = [c.name for c in (manifest.schema.columns or [])] if manifest.schema else []
+    if (not cols or any(not c or not c.strip() for c in cols)
+            or len({c.lower() for c in cols}) != len(cols)):
+        raise IncompleteResult()
+    rows = []
+    part = resp.result
+    for index in range(chunks):
+        if index:
+            try:
+                part = api.get_statement_result_chunk_n(resp.statement_id, index)
+            except Exception as ex:
+                raise IncompleteResult() from ex
+        data = getattr(part, "data_array", None) or []
+        expected_next = index + 1 if index + 1 < chunks else None
+        if (part is None or getattr(part, "chunk_index", None) not in (None, index)
+                or getattr(part, "row_offset", None) not in (None, len(rows))
+                or getattr(part, "row_count", None) not in (None, len(data))
+                or getattr(part, "next_chunk_index", None) != expected_next
+                or (expected_next is None and getattr(part, "next_chunk_internal_link", None))
+                or getattr(part, "external_links", None)
+                or any(not isinstance(r, (list, tuple)) or len(r) != len(cols) for r in data)):
+            raise IncompleteResult()
+        rows.extend(dict(zip(cols, r)) for r in data)
+    if len(rows) != total or (not chunks and (getattr(part, "data_array", None)
+                                              or getattr(part, "next_chunk_index", None) is not None)):
+        raise IncompleteResult()
+    return rows
+
+
 def statement_runner(w, warehouse_id: str, *, timeout_s: int = 600) -> RunSql:
     """Statement Execution as the caller, on ``warehouse_id``; raises on a failed statement."""
     from databricks.sdk.service.sql import StatementState  # noqa: PLC0415 — SDK only at the edge
@@ -59,14 +103,9 @@ def statement_runner(w, warehouse_id: str, *, timeout_s: int = 600) -> RunSql:
         if state != StatementState.SUCCEEDED:
             err = resp.status.error if resp.status else None
             raise RuntimeError(f"[{getattr(state, 'value', state)}] {getattr(err, 'message', '') or ''}".strip())
-        cols = [c.name for c in (resp.manifest.schema.columns or [])] if resp.manifest and resp.manifest.schema else []
-        rows: List[dict] = [dict(zip(cols, r)) for r in ((resp.result.data_array if resp.result else None) or [])]
-        chunk = resp.result.next_chunk_index if resp.result else None
-        while chunk is not None:
-            part = w.statement_execution.get_statement_result_chunk_n(resp.statement_id, chunk)
-            rows += [dict(zip(cols, r)) for r in (part.data_array or [])]
-            chunk = part.next_chunk_index
-        return rows
+        if statement.split(None, 1)[0].upper() in ("GRANT", "REVOKE", "INSERT", "UPDATE", "MERGE"):
+            return []  # Only the acknowledgement is consumed, not a result set.
+        return _statement_rows(w.statement_execution, resp)
 
     return run
 
@@ -74,6 +113,8 @@ def statement_runner(w, warehouse_id: str, *, timeout_s: int = 600) -> RunSql:
 def _try(run_sql: RunSql, statement: str) -> Tuple[Optional[List[dict]], Optional[str]]:
     try:
         return run_sql(statement), None
+    except IncompleteResult:
+        raise
     except Exception as ex:  # noqa: BLE001 — every read degrades; the caller stamps UNKNOWN
         return None, _err(ex)
 
@@ -447,6 +488,8 @@ def _effective(w, securable_type: str, full_name: str, principal: str) -> Option
                                           principal=principal)
     except Exception:  # noqa: BLE001 — unreadable is UNKNOWN, never present
         return None
+    if getattr(resp, "next_page_token", None):
+        raise IncompleteResult()
     held = set()
     for a in resp.privilege_assignments or []:
         if a.principal and not pv.same_principal(a.principal, principal):
@@ -706,6 +749,11 @@ def remove_scopes(run_sql: RunSql, *, catalog: str, schema: str, scopes: Sequenc
     """Mark scopes removed in ``migration_scope`` (uninstall). Rows are kept, never deleted."""
     if not scopes:
         return None
+    rec = read_records(run_sql, catalog, schema)
+    plan = uninstall_prepare({"records": rec, "context": {"user": operator}})
+    if (plan["refused"] or plan["revokes"] or
+            sorted(scopes) != sorted(r["scope"] for r in rec["scopes"])):
+        return "Uninstall evidence changed or grants remain; kept the recorded scopes."
     _, err = _try(run_sql, pv.scope_remove_sql(catalog, schema, scopes, removed_by=operator, now=_now()))
     return err
 
@@ -714,8 +762,9 @@ def record_ledger(run_sql: RunSql, *, catalog: str, schema: str, results: Sequen
                   operator: Optional[str], door: str, pid: str) -> Optional[str]:
     """One ownership_ledger row per Change line granted (``added``) or found held (``prior_held``)."""
     now = _now()
-    rows = [pv.ledger_row(r, installer=operator, door=door, pid=pid, now=now, added=bool(r.get("added")),
-                          prior_held=bool(r.get("prior_held")))
+    rows = [pv.ledger_row(r, installer=operator, door=door, pid=pid, now=now,
+                          added=r.get("added") is True and r.get("prior_held") is False,
+                          prior_held=r.get("prior_held"))
             for r in results if r["set"] == pv.SET_CHANGE and r.get("outcome") in ("granted", "skipped")]
     if not rows:
         return None
@@ -738,8 +787,9 @@ def coerce_ledger(rows: Iterable[Mapping[str, Any]]) -> List[dict]:
     for r in rows or []:
         row = dict(r)
         for col in LEDGER_BOOLEAN_COLUMNS:
-            if row.get(col) is not None:
-                row[col] = bool(pv._bool(row[col]))
+            value = row.get(col)
+            if not isinstance(value, bool):
+                row[col] = {"true": True, "false": False}.get(str(value).lower())
         out.append(row)
     return out
 
@@ -749,12 +799,16 @@ def read_records(run_sql: RunSql, catalog: str, schema: str) -> dict:
     ledger, e2 = _try(run_sql, pv.installer_ledger_sql(catalog, schema))
     ledger = coerce_ledger(ledger) if ledger is not None else None
     audit, e3 = _try(run_sql, pv.install_audit_sql(catalog, schema))
-    states, e4 = _try(run_sql, pv.manifest_states_sql(catalog, schema))
     ends, _ = _try(run_sql, pv.window_ends_sql(catalog, schema))
+    states, e4 = _try(run_sql, pv.manifest_states_sql(catalog, schema))
+    errors = [e for e in (e1, e2, e3, e4) if e]
+    partial = any(rows is not None and not pv.complete_rows(rows) for rows in (scopes, ledger, audit, states))
+    if partial or any(rows is None for rows in (scopes, ledger, audit, states)):
+        errors.append("Incomplete install records or manifest.")
     return {"scopes": scopes or [], "ledger": ledger or [], "audit": audit or [],
-            "states": pv.schema_states(states or []),
+            "states": {} if errors else pv.schema_states(states, [r.get("scope") for r in scopes]),
             "window_ends": {r["scope"]: r["ends"] for r in (ends or [])},
-            "errors": [e for e in (e1, e2, e3, e4) if e]}
+            "errors": errors, "partial": partial}
 
 
 def wave_schemas(run_sql: RunSql, catalog: str, schema: str, wave_id: str,
@@ -775,7 +829,8 @@ def wave_schemas(run_sql: RunSql, catalog: str, schema: str, wave_id: str,
 # --------------------------------------------------------------------------- #
 
 def revoke_items(run_sql: RunSql, items: Sequence[Mapping[str, Any]], *, catalog: str, schema: str, door: str,
-                 pid: str, operator: Optional[str]) -> List[dict]:
+                 pid: str, operator: Optional[str], action: str = pv.ACTION_REVOKE_CONVERT,
+                 scopes: Sequence[str] = ()) -> List[dict]:
     """Audit ``STARTED`` first, ``REVOKE``, then ``SUCCESS`` / ``FAILED``; installer ledger rows flip
     to ``REVOKED`` on success. One failure never stops the rest."""
     out = []
@@ -790,18 +845,31 @@ def revoke_items(run_sql: RunSql, items: Sequence[Mapping[str, Any]], *, catalog
         if err:
             out.append({**it, "outcome": "not_run", "error": f"audit row could not be written first ({err})"})
             continue
-        _, rerr = _try(run_sql, it["statement"])
+        # The preview and even the audit write can race another migration. Rebuild the
+        # exact item from current authority evidence, not a terminal subset or a ready flag.
+        try:
+            rec = read_records(run_sql, catalog, schema)
+            prep = {"records": rec, "context": {"user": operator}}
+            plan = (uninstall_prepare(prep) if action == pv.ACTION_UNINSTALL
+                    else handback_prepare(prep, {"scope_list": scopes}))
+            allowed = it in plan["revokes"]
+        except IncompleteResult:
+            allowed = False
+        if allowed:
+            _, rerr = _try(run_sql, it["statement"])
+        else:
+            rerr = "Grant or scope evidence changed or is incomplete. Review the current plan."
         done = pv.install_audit_row(line, action=pv.AUDIT_INSTALL_REVOKE, phase="FAILED" if rerr else "SUCCESS",
                                     door=door, pid=pid, operator=operator, now=_now(), error=rerr,
                                     statement=it["statement"])
-        _write_audit(run_sql, catalog, schema, [done])
+        audit_err = _write_audit(run_sql, catalog, schema, [done])
+        rerr = rerr or audit_err
         if not rerr and it.get("ledger_key"):
-            _try(run_sql, pv.ledger_status_sql(catalog, schema, [it["ledger_key"]], status=pv.LEDGER_STATUS_REVOKED,
-                                               now=_now(), by=operator,
-                                               from_status=(pv.LEDGER_STATUS_GRANTED, pv.LEDGER_STATUS_HANDBACK_READY)))
-            _try(run_sql, pv.handback_done_sql(catalog, schema, [pv.handback_action_key(it)], now=_now(),
-                                               by=operator))
-        out.append({**it, "outcome": "failed" if rerr else "revoked", "error": rerr})
+            _, rerr = _try(run_sql, pv.ledger_status_sql(
+                catalog, schema, [it["ledger_key"]], status=pv.LEDGER_STATUS_REVOKED, now=_now(), by=operator,
+                from_status=(pv.LEDGER_STATUS_GRANTED, pv.LEDGER_STATUS_HANDBACK_READY)))
+            # 07 owns the migration_actions projection; installers only write install records.
+        out.append({**it, "outcome": "not_run" if not allowed else "failed" if rerr else "revoked", "error": rerr})
     return out
 
 
@@ -823,6 +891,8 @@ def prepare(w, run_sql: RunSql, *, opts: Mapping[str, Any], catalog: str, schema
     probes, ctx = probe(w, run_sql, catalog=catalog, schema=schema, deployment=deployment,
                         app_name=app_name, door=door, warehouse_usable=warehouse_usable)
     records = read_records(run_sql, catalog, schema)
+    if records["partial"]:
+        raise IncompleteResult()
     drift = pv.identity_drift(ctx.get("jobs_identity"), pv.recorded_identities(records["audit"]),
                               opts.get("identity"))
     rights = pv.apply_identity_drift(pv.rights_report(probes, door=door), drift)
@@ -894,12 +964,13 @@ def outcome_counts(results: Iterable[Mapping[str, Any]]) -> Dict[str, int]:
 
 def handback_prepare(prep: Mapping[str, Any], opts: Mapping[str, Any]) -> dict:
     rec = prep["records"]
-    plan = pv.handback_plan(rec["ledger"], rec["states"], scopes=opts.get("scope_list") or [],
-                            window_ends=rec["window_ends"])
+    plan = pv.handback_plan(rec["ledger"], {} if rec["errors"] else rec["states"], scopes=opts.get("scope_list") or [],
+                            window_ends=rec["window_ends"], audit_rows=rec["audit"])
     return {**plan, "plan_id": handback_pid(plan["revokes"]), "kept": []}
 
 
 def uninstall_prepare(prep: Mapping[str, Any]) -> dict:
     rec = prep["records"]
-    plan = pv.uninstall_plan(rec["audit"], rec["ledger"], rec["states"], installer=prep["context"].get("user"))
+    plan = pv.uninstall_plan(rec["audit"], rec["ledger"], {} if rec["errors"] else rec["states"],
+                             installer=prep["context"].get("user"))
     return {**plan, "plan_id": handback_pid(plan["revokes"])}

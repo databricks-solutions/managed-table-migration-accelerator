@@ -4,10 +4,68 @@ These scripts run **against a real workspace** (the e2e workspace) and are NOT
 part of the fast offline `pytest` suite (`src/tests/`). They drive the **deployed** bundle jobs and
 assert on the live control-plane tables. Run them by hand when you need end-to-end proof.
 
-> Safety: the full runs execute **real `SET MANAGED`** on one synthetic, `e2e_*`-namespaced table
-> and then roll it back within the run. Nothing here touches production tables. All seeds reuse the
-> `e2e_external_base` bucket (`BUNDLE_VAR_e2e_external_base` for the `e2e` target). No secrets,
-> no hardcoded prod lists, and no workspace values committed.
+> Safety: full runs can execute real conversions, rollback and maintenance. Even a dry-run
+> of the original `e2e_all.py` conversion layer can **run VACUUM during population**.
+> Use only a dedicated non-production workspace. For a single retained table without
+> those side effects use the separate `pilot` command below.
+
+## AWS single-table pilot
+
+This path uses the app's job bindings, not a suffix search. It skips all legacy layers.
+Start with a fresh, approved development target named `uxpilot` in ignored
+`databricks.local.uxpilot.yml`. Use `app_name=mcp-mtm-uxpilot`,
+`manifest_schema=dataset_schema=mtm_uxpilot_control`, `schema_filter=e2e_uxpilot`,
+`ensure_genie=false`, `genie_grant_users=false`, blank `installer_group`, and point
+the unused integration pipeline at the test schema only. Load the E2E environment
+from the repo root, including the explicit profile, workspace ID, warehouse, catalog
+and dedicated S3 prefix with a `mtm_e2e` path component.
+
+```bash
+export E2E_BUNDLE_TARGET=uxpilot E2E_APP_NAME=mcp-mtm-uxpilot
+export E2E_SCHEMA=mtm_uxpilot_control E2E_PILOT_SCHEMA=e2e_uxpilot
+unset E2E_APP_URL
+export BUNDLE_VAR_manifest_catalog="$E2E_CATALOG" BUNDLE_VAR_dataset_catalog="$E2E_CATALOG"
+export BUNDLE_VAR_catalog_filter="$E2E_CATALOG" BUNDLE_VAR_warehouse_id="$E2E_WAREHOUSE_ID"
+pilot() { python backend/.e2e/e2e_all.py pilot --profile "$DATABRICKS_CONFIG_PROFILE" "$@"; }
+```
+
+Check that both schemas and the target root are unused, validate the bundle and inspect
+the create-only plan. With deployment and standard app grants approved, deploy the
+root bundle and run `job_99_setup` on that target. Verify the app is running.
+Before submitting migration stages the driver independently checks the bound
+conductor's notebooks, control namespace and no-op pin defaults.
+
+1. `pilot seed --confirm-execute` creates a fresh EXTERNAL Delta table on a unique
+   S3 path and runs one serverless INSERT job (unpaused, scheduled only in 2099).
+   Do not reseed after a partial failure. Inspect the actual run and resources.
+2. `pilot prepare --confirm-execute` requires the exact local JOB write in lineage.
+   If it has not arrived, wait before starting discovery. The driver runs discovery,
+   planning and dry run, and requires just one eligible `DRY_RUN_OK` pilot member.
+3. `pilot freeze --confirm-execute` pauses only that dedicated writer and verifies
+   its live schedule, ledger and actions. `pilot review` compares the backend,
+   app and MCP snapshots, requires the same scheduled writer, verified stop
+   coverage and validate → unfreeze → optimize path on both surfaces, and saves
+   the backend snapshot under ignored `.e2e/artifacts/`.
+4. **Human decision:** review the printed table, plan, wave and digest. Independently
+   confirm no compaction can run and no VACUUM ran in the last 120 minutes or is
+   running or scheduled through conversion, including unlogged clients. Only then
+   submit `pilot convert --plan <plan> --wave <wave> --digest <digest>` with
+   `--confirm-execute`, `--confirm-compaction-paused` and `--confirm-vacuum-window`.
+   This submits the reviewed job once. Record its Jobs run ID.
+5. Run `pilot validate --confirm-execute`, then `pilot restore --confirm-execute`.
+   Record both run IDs. `pilot verify --digest <digest> --convert-run <id>
+   --validate-run <id> --restore-run <id>` is read-only. It compares UC identity,
+   data, audit cycle, live writer state, app analytics, MCP receipts and next step.
+   The original Jobs run must show the reviewed plan, wave, digest, both explicit
+   confirmations and no unreviewed opt-in. The conversion claim must match the
+   reviewed revision; restore proof must name this restore run. This fresh pilot
+   cannot certify a repair or adoption of another run's work.
+
+On any interruption, inspect the printed run and persisted state before taking
+another action. A failure is **not** a retry or unfreeze instruction. This pilot
+does not run finish jobs, rollback, cleanup, VACUUM or teardown. The app, test
+writer, original S3 data and managed table remain for review; budget for them.
+One pass is evidence for the scheduled-writer happy path only.
 
 ## Prerequisites
 

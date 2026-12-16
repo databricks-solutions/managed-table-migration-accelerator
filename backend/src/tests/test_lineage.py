@@ -462,10 +462,14 @@ def test_resolve_targets_dedupes_explicit_ids():
     assert [o["wave_id"] for o in out] == ["wave_00"]
 
 
-def test_resolve_targets_null_plan_run_id_raises():
-    rows = [_wr("wave_00", 0, lin.BUCKET_NORMAL, "c.s", "DRY_RUN_OK", plan=None)]
+@pytest.mark.parametrize("invalid", [None, "", " ", " p1", 1])
+@pytest.mark.parametrize("mixed", [False, True])
+def test_resolve_targets_null_plan_run_id_raises_even_outside_selection(invalid, mixed):
+    rows = [_wr("wave_00", 0, lin.BUCKET_NORMAL, "c.s", "DRY_RUN_OK", plan=invalid)]
+    if mixed:
+        rows.append(_wr("wave_01", 1, lin.BUCKET_NORMAL, "c.t", "DRY_RUN_OK", plan="p1"))
     with pytest.raises(ValueError):
-        lin.resolve_wave_targets(rows, target_schema="c.s")
+        lin.resolve_wave_targets(rows, target_schema="c.t" if mixed else "c.s")
 
 
 # --------------------------------------------------------------------------- #

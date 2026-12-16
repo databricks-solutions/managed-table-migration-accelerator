@@ -87,8 +87,8 @@ WARN = "WARN"
 UNKNOWN = "UNKNOWN"
 
 # Bumped whenever the plan rules change, so a release that changes the plan invalidates a plan_id
-# approved under the old rules (CUJ-5). 2: blank scopes with none stored plan ``all``.
-PLAN_RULES_VERSION = "2"
+# approved under the old rules (CUJ-5). 3: hand-back needs complete, terminal, unclaimed scope.
+PLAN_RULES_VERSION = "3"
 
 # ``scopes=all``: every catalog with external tables the installer can grant on, at catalog level.
 SCOPES_ALL = "all"
@@ -1188,7 +1188,7 @@ def ledger_key(line: Mapping[str, Any]) -> str:
 
 
 def is_installer_ledger_row(row: Mapping[str, Any]) -> bool:
-    return str(row.get("ledger_key") or "").startswith(LEDGER_PREFIX + "|")
+    return str(row.get("ledger_key") or "").upper().startswith(LEDGER_PREFIX + "|")
 
 
 def handback_action_key_target(grantee: str) -> str:
@@ -1204,13 +1204,17 @@ def handback_action_key(row: Mapping[str, Any]) -> str:
                           handback_action_key_target(str(row.get("grantee"))))
 
 
-def handback_reopen_keys(ledger_rows: Iterable[Mapping[str, Any]], ready_keys: Iterable[str]) -> List[str]:
+def handback_reopen_keys(ledger_rows: Iterable[Mapping[str, Any]], ready_keys: Iterable[str],
+                         states_by_schema: Optional[Mapping[str, Mapping[str, int]]] = None) -> List[str]:
     """Hand-back action keys to reopen: every installer row ready to hand back (marked now or by
     an earlier run). A ready row next to a closed action means its ``REVOKE`` never ran, since a
     hand-back flips the row to ``REVOKED``."""
     ready = set(ready_keys or ())
-    return sorted({handback_action_key(r) for r in ledger_rows or []
-                   if _held(r) and (r.get("ledger_key") in ready or r.get("status") == LEDGER_STATUS_HANDBACK_READY)})
+    rows = _unique_installer_rows(ledger_rows)
+    states = _include_ledger_schemas(rows, states_by_schema or {})
+    return sorted({handback_action_key(r) for r in rows
+                   if _held(r) and _scope_terminal(r, states)
+                   and (r["ledger_key"] in ready or r["status"] == LEDGER_STATUS_HANDBACK_READY)})
 
 
 def handback_reopen_sql(catalog: str, schema: str, keys: Sequence[str], *, now) -> str:
@@ -1225,15 +1229,49 @@ def handback_reopen_sql(catalog: str, schema: str, keys: Sequence[str], *, now) 
             f"WHERE action_key IN ({quoted}) AND status IN ('{_ac.STATUS_DONE}', '{_ac.STATUS_OBSOLETE}')")
 
 
-def handback_done_sql(catalog: str, schema: str, keys: Sequence[str], *, now, by: Optional[str] = None) -> str:
-    """Close hand-back actions once their ``REVOKE`` ran (operator-owned columns only)."""
+def reconcile_handback_actions_sql(catalog: str, schema: str, ledger_keys: Sequence[str], *,
+                                   now, by: Optional[str] = None) -> str:
+    """07 only: project a completed installer revoke onto its action, even on a later run.
+
+    Read the ledger in the update itself: a new grant reuses both keys and must
+    not be closed by a stale list of previously revoked grants. Count conflicts
+    before filtering by status or scoped ledger keys. No grant, lease or ledger row is changed here.
+    """
     from . import actions as _ac  # noqa: PLC0415
 
-    quoted = ", ".join(sql_lit(k) for k in keys)
-    return (f"UPDATE {catalog}.{schema}.{_ac.ACTIONS_TABLE} SET status = '{_ac.STATUS_DONE}', "
-            f"resolution = 'installer convert rights handed back', completed_by = {sql_lit(by)}, "
-            f"completed_at = {_ts_lit(now)}, updated_at = {_ts_lit(now)} "
-            f"WHERE action_key IN ({quoted}) AND status NOT IN ('{_ac.STATUS_DONE}', '{_ac.STATUS_OBSOLETE}')")
+    if not ledger_keys or any(not isinstance(k, str) or not k.startswith(LEDGER_PREFIX + "|")
+                              for k in ledger_keys):
+        raise ValueError("Expected explicit installer ledger keys for hand-back reconciliation")
+    quoted = ", ".join(sql_lit(k) for k in sorted(set(ledger_keys)))
+    return f"""WITH installer AS (
+  SELECT *,
+    count(*) OVER (PARTITION BY lower(ledger_key)) AS key_count,
+    count(*) OVER (PARTITION BY upper(securable_type), lower(securable_name),
+                                upper(privilege), lower(grantee)) AS grant_count
+  FROM {catalog}.{schema}.ownership_ledger
+  WHERE upper(ledger_key) LIKE '{LEDGER_PREFIX}|%'
+)
+UPDATE {catalog}.{schema}.{_ac.ACTIONS_TABLE}
+SET status = '{_ac.STATUS_DONE}', resolution = 'installer convert rights handed back',
+    completed_by = {sql_lit(by)}, completed_at = {_ts_lit(now)}, updated_at = {_ts_lit(now)}
+WHERE status IN ('{_ac.STATUS_OPEN}', '{_ac.STATUS_IN_PROGRESS}')
+  AND action_kind = '{_ac.KIND_RESTORE_OWNERSHIP}' AND scope = '{_ac.SCOPE_SCHEMA}'
+  AND source = '07_post_convert_cleanup' AND full_name IS NULL
+  AND action_key = action_kind || '|' || catalog || '.' || schema || '|' || target_id
+  AND action_key IN (
+    SELECT '{_ac.KIND_RESTORE_OWNERSHIP}|' || catalog || '.' || coalesce(schema, '*')
+           || '|{HANDBACK_TARGET_PREFIX}' || grantee
+    FROM installer
+    WHERE key_count = 1 AND grant_count = 1
+      AND ledger_key IN ({quoted})
+      AND status = '{LEDGER_STATUS_REVOKED}' AND revoked_at IS NOT NULL
+      AND op_kind = 'GRANT' AND privilege = 'MANAGE' AND scope = securable_type
+      AND dry_run = false AND added = true AND prior_held = false
+      AND full_name IS NULL AND table_name IS NULL AND trim(grantee) <> ''
+      AND ((scope = 'SCHEMA' AND securable_name = catalog || '.' || schema AND schema <> '*')
+        OR (scope = 'CATALOG' AND securable_name = catalog AND schema IS NULL))
+      AND ledger_key = '{LEDGER_PREFIX}|' || scope || ' ' || securable_name || '|MANAGE|' || grantee
+  )"""
 
 
 def is_handback_action_key(key: Optional[str]) -> bool:
@@ -1251,20 +1289,94 @@ def _schemas_of(row: Mapping[str, Any], states_by_schema: Mapping[str, Any]) -> 
     return [fqn]
 
 
+def _name_part(value: Any) -> bool:
+    return isinstance(value, str) and bool(value) and value.strip() == value and "." not in value and value != "*"
+
+
+def _unique_installer_rows(ledger_rows: Iterable[Mapping[str, Any]]) -> List[Mapping[str, Any]]:
+    """Two keys for the same physical grant are as ambiguous as duplicate keys."""
+    rows = list(ledger_rows or ())
+    keys = {str(r.get("ledger_key") or "").casefold() for r in rows}
+    grants = {line_key({"grantee": r.get("grantee"), "privilege": r.get("privilege"),
+                        "securable_type": r.get("securable_type"), "securable": r.get("securable_name")})
+              for r in rows}
+    return rows if len(keys) == len(grants) == len(rows) else []
+
+
+def _include_ledger_schemas(rows, states):
+    """A schema grant can outlive its migration_scope row; its parent must still wait."""
+    out = dict(states)
+    for r in rows:
+        if r.get("securable_type") == "SCHEMA" and r.get("status") != LEDGER_STATUS_REVOKED:
+            out.setdefault(str(r.get("securable_name") or "").lower(), {})
+    return out
+
+
+def _added_manage(row: Mapping[str, Any]) -> bool:
+    cat, sch, level = row.get("catalog"), row.get("schema"), row.get("securable_type")
+    name, who = row.get("securable_name"), row.get("grantee")
+    return (row.get("op_kind") == "GRANT" and row.get("scope") == level and row.get("privilege") == "MANAGE"
+            and _name_part(cat) and ((level == "CATALOG" and sch is None and name == cat)
+                                     or (level == "SCHEMA" and _name_part(sch) and name == f"{cat}.{sch}"))
+            and row.get("full_name") is None and row.get("table_name") is None
+            and isinstance(who, str) and bool(who.strip()) and who == who.strip()
+            and row.get("ledger_key") == ledger_key({**row, "securable": name})
+            and row.get("dry_run") is False and row.get("added") is True and row.get("prior_held") is False)
+
+
 def _held(row: Mapping[str, Any]) -> bool:
-    return (is_installer_ledger_row(row) and not row.get("dry_run") and bool(row.get("added"))
-            and not row.get("prior_held")
-            and row.get("status") in (LEDGER_STATUS_GRANTED, LEDGER_STATUS_HANDBACK_READY))
+    return row.get("status") in (LEDGER_STATUS_GRANTED, LEDGER_STATUS_HANDBACK_READY) and _added_manage(row)
 
 
-def schema_states(manifest_rows: Iterable[Mapping[str, Any]]) -> Dict[str, Dict[str, int]]:
-    """``{catalog.schema: {state: count}}`` from manifest rows ``{catalog, schema, state}``."""
+def revoked_handbacks(ledger_rows: Iterable[Mapping[str, Any]]) -> List[Mapping[str, Any]]:
+    """Only unambiguous completed installer grants can close their runbook actions."""
+    rows = _unique_installer_rows(r for r in ledger_rows if is_installer_ledger_row(r))
+    return [r for r in rows if r.get("status") == LEDGER_STATUS_REVOKED
+            and r.get("revoked_at") is not None and _added_manage(r)]
+
+
+def complete_rows(rows: Sequence[Mapping[str, Any]]) -> bool:
+    """SQL window count is from the same snapshot, before transport chunking/truncation."""
+    return all(isinstance(r, Mapping) and str(r.get("scope_rows")) == str(len(rows)) for r in rows)
+
+
+def handback_members(manifest_rows: Iterable[Mapping[str, Any]]) -> Dict[str, str]:
+    """All members, never just terminal ones. An unlocatable member invalidates the read."""
+    rows = list(manifest_rows or ())
+    if not complete_rows(rows):
+        return {}
+    out = {}
+    for r in rows:
+        parts = [r.get(k) for k in ("catalog", "schema", "table_name")]
+        if not all(map(_name_part, parts)) or r.get("full_name") != ".".join(parts):
+            return {}
+        key = r["full_name"].lower()
+        if key in out:
+            return {}
+        state = r.get("state")
+        out[key] = state if isinstance(state, str) and r.get("operation_id", UNKNOWN) is None else UNKNOWN
+    return out
+
+
+def schema_states(manifest_rows: Iterable[Mapping[str, Any]],
+                  stored_scopes: Iterable[str] = ()) -> Dict[str, Dict[str, int]]:
+    """Keep known missing schemas visible; even a catalog grant must wait for them."""
     out: Dict[str, Dict[str, int]] = {}
-    for r in manifest_rows or []:
-        k = f"{r.get('catalog')}.{r.get('schema')}".lower()
-        st = r.get("state") or ""
-        out.setdefault(k, {})
-        out[k][st] = out[k].get(st, 0) + 1
+    for name, state in handback_members(manifest_rows).items():
+        if state not in TERMINAL_STATES and state not in IN_WINDOW_STATES:
+            state = UNKNOWN
+        counts = out.setdefault(name.rsplit(".", 1)[0], {})
+        counts[state] = counts.get(state, 0) + 1
+    seen = set()
+    for scope in stored_scopes:
+        if not isinstance(scope, str) or scope.count(".") != 1 or scope.lower() in seen:
+            return {}
+        seen.add(scope.lower())
+        cat, sch = scope_parts(scope.lower())
+        if not _name_part(cat) or (sch is not None and not _name_part(sch)) or scope.endswith("."):
+            return {}
+        if sch or not any(s.startswith(cat + ".") for s in out):
+            out.setdefault(scope.lower(), {})
     return out
 
 
@@ -1273,23 +1385,23 @@ def in_window(states: Mapping[str, int]) -> bool:
 
 
 def all_terminal(states: Mapping[str, int]) -> bool:
-    return bool(states) and all(s in TERMINAL_STATES for s, n in states.items() if n)
+    return isinstance(states, Mapping) and bool(states) and all(
+        s in TERMINAL_STATES and type(n) is int and n > 0 for s, n in states.items())
+
+
+def _scope_terminal(row: Mapping[str, Any], states: Mapping[str, Mapping[str, int]]) -> bool:
+    schemas = _schemas_of(row, states)
+    return bool(schemas) and all(all_terminal(states.get(s)) for s in schemas)
 
 
 def handback_ready_keys(ledger_rows: Iterable[Mapping[str, Any]],
                         states_by_schema: Mapping[str, Mapping[str, int]]) -> List[str]:
     """Installer MANAGE rows 07 marks ready: every table in their schema(s) is CLEANED or
     ROLLED_BACK (and at least one table exists)."""
-    out = []
-    for r in ledger_rows or []:
-        if not _held(r) or r.get("status") != LEDGER_STATUS_GRANTED:
-            continue
-        if " ".join(str(r.get("privilege") or "").upper().split()) != "MANAGE":
-            continue
-        schemas = _schemas_of(r, states_by_schema)
-        if schemas and all(all_terminal(states_by_schema.get(s) or {}) for s in schemas):
-            out.append(r["ledger_key"])
-    return sorted(out)
+    rows = _unique_installer_rows(ledger_rows)
+    states = _include_ledger_schemas(rows, states_by_schema)
+    return sorted(r["ledger_key"] for r in rows
+                  if _held(r) and r["status"] == LEDGER_STATUS_GRANTED and _scope_terminal(r, states))
 
 
 def handback_action_rows(ledger_rows: Iterable[Mapping[str, Any]], ready_keys: Iterable[str], *,
@@ -1325,16 +1437,22 @@ def handback_action_rows(ledger_rows: Iterable[Mapping[str, Any]], ready_keys: I
 
 def handback_plan(ledger_rows: Iterable[Mapping[str, Any]],
                   states_by_schema: Mapping[str, Mapping[str, int]],
-                  scopes: Sequence[str] = (), window_ends: Optional[Mapping[str, str]] = None) -> dict:
+                  scopes: Sequence[str] = (), window_ends: Optional[Mapping[str, str]] = None,
+                  audit_rows: Iterable[Mapping[str, Any]] = ()) -> dict:
     """What ``revoke_convert`` revokes (pure).
 
     With no ``scopes``: every installer Change row 07 marked ready, and ``waiting`` names the held
-    rows 07 has not marked yet. With ``scopes``: those scopes' rows. Either way a schema with a table
-    inside its convert → 14-day window is refused with that reason (and the date it becomes
-    possible, when ``window_ends`` knows it). Only rows the tool recorded as added are ever revoked.
+    rows 07 has not marked yet. Naming a scope selects rows but never proves readiness. Every
+    covered schema must be populated and terminal now; an old ready flag is not evidence.
     """
     revokes, refused, waiting = [], [], []
-    for r in ledger_rows or []:
+    try:
+        history = _latest_install_records(audit_rows, strict=True)
+    except ValueError:
+        history = None
+    rows = _unique_installer_rows(ledger_rows)
+    states_by_schema = _include_ledger_schemas(rows, states_by_schema)
+    for r in rows:
         if not _held(r):
             continue
         fqn = str(r.get("securable_name") or "").lower()
@@ -1351,11 +1469,16 @@ def handback_plan(ledger_rows: Iterable[Mapping[str, Any]],
         stmt = revoke_sql(r.get("privilege"), stype, r.get("securable_name"), r.get("grantee"))
         item = {"ledger_key": r["ledger_key"], "securable_type": stype, "securable": r.get("securable_name"),
                 "privilege": r.get("privilege"), "grantee": r.get("grantee"), "statement": stmt}
-        if busy:
+        if history is None or not _change_history_agrees(history, item):
+            refused.append({**item, "reason": "Installer grant history is ambiguous or conflicts with the ledger."})
+        elif busy:
             ends = sorted(v for v in ((window_ends or {}).get(s) for s in busy) if v)
-            when = f" It becomes possible after {ends[-1]}." if ends else ""
+            when = f" Recorded window estimate: {ends[-1]}." if ends else ""
             refused.append({**item, "reason": (f"{', '.join(busy)} has a table inside its 14-day rollback "
                                               f"window; rollback needs these rights.{when}")})
+        elif not _scope_terminal(r, states_by_schema):
+            refused.append({**item, "reason": f"{fqn} needs a complete, non-empty scope of unclaimed "
+                            "CLEANED or ROLLED_BACK tables. Refresh the manifest and check outstanding work."})
         else:
             revokes.append(item)
     return {"revokes": _revoke_order(revokes), "refused": refused, "waiting": sorted(set(waiting))}
@@ -1386,52 +1509,127 @@ def audit_detail(line: Mapping[str, Any], *, door: str, pid: str, added: Optiona
     return json.dumps(d, sort_keys=True)
 
 
-def granted_by_tool(audit_rows: Iterable[Mapping[str, Any]]) -> List[dict]:
-    """Grants the installer ran (``INSTALL_GRANT`` SUCCESS with ``added``) and has not revoked since
-    (no later ``INSTALL_REVOKE`` SUCCESS for the same grant). Newest record per grant wins."""
+def _latest_install_records(audit_rows: Iterable[Mapping[str, Any]], *, strict: bool = False) -> dict:
     latest: Dict[Tuple, Tuple[Any, str, dict]] = {}
+    seen = set()
     for r in audit_rows or []:
         if r.get("action") not in (AUDIT_INSTALL_GRANT, AUDIT_INSTALL_REVOKE) or r.get("phase") != _au.PHASE_SUCCESS:
             continue
         try:
             d = json.loads(r.get("detail") or "{}")
+            if not isinstance(d, dict) or not all(isinstance(d.get(k), str) and d[k].strip()
+                                                  for k in ("privilege", "securable_type", "securable", "grantee")):
+                raise ValueError("Incomplete grant identity")
         except (TypeError, ValueError):
-            continue
-        if not d.get("privilege"):
+            if strict:
+                raise ValueError("Unreadable installer grant history") from None
             continue
         k = line_key(d)
         ts = r.get("created_at") or ""
         prev = latest.get(k)
+        if strict and (not ts or (k, str(ts)) in seen):
+            raise ValueError("Ambiguous installer grant history")
+        seen.add((k, str(ts)))
         if prev is None or str(ts) >= str(prev[0]):
             latest[k] = (ts, r["action"], d)
+    return latest
+
+
+def granted_by_tool(audit_rows: Iterable[Mapping[str, Any]]) -> List[dict]:
+    """Identity drift considers even a successful grant with an unknown prior state."""
+    latest = _latest_install_records(audit_rows)
     return [d for _, act, d in latest.values() if act == AUDIT_INSTALL_GRANT and d.get("added")]
+
+
+def _change_history_agrees(history: dict, item: Mapping[str, Any]) -> bool:
+    # Older ledger writers coerced an unreadable prior state to False; do not let
+    # such a row overrule the actual audit evidence, or a later successful revoke.
+    record = history.get(line_key(item))
+    if record is None:
+        return True
+    _, action, detail = record
+    return (action == AUDIT_INSTALL_GRANT and detail.get("set") == SET_CHANGE
+            and detail.get("added") is True and detail.get("prior_held") is False)
+
+
+def _installer_sql_right(d: Mapping[str, Any]) -> bool:
+    """The non-Change SQL lines actually issued by grant_plan's installer executor."""
+    kind, level, privilege = d.get("set"), d["securable_type"], d["privilege"]
+    parts = d["securable"].split(".")
+    if len(parts) != {"CATALOG": 1, "SCHEMA": 2, "TABLE": 3}.get(level) or not all(map(_name_part, parts)):
+        return False
+    if kind == SET_READ:
+        return ((level == "CATALOG" and privilege == "USE CATALOG")
+                or (level in ("CATALOG", "SCHEMA") and privilege in ("USE SCHEMA", "SELECT")))
+    if kind == SET_LOOK:
+        return ((level == "CATALOG" and privilege == "BROWSE")
+                or (d["securable"] == "system" and privilege == "USE CATALOG")
+                or (level == "SCHEMA" and parts[0] == "system" and parts[1] in SYSTEM_SCHEMAS
+                    and privilege in ("USE SCHEMA", "SELECT")))
+    return kind == SET_CONTROL and (
+        (level == "CATALOG" and privilege in ("USE CATALOG", "CREATE SCHEMA"))
+        or (level == "SCHEMA" and privilege in ("USE SCHEMA", "SELECT"))
+        or (level == "TABLE" and privilege == "MODIFY" and parts[2] in RECORD_TABLES))
 
 
 def uninstall_plan(audit_rows: Iterable[Mapping[str, Any]], ledger_rows: Iterable[Mapping[str, Any]],
                    states_by_schema: Mapping[str, Mapping[str, int]], *,
                    installer: Optional[str] = None) -> dict:
-    """Every grant the tool made that is still held, in undo order; refused while any table is in
-    its convert → 14-day window. Never touches data.
+    """Every proven added grant still held, in undo order; no partial uninstall on uncertain scope.
 
     The installer's own access to the install records (their records self-grant) is ``kept``, not
     revoked: every revoke writes its audit row, so it cannot remove the access that writes it. Its
     statements are returned for the person to run last.
     """
-    busy = sorted(s for s, st in states_by_schema.items() if in_window(st))
+    def refuse(reason):
+        return {"revokes": [], "kept": [], "refused": reason}
+
+    rows = list(ledger_rows or ())
+    states_by_schema = _include_ledger_schemas(rows, states_by_schema)
+    busy = sorted(s for s, st in states_by_schema.items() if in_window(st or {}))
+    if busy:
+        return refuse(f"{len(busy)} schema(s) have a table inside its 14-day rollback window "
+                      f"({', '.join(busy[:5])}{'…' if len(busy) > 5 else ''}); uninstall waits until every "
+                      "table is CLEANED or ROLLED_BACK.")
+    if not states_by_schema or not all(all_terminal(st) for st in states_by_schema.values()):
+        return refuse("Uninstall needs a complete, non-empty manifest of unclaimed CLEANED or ROLLED_BACK tables.")
+    if len(_unique_installer_rows(rows)) != len(rows):
+        return refuse("Ambiguous installer ledger.")
+    try:
+        latest = _latest_install_records(audit_rows, strict=True)
+    except ValueError as ex:
+        return refuse(str(ex))
     seen = set()
     items = []
-    for r in ledger_rows or []:
+    for r in rows:
         if _held(r):
+            if not _scope_terminal(r, states_by_schema):
+                return refuse("The installer grant covers a missing or unfinished scope.")
             d = {"privilege": r.get("privilege"), "securable_type": r.get("securable_type"),
                  "securable": r.get("securable_name"), "grantee": r.get("grantee"), "set": SET_CHANGE}
+            if not _change_history_agrees(latest, d):
+                return refuse("Installer ledger and grant history disagree.")
             seen.add(line_key(d))
             items.append({**d, "ledger_key": r["ledger_key"]})
-    for d in granted_by_tool(audit_rows):
-        if str(d.get("securable_type")).upper() in API_SECURABLES:
+        elif r.get("status") != LEDGER_STATUS_REVOKED and not (r.get("added") is False and r.get("prior_held") is True):
+            return refuse("An installer grant has incomplete prior-state evidence.")
+    for key, (_, action, d) in latest.items():
+        if action != AUDIT_INSTALL_GRANT or d.get("added") is False or d.get("securable_type") in API_SECURABLES:
             continue  # job and folder permissions go with the deployment at `bundle destroy`
-        if line_key(d) not in seen:
-            seen.add(line_key(d))
-            items.append({k: d.get(k) for k in ("privilege", "securable_type", "securable", "grantee", "set")})
+        if d.get("added") is not True or d.get("prior_held") is not False:
+            return refuse("An installer grant has incomplete prior-state evidence.")
+        if d.get("set") == SET_CHANGE or d["privilege"] == "MANAGE":
+            if key not in seen:
+                return refuse("A Change grant lacks a matching active installer ledger row.")
+            continue
+        if not _installer_sql_right(d):
+            return refuse("Unknown installer grant.")
+        if d["set"] == SET_CONTROL and not installer:
+            return refuse("Cannot identify the installer's own control access.")
+        if d["set"] == SET_READ or (d["set"] == SET_LOOK and d["privilege"] == "BROWSE"):
+            if not _scope_terminal({**d, "securable_name": d["securable"]}, states_by_schema):
+                return refuse("A recorded installer scope has no terminal membership.")
+        items.append({k: d.get(k) for k in ("privilege", "securable_type", "securable", "grantee", "set")})
     kept = []
     for i in items:
         i["securable_type"] = str(i["securable_type"]).upper()
@@ -1439,10 +1637,7 @@ def uninstall_plan(audit_rows: Iterable[Mapping[str, Any]], ledger_rows: Iterabl
     if installer:
         kept = [i for i in items if same_principal(i["grantee"], installer) and i.get("set") == SET_CONTROL]
         items = [i for i in items if i not in kept]
-    reason = (f"{len(busy)} schema(s) have a table inside its 14-day rollback window "
-              f"({', '.join(busy[:5])}{'…' if len(busy) > 5 else ''}); uninstall waits until every "
-              "table is CLEANED or ROLLED_BACK.") if busy else None
-    return {"revokes": _revoke_order(items), "kept": _revoke_order(kept), "refused": reason}
+    return {"revokes": _revoke_order(items), "kept": _revoke_order(kept), "refused": None}
 
 
 def revoke_text(plan: Mapping[str, Any], pid: str, *, title: str, dry_run: bool = True) -> List[str]:
@@ -1490,11 +1685,19 @@ def _ts_lit(v: Any) -> str:
 
 
 _AUDIT_TYPES = dict(_au.AUDIT_COLUMNS)
+# Install runs before stage bootstrap and has no lifecycle claim. Keep the
+# historical named projection shared by the app, including on older installs.
+_INSTALL_AUDIT_COLUMNS = (
+    "audit_id", "full_name", "action", "phase", "from_state", "to_state", "operator", "runtime_version",
+    "sql_command", "pre_convert_version", "pre_convert_num_files", "pre_convert_size_bytes", "error_class",
+    "error_message", "detail", "start_time", "end_time", "created_at", "plan_run_id", "wave_id",
+    "actual_cores", "recommended_cores", "cluster_size_status", "job_id", "job_run_id",
+)
 
 
 def audit_insert_sql(catalog: str, schema: str, rows: Sequence[Mapping[str, Any]]) -> str:
-    """One INSERT for audit rows built with ``audit.build_audit_row``."""
-    cols = list(_au.AUDIT_COLUMN_NAMES)
+    """Installer audit projection, also usable before lifecycle schema evolution."""
+    cols = _INSTALL_AUDIT_COLUMNS
     vals = []
     for r in rows:
         parts = []
@@ -1513,13 +1716,14 @@ def install_audit_row(line: Mapping[str, Any], *, action: str, phase: str, door:
                       operator: Optional[str], now, added: Optional[bool] = None,
                       prior_held: Optional[bool] = None, error: Optional[str] = None,
                       grantor: Optional[str] = None, statement: Optional[str] = None) -> dict:
-    return _au.build_audit_row(
+    row = _au.build_audit_row(
         full_name=line.get("securable"), action=action, phase=phase, operator=operator,
         sql_command=statement or line.get("statement"),
         error_class=("INSTALL_GRANT_FAILED" if error else None), error_message=error,
         detail=audit_detail(line, door=door, pid=pid, added=added, prior_held=prior_held, grantor=grantor),
         start_time=now, end_time=now, created_at=now, wave_id=line.get("wave_id"),
     )
+    return {c: row[c] for c in _INSTALL_AUDIT_COLUMNS}
 
 
 SCOPE_COLUMNS: Tuple[Tuple[str, str], ...] = (
@@ -1574,7 +1778,7 @@ def scope_remove_sql(catalog: str, schema: str, scopes: Sequence[str], *, remove
 
 
 def stored_scopes_sql(catalog: str, schema: str) -> str:
-    return (f"SELECT {', '.join(SCOPE_COLUMN_NAMES)} FROM {scope_table_fqn(catalog, schema)} "
+    return (f"SELECT {', '.join(SCOPE_COLUMN_NAMES)}, count(*) OVER () AS scope_rows FROM {scope_table_fqn(catalog, schema)} "
             "WHERE removed_at IS NULL ORDER BY scope")
 
 
@@ -1633,17 +1837,25 @@ def ledger_status_sql(catalog: str, schema: str, keys: Sequence[str], *, status:
 
 
 def installer_ledger_sql(catalog: str, schema: str) -> str:
-    return (f"SELECT * FROM {catalog}.{schema}.ownership_ledger WHERE ledger_key LIKE "
-            f"'{LEDGER_PREFIX}|%' AND dry_run = false")
+    return (f"SELECT *, count(*) OVER () AS scope_rows FROM {catalog}.{schema}.ownership_ledger "
+            f"WHERE upper(ledger_key) LIKE '{LEDGER_PREFIX}|%' AND (dry_run = false OR dry_run IS NULL)")
 
 
 def install_audit_sql(catalog: str, schema: str) -> str:
-    return (f"SELECT action, phase, detail, created_at FROM {catalog}.{schema}.{_au.AUDIT_TABLE} "
+    return (f"SELECT action, phase, detail, created_at, count(*) OVER () AS scope_rows FROM {catalog}.{schema}.{_au.AUDIT_TABLE} "
             f"WHERE action IN ('{AUDIT_INSTALL_GRANT}', '{AUDIT_INSTALL_REVOKE}')")
 
 
 def manifest_states_sql(catalog: str, schema: str) -> str:
-    return f"SELECT catalog, schema, state FROM {catalog}.{schema}.table_manifest"
+    """Do not lose a table that still claims rights but is missing from the manifest."""
+    root = f"{catalog}.{schema}"
+    return (f"SELECT *, count(*) OVER () AS scope_rows FROM ("
+            f"SELECT catalog, schema, table_name, full_name, state, operation_id FROM {root}.table_manifest "
+            f"UNION ALL SELECT DISTINCT l.catalog, l.schema, l.table_name, l.full_name, 'UNKNOWN', NULL "
+            f"FROM {root}.ownership_ledger l WHERE (l.scope = 'TABLE' OR l.full_name IS NOT NULL) "
+            f"AND l.status IN ('GRANTED', 'LEASED') "
+            f"AND NOT EXISTS (SELECT 1 FROM {root}.table_manifest m WHERE m.full_name = l.full_name "
+            f"AND m.catalog = l.catalog AND m.schema = l.schema AND m.table_name = l.table_name)) members")
 
 
 def window_ends_sql(catalog: str, schema: str) -> str:

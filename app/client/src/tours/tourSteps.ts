@@ -1,7 +1,6 @@
 /**
  * Per-route guided-tour step DATA (onboarding Layer 4 / spec §8.2). Keyed by route pathname; each
- * step targets a stable `data-tour` anchor (decoupled from component internals — spec §8.2). Bump a
- * route's `version` when its screen materially changes to re-surface the tour once (spec §8.4).
+ * step targets a stable `data-tour` anchor. Versions identify the copy, never an invitation to start.
  * Pure data + one lookup — no React, no driver.js import here (TourProvider consumes this).
  */
 export interface TourStep {
@@ -19,43 +18,43 @@ export interface RouteTour {
 
 export const TOURS: Record<string, RouteTour> = {
   '/overview': {
-    version: 4,
+    version: 5,
     steps: [
       {
         element: '[data-tour="nav"]',
-        title: 'Your migration journey',
+        title: 'Find your way',
         description:
-          'The left rail is the path top-to-bottom: prepare tables (MIGRATE), watch runs and coverage (OBSERVE), and learn the concepts (LEARN). You are on Overview — home base.',
-      },
-      {
-        element: '[data-tour="overview-situation"]',
-        title: 'Where the migration stands',
-        description:
-          'Tables converted, tables checked, and tables still to go. Open Migration journey to see where your tables are now. No number is guessed.',
-      },
-      {
-        element: '[data-tour="focus-picker"]',
-        title: 'Work on one schema',
-        description:
-          'Beside the schema list: pick a schema to follow only its waves, one at a time. Every check stays the same. The step for everyone changes only when your team pins a schema.',
+          'Migration shows your next review. Find a specific table in Tables, check issues in Needs attention and inspect job runs in Activity. Open Advanced for waves, workloads and recovery options.',
       },
       {
         element: '[data-tour="overview-next"]',
         title: 'Your next step',
         description:
-          'The step we recommend now. Press its button to run it. Nothing runs on its own. Refresh recommendation picks the step again and changes no tables.',
+          'Review the scope, impact and outstanding work before confirming a step. If a run was interrupted, inspect the original run first.',
+      },
+      {
+        element: '[data-tour="focus-picker"]',
+        title: 'Work on one schema',
+        description:
+          'Focus changes your view, not the safety checks. Team pins can influence the order of recommendations without approving a conversion.',
+      },
+      {
+        element: '[data-tour="overview-situation"]',
+        title: 'Where the migration stands',
+        description:
+          'Conversion moves a table to managed storage. Validation checks the result. You still need to restart and verify affected streams and review any remaining work.',
       },
       {
         element: '[data-tour="run-controls"]',
-        title: 'Live status & refresh',
+        title: 'Check status',
         description:
-          'The run pill shows what is executing right now; Re-read pulls the latest control-plane state on demand.',
+          'Refreshing status is read-only. Recomputing a recommendation starts a job that updates migration records. Check the original run to verify its outcome.',
       },
       {
         element: '[data-tour="tour-button"]',
         title: 'Replay anytime',
         description:
-          'Reopen this walkthrough from here on any screen that has one. Dismissing it only stops the once-only auto-start.',
+          'Choose Take a tour on any page that offers a walkthrough. You can leave at any time with Escape.',
       },
     ],
   },
@@ -64,38 +63,38 @@ export const TOURS: Record<string, RouteTour> = {
     steps: [
       {
         element: '[data-tour="convert-scope"]',
-        title: 'Convert by scope',
+        title: 'Find a wave',
         description:
-          'The only action here that changes tables. Scope by schema (optionally a bucket) or by explicit wave ids — never both. The job re-checks every safety gate before it mutates.',
+          'Filter by schema or bucket to find one wave. The review is read-only. Check included and excluded tables, workloads and reader warnings. Conversion requires Serverless or Databricks Runtime 17.3 LTS or later.',
       },
       {
         element: '[data-tour="convert-gate"]',
-        title: 'The safety gate',
+        title: 'Review conversion',
         description:
-          'The Convert button opens the one gate that runs SET MANAGED. Open it and read the primer at the top — it names the safety checks (readiness, permissions, freeze), lists exactly which tables change, and what is and isn’t disrupted. You confirm by typing the scope; the job re-checks every gate before it mutates.',
+          'Check recent maintenance and confirm compaction is paused through conversion. Separately check VACUUM across all clients. None may have run during the lookback (default 120 minutes). None may be active or scheduled through conversion. Type the wave ID to confirm.',
       },
       {
         element: '[data-tour="convert-preview"]',
         title: 'Read-only readiness board',
         description:
-          'Review which waves are ready versus UNEVALUATED before converting. UNEVALUATED means no gate has run yet — run a dry-run to earn a verdict; the app never fabricates a GO.',
+          'Past checks are not approval. The job checks again before conversion. If evidence is missing or a conversion was interrupted, inspect the wave and its original run.',
       },
     ],
   },
   '/waves': {
-    version: 1,
+    version: 2,
     steps: [
       {
         element: '[data-tour="waves-next"]',
-        title: 'Next convert',
+        title: 'Available groups',
         description:
-          'The lowest-order runnable wave — the safe one to convert next. A blocked lower-order wave does not gate it.',
+          'Use Migration for the current recommendation. A wave’s position in the plan does not tell you whether to convert it.',
       },
       {
         element: '[data-tour="waves-board"]',
         title: 'The wave board',
         description:
-          'Every wave in the current plan, grouped by schema. Open a wave to see its member tables; converting always lists exactly what it will change and is reversible for 14 days.',
+          'Open a wave to inspect its tables and follow-up work. Rollback requires a separate eligibility review. It must start before 14 days elapse from the proven conversion intent start.',
       },
     ],
   },
@@ -104,9 +103,9 @@ export const TOURS: Record<string, RouteTour> = {
     steps: [
       {
         element: '[data-tour="workstreams-grid"]',
-        title: 'Problem tracks',
+        title: 'Review related work',
         description:
-          'Each tile is one kind of problem to fix, such as streams, outside writers, or path access. Open a tile to see its tables and the steps that fix them. Nothing here converts a table.',
+          'The same table can appear in several workstreams. Review the evidence for each signal, from path access to maintenance. An empty list does not rule out other dependencies.',
       },
     ],
   },
@@ -114,5 +113,5 @@ export const TOURS: Record<string, RouteTour> = {
 
 /** The route's tour, or null when a route has none (the header button then hides). */
 export function tourForRoute(pathname: string): RouteTour | null {
-  return TOURS[pathname] ?? null;
+  return TOURS[pathname.replace(/\/+$/, '').toLowerCase()] ?? null;
 }

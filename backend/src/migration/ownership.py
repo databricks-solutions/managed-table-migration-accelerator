@@ -15,10 +15,12 @@ nothing.
 from __future__ import annotations
 
 import time
+from collections import Counter
 from typing import Iterable, Optional
 
 from . import actions as _ac  # KIND_*, action_key, scope_ref, SCOPE_TABLE (one-way import; no cycle)
 from . import concurrency as _cc
+from . import provision as _pv
 
 # comms_feed.ownership_change vocabulary. New plans write NONE (ownership never changes; the
 # convert permission lives in convert_authority). LEASE / JOIN_GROUP survive in older plans and
@@ -74,7 +76,7 @@ def owner_verified(live_owner, expected) -> bool:
     principal is a SQL identifier, so UC resolves ``OWNER TO `Ann@x.com``` to the same principal
     and reads it back as stored (``ann@x.com``); an exact compare could never verify that lease.
     """
-    if live_owner is None or expected is None:
+    if not all(isinstance(v, str) and v.strip() for v in (live_owner, expected)):
         return False
     return str(live_owner).strip().casefold() == str(expected).strip().casefold()
 
@@ -359,7 +361,7 @@ def restore_op_from_ledger(ledger_row: dict) -> dict:
     never to an unknown owner (SR7). Mirrors ``executor.restore_op_from_ledger``.
     """
     prior_owner = ledger_row.get("prior_owner")
-    should_act = bool(prior_owner)
+    should_act = isinstance(prior_owner, str) and bool(prior_owner.strip())
     reason = ("restore ownership to the captured original owner"
               if should_act else
               "prior owner unknown — cannot restore (never guess an owner); leave leased + surface")
@@ -378,9 +380,34 @@ def restore_op_from_ledger(ledger_row: dict) -> dict:
     }
 
 
+def read_handback_manifest(spark, manifest_catalog: str, manifest_schema: str) -> list[dict]:
+    """Unfiltered population for a revoke or legacy lease check; a failed read must propagate."""
+    sql = _pv.manifest_states_sql(manifest_catalog, manifest_schema)
+    return [r.asDict() for r in spark.sql(sql).collect()]
+
+
+def _ledger_member(row: dict) -> bool:
+    return (row.get("scope") == _ac.SCOPE_TABLE and isinstance(row.get("full_name"), str)
+            and row["full_name"].split(".") == [row.get(k) for k in ("catalog", "schema", "table_name")])
+
+
+def legacy_restore_allowed(row: dict, leased_rows: Iterable[dict], manifest_rows: Iterable[dict],
+                           live_owner: Optional[str]) -> bool:
+    """07 dispatch guard. A legacy lease never authorizes overwriting a third party's ownership."""
+    if (not _ledger_member(row) or row.get("op_kind") != OP_LEASE or row.get("status") != LEDGER_LEASED
+            or row.get("dry_run") is not False or row.get("ledger_key") != ledger_key(row["full_name"])
+            or not restore_op_from_ledger(row)["should_act"] or not owner_verified(live_owner, row.get("new_owner"))
+            or owner_verified(live_owner, row.get("prior_owner"))):
+        return False
+    fn = row["full_name"].lower()
+    matching = [r for r in leased_rows or () if str(r.get("full_name")).lower() == fn
+                or r.get("ledger_key") == row["ledger_key"]]
+    return matching == [row] and _pv.handback_members(manifest_rows).get(fn) == "CLEANED"
+
+
 def set_owner_sql(full_name: str, owner: str) -> str:
     """The executable (no trailing ';') ALTER OWNER statement for spark.sql (pure)."""
-    return f"ALTER TABLE {full_name} OWNER TO `{owner}`"
+    return f"ALTER TABLE {full_name} OWNER TO `{owner.replace('`', '``')}`"
 
 
 def read_table_owner(spark, full_name: str):
@@ -400,7 +427,7 @@ def read_table_owner(spark, full_name: str):
         ).collect()
     except Exception:  # noqa: BLE001
         return None
-    if not rows:
+    if len(rows) != 1:
         return None
     return rows[0]["table_owner"]
 
@@ -545,44 +572,57 @@ def held_directly(grant_rows: Iterable[dict], securable_type: str, privilege: st
 def _revocable(r: dict) -> bool:
     # Table-scoped Authorize rows only: the installer's schema/catalog MANAGE rows (``INSTALL|…``)
     # are handed back by a person (revoke_convert) — the convert identity cannot revoke its own.
-    return (r.get("op_kind") == OP_GRANT and r.get("status") == LEDGER_GRANTED and not r.get("dry_run")
-            and bool(r.get("added")) and not r.get("prior_held")
-            and (r.get("scope") or _ac.SCOPE_TABLE) == _ac.SCOPE_TABLE
-            and not str(r.get("ledger_key") or "").startswith("INSTALL|"))
+    if not (_ledger_member(r) and r.get("op_kind") == OP_GRANT and r.get("status") == LEDGER_GRANTED
+            and r.get("dry_run") is False and r.get("added") is True and r.get("prior_held") is False
+            and isinstance(r.get("grantee"), str) and r["grantee"].strip() and r["grantee"].strip() == r["grantee"]
+            and r.get("ledger_key") == grant_ledger_key(r["full_name"], r)):
+        return False
+    level = r.get("securable_type")
+    target = {"TABLE": r["full_name"], "SCHEMA": f"{r['catalog']}.{r['schema']}", "CATALOG": r["catalog"]}
+    allowed = {"TABLE": ("SELECT", "MODIFY", "MANAGE"), "SCHEMA": ("USE SCHEMA",), "CATALOG": ("USE CATALOG",)}
+    return r.get("privilege") in allowed.get(level, ()) and r.get("securable_name") == target[level]
 
 
-def revoke_plan(granted_rows: Iterable[dict], terminal_full_names: Iterable[str]) -> dict:
-    """What cleanup may revoke (pure).
+def revoke_plan(granted_rows: Iterable[dict], manifest_rows: Iterable[dict]) -> dict:
+    """07 plans one revoke per physical grant over the *whole* securable.
 
-    Only real (``dry_run=false``), ``GRANTED`` rows with ``added=true`` and ``prior_held`` not
-    true are candidates. A privilege is shared when several tables recorded the same grant (USE
-    CATALOG / USE SCHEMA on a common parent): it is revoked once, only when EVERY table that
-    recorded it is terminal, so a sibling still converting keeps its access. Returns ``revokes``
-    (one per grant, in :func:`authority.revoke_order`, each with its ``ledger_keys`` and
-    ``full_names``) and ``held_back`` (grants a terminal table recorded that a non-terminal
-    sibling still needs)."""
+    Pass ``read_handback_manifest`` rows, not the former filtered terminal names. The latter
+    cannot exclude an unrecorded sibling or a live claim. Re-plan immediately before each effect.
+    ``full_names`` remains the audit/ledger attribution, not the full dependency set.
+    """
     from . import authority as _authz  # noqa: PLC0415
 
-    terminal = set(terminal_full_names or ())
+    members = _pv.handback_members(manifest_rows)
+    unsafe = set()
+    for name, state in members.items():
+        if state not in _pv.TERMINAL_STATES:
+            unsafe.update((name, name.rsplit(".", 1)[0], name.split(".")[0]))
     groups: dict = {}
+    conflicts = set()
+    counts = Counter()
     for r in granted_rows or []:
-        if not _revocable(r):
+        if r.get("status") != LEDGER_GRANTED or r.get("dry_run") is True or _pv.is_installer_ledger_row(r):
             continue
-        k = (str(r.get("securable_type") or "").upper(), r.get("securable_name"),
-             _norm_priv(r.get("privilege")), r.get("grantee"))
-        g = groups.setdefault(k, {"securable_type": k[0], "securable_name": k[1],
-                                  "privilege": r.get("privilege"), "grantee": k[3],
+        k = (str(r.get("securable_type") or "").upper(), str(r.get("securable_name") or "").lower(),
+             _norm_priv(r.get("privilege")), str(r.get("grantee") or "").strip().casefold())
+        counts[str(r.get("ledger_key") or "").casefold()] += 1
+        if not _revocable(r):
+            conflicts.add(k)
+            continue
+        g = groups.setdefault(k, {"securable_type": k[0], "securable_name": r["securable_name"],
+                                  "privilege": r["privilege"], "grantee": r["grantee"],
                                   "ledger_keys": [], "full_names": []})
         g["ledger_keys"].append(r["ledger_key"])
-        g["full_names"].append(r.get("full_name"))
+        g["full_names"].append(r["full_name"])
     revokes, held_back = [], []
-    for g in groups.values():
+    for k, g in groups.items():
         g["full_names"] = sorted(set(g["full_names"]))
         g["ledger_keys"] = sorted(g["ledger_keys"])
         g["statement"] = _authz.revoke_statement(g)
-        if all(fn in terminal for fn in g["full_names"]):
+        if (k not in conflicts and k[1] not in unsafe and all(fn.lower() in members for fn in g["full_names"])
+                and all(counts[key.casefold()] == 1 for key in g["ledger_keys"])):
             revokes.append(g)
-        elif any(fn in terminal for fn in g["full_names"]):
+        else:
             held_back.append(g)
     return {"revokes": _authz.revoke_order(revokes), "held_back": held_back}
 
@@ -591,11 +631,17 @@ def restore_actions_to_close(granted_rows: Iterable[dict], revoked_keys: Iterabl
     """RESTORE_OWNERSHIP action keys for tables whose every added grant was revoked this run (pure)."""
     revoked = set(revoked_keys or ())
     keys_by_fn: dict = {}
+    unresolved = set()
     for r in granted_rows or []:
-        if _revocable(r) and r.get("full_name"):
-            keys_by_fn.setdefault(r["full_name"], set()).add(r["ledger_key"])
+        fn = r.get("full_name")
+        if not fn or r.get("status") != LEDGER_GRANTED or r.get("dry_run") is True:
+            continue
+        if _revocable(r):
+            keys_by_fn.setdefault(fn, set()).add(r["ledger_key"])
+        elif not (r.get("added") is False and r.get("prior_held") is True):
+            unresolved.add(fn.lower())
     return sorted(paired_action_key({"full_name": fn}) for fn, keys in keys_by_fn.items()
-                  if keys and keys <= revoked)
+                  if fn.lower() not in unresolved and keys <= revoked)
 
 
 def authorize_preview(ops_by_table: dict) -> list[str]:

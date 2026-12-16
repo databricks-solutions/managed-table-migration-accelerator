@@ -1,5 +1,5 @@
 import type { Application, Request, Response } from 'express';
-import { triggerAlias, TriggerError, resolveRunPageUrl } from '../jobs/trigger-alias.js';
+import { requiresJobReview, triggerAlias, TriggerError, resolveRunPageUrl } from '../jobs/trigger-alias.js';
 
 /**
  * Custom job trigger route. The C-spike proved the AppKit jobs plugin cannot send
@@ -32,6 +32,11 @@ export function registerJobTriggerRoute(app: Application): void {
       const requestId = body.request_id;
       if (typeof requestId !== 'string' || !UUID_RE.test(requestId)) {
         res.status(400).json({ error: 'request_id is required (client-generated UUID)' });
+        return;
+      }
+      // Never silently discard a conflicting selector outside the reviewed params.
+      if (requiresJobReview(alias) && Object.keys(body).some((k) => k !== 'request_id' && k !== 'params')) {
+        res.status(400).json({ error: 'Reviewed job requests accept only request_id and params.' });
         return;
       }
       const result = await triggerAlias(alias, body.params ?? {}, { headers: req.headers, requestId });

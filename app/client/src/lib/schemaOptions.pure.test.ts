@@ -59,6 +59,18 @@ describe('schemaOptions', () => {
     expect(sales.tableCount).toBe(15);
   });
 
+  it('adds AppKit decimal counts for the inherited schema without concatenating them', () => {
+    const [sales] = schemaOptions(['1', '118', '2'].map((total_tables) => ({
+      ...row('main.sales'), total_tables,
+    })));
+    expect(sales).toMatchObject({ value: 'main.sales', waveCount: 3, tableCount: 121 });
+  });
+
+  it.each([null, '', 'not recorded', Number.MAX_SAFE_INTEGER])('withholds partial or unsafe totals (%s)', (total_tables) => {
+    const [sales] = schemaOptions([{ ...row('main.sales'), total_tables }, row('main.sales', 'sales', 1, 2)]);
+    expect(sales.tableCount).toBeNull();
+  });
+
   it('is searchable by schema and group_key', () => {
     const [o] = schemaOptions([row('cat.sales', 'cat.sales', 1, 1)]);
     expect(o.keywords).toContain('cat.sales');

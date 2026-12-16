@@ -95,6 +95,7 @@ from datetime import datetime, timezone
 
 from migration import actions as ax
 from migration import audit as au
+from migration import lifecycle as lc
 from migration import manifest as mf
 from migration import path_access as pa
 from migration import scoping as scp
@@ -131,11 +132,14 @@ mf.reconcile_manifest_columns(spark, MANIFEST_CATALOG, MANIFEST_SCHEMA)
 # reading/writing by path (held until name-based or opted in; an opted-in table can still
 # reach CLEAN once its code moves to name-based access).
 targets = spark.table(manifest_fqn).select(
+    "state", "state_revision", "operation_id",
     "full_name", "storage_location", "has_path_based_access", "path_access_entities",
     "eligibility", "blockers", "path_redirect_verdict", "path_access_scan_status",
     "path_access_clean_at", "path_access_located_sources", "path_access_last_seen_at",
 ).where(pa.SCAN_TARGET_PREDICATE).collect()
 print(f"Tables held for path-based access: {len(targets)}")
+if not targets:
+    dbutils.notebook.exit("skipped: no path-access tables to scan")
 
 # COMMAND ----------
 
@@ -344,21 +348,20 @@ for src in sources:
             location_rows.append(row)
 
 
-# Full rebuild (idempotent) — mirror streaming_plan's overwrite pattern.
-# Explicit schema in both branches: a column can be all-NULL, which would otherwise
-# break Spark type inference (CANNOT_DETERMINE_TYPE).
+# Only replace evidence for the tables we actually scanned, even when there are zero hits.
+# The export can take a long time: claim the original snapshots, never a fresh selection.
 _pal_schema = ",".join(f"{n} {t}" for n, t in ss.PATH_ACCESS_LOCATIONS_COLUMNS)
-if location_rows:
-    rows_df = spark.createDataFrame(
-        [{c: r.get(c) for c in ss.PATH_ACCESS_LOCATIONS_COLUMN_NAMES} for r in location_rows],
-        schema=_pal_schema,
-    )
-else:
-    rows_df = spark.createDataFrame([], schema=_pal_schema)
-rows_df.write.mode("overwrite").option("overwriteSchema", "true").saveAsTable(locations_fqn)
+rows_df = spark.createDataFrame(
+    [{c: r.get(c) for c in ss.PATH_ACCESS_LOCATIONS_COLUMN_NAMES} for r in location_rows],
+    schema=_pal_schema,
+)
+scan_scope = scp.full_name_in_predicate([r["full_name"] for r in targets])
+OPERATOR = spark.sql("SELECT current_user() AS u").collect()[0]["u"]
+au.ensure_audit_table(spark, MANIFEST_CATALOG, MANIFEST_SCHEMA)
+scan_claim = lc.claim(spark, MANIFEST_CATALOG, MANIFEST_SCHEMA, targets, stage="scan", operator=OPERATOR)
+scan_claim.verify()
+rows_df.write.mode("overwrite").option("replaceWhere", scan_scope).saveAsTable(locations_fqn)
 print(f"Wrote {len(location_rows)} path-access location rows to {locations_fqn}")
-
-display(spark.table(locations_fqn).orderBy("full_name", "source_path", "line_number"))
 
 # COMMAND ----------
 
@@ -394,22 +397,23 @@ for tbl in targets:
         last_seen_at=d.get("path_access_last_seen_at"),
         now=scan_now,
     )
-    verdict_rows.append({
+    verdict = {
         "full_name": d["full_name"],
         "path_access_scan_status": v["status"],
         "path_access_clean_at": v["clean_at"],
         "path_access_located_sources": pa.serialize_located_sources(v["located_sources"]),
         "path_access_scan_notes": "; ".join(v["notes"]) or None,
         "updated_at": scan_now,
-    })
+    }
+    verdict_rows.append(verdict)
     if v["status"] == pa.SCAN_CLEAN:
         clean_rows.append({
-            "full_name": d["full_name"],
+            **verdict,
             **pa.clean_reconcile(d.get("eligibility"), d.get("blockers"), d.get("path_redirect_verdict")),
-            "updated_at": scan_now,
         })
         audit_rows.append(au.build_audit_row(
             full_name=d["full_name"], action=au.ACTION_PATH_ACCESS_CLEAN, phase=au.PHASE_SUCCESS,
+            operation_id=scan_claim.operation_id, operator=OPERATOR,
             detail=f"located in {pa.serialize_located_sources(v['located_sources'])}; "
                    f"re-scanned without the path; clean_at={v['clean_at'].isoformat()}",
             created_at=scan_now,
@@ -420,26 +424,32 @@ SCAN_UPDATE_COLS = [
     "path_access_scan_notes", "updated_at",
 ]
 CLEAN_UPDATE_COLS = [
+    *SCAN_UPDATE_COLS,
     "has_path_based_access", "path_redirect_verdict", "path_redirect_eligible", "eligibility",
-    "blockers", "updated_at",
+    "blockers",
 ]
-mf.merge_manifest_columns(spark, MANIFEST_CATALOG, MANIFEST_SCHEMA, verdict_rows, SCAN_UPDATE_COLS)
+scan_claim.finish([r for r in verdict_rows if r["path_access_scan_status"] != pa.SCAN_CLEAN],
+                  SCAN_UPDATE_COLS)
 
-# Audit first, then lift the holds, then retire the queue items the verdict made obsolete.
+# The watermark and hold removal are one conditional write, after the audit.
 if clean_rows:
-    au.ensure_audit_table(spark, MANIFEST_CATALOG, MANIFEST_SCHEMA)
+    scan_claim.verify()
     au.append_audit_rows(spark, MANIFEST_CATALOG, MANIFEST_SCHEMA, audit_rows)
-    mf.merge_manifest_columns(spark, MANIFEST_CATALOG, MANIFEST_SCHEMA, clean_rows, CLEAN_UPDATE_COLS)
+    scan_claim.advance(clean_rows, CLEAN_UPDATE_COLS)
     if spark.catalog.tableExists(ax.actions_fqn(MANIFEST_CATALOG, MANIFEST_SCHEMA)):
         open_fixes = ax.read_open_actions_of_kind(
             spark, MANIFEST_CATALOG, MANIFEST_SCHEMA, ax.KIND_FIX_PATH_ACCESS,
             where_predicate=scp.full_name_in_predicate([r["full_name"] for r in clean_rows]),
         )
+        scan_claim.verify()
         retired = ax.mark_obsolete(
             spark, MANIFEST_CATALOG, MANIFEST_SCHEMA, [a["action_key"] for a in open_fixes],
             updated_at=scan_now,
         )
         print(f"Retired {retired} open FIX_PATH_ACCESS action(s) on CLEAN tables")
+    scan_claim.release()
+
+display(spark.table(locations_fqn).where(scan_scope).orderBy("full_name", "source_path", "line_number"))
 
 verdict_counts: dict = {}
 for r in verdict_rows:
@@ -493,7 +503,7 @@ def _workspace_id():
 _host = _workspace_host()
 _wid = _workspace_id()
 _link_rows = (
-    spark.table(locations_fqn)
+    spark.table(locations_fqn).where(scan_scope)
     .orderBy("full_name", "source_path", "line_number")
     .limit(200)
     .collect()

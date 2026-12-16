@@ -260,13 +260,35 @@ def current_metastore_id(spark) -> Optional[str]:
     return _scalar(spark, "SELECT current_metastore()")
 
 
+def required_workspace_ids(spark, manifest_catalog: str, manifest_schema: str) -> list[str]:
+    """Ownership gates require both sources. Only a successful all-blank read means no IDs."""
+    from .manifest import manifest_fqn
+    from .writers import canonical_workspace_id
+
+    # One UNION so neither source can silently disappear from the decision.
+    rows = spark.sql(
+        f"SELECT workspace_id AS w FROM {run_ledger_fqn(manifest_catalog, manifest_schema)} "
+        "WHERE workspace_id IS NOT NULL AND trim(workspace_id) <> '' "
+        f"UNION SELECT discovered_in_workspace_id AS w FROM {manifest_fqn(manifest_catalog, manifest_schema)} "
+        "WHERE discovered_in_workspace_id IS NOT NULL AND trim(discovered_in_workspace_id) <> ''"
+    ).collect()
+    if not isinstance(rows, list):
+        raise ValueError("Malformed federation evidence")
+    ids = []
+    for row in rows:
+        value = row["w"]
+        if not isinstance(value, str) or canonical_workspace_id(value.strip()) is None:
+            raise ValueError("Malformed federation workspace ID")
+        ids.append(value.strip())
+    return ids
+
+
 def distinct_workspace_ids(spark, manifest_catalog: str, manifest_schema: str) -> list:
     """Distinct non-null workspace ids that have EVER written the control plane, unioned from
     ``profiler_run_ledger.workspace_id`` and ``table_manifest.discovered_in_workspace_id``.
 
-    Fed to :func:`reconcile.has_federation_evidence` so the convert/dry-run ownership guard can
-    tell a genuinely federated estate (>1 workspace) from a single-workspace install. Best-effort:
-    an unreadable table contributes nothing (federation defaults to "not seen") rather than raising.
+    Best-effort dry-run prediction only: an unreadable table contributes nothing.
+    Convert and rollback must use :func:`required_workspace_ids` instead.
     """
     ids: set = set()
     for fqn, col in (

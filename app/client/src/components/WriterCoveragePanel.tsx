@@ -65,10 +65,10 @@ export function WriterCoveragePanel({ gateRows }: { gateRows: GateRows }) {
                 <span className="font-mono">{waveId}</span>
                 <span>
                   {c.writer === 'covered'
-                    ? 'writers stopped'
+                    ? 'recorded writer stop check passed · not live status'
                     : c.writer === 'gap'
-                      ? `${c.writerGaps ?? '?'} writer${c.writerGaps === 1 ? '' : 's'} uncovered`
-                      : 'not evaluated'}
+                      ? `writer stop not verified · reported gaps: ${c.writerGaps ?? '?'}`
+                      : 'no writer stop check available'}
                 </span>
               </div>
               {c.writer === 'gap' && c.writerReason ? (

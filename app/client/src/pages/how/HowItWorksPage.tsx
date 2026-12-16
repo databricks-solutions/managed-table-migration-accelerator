@@ -10,11 +10,13 @@ import { useInView } from '../../hooks/useInView';
 import './how.css';
 import { ModuleHeading } from './components/ModuleHeading';
 import { SECTION_COPY } from '../../lib/sectionCopy';
+import { HOW_HELP, HOW_LABELS, HOW_LINKS, HOW_RULES, HOW_SECTIONS } from './howCopy';
+import { ReviewLinks } from './components/ReviewLinks';
 
 /**
  * How it works — the landing. A single bird's-eye "estate map" (EstateMap) narrated by scroll:
  * one pinned graphic advances through the lifecycle as the reader scrolls the steps, then the
- * safety rail and the three deep-dive modules. Static/educational (no query data). Terminology
+ * safety rail and the four deep-dive modules. Static/educational (no query data). Terminology
  * matches the App and backend verbatim (Workstreams, Convert, freeze) — never "papercuts".
  * The narrative text below is the accessible source of truth; EstateMap is aria-hidden.
  */
@@ -22,108 +24,98 @@ import { SECTION_COPY } from '../../lib/sectionCopy';
 const STEPS: ScrollStep[] = [
   {
     id: 'discover',
-    title: 'Discover — one estate scan',
+    title: HOW_LABELS.discover,
     body: (
       <>
-        <code className="font-mono text-[12px]">job_00_profiler</code> scans the whole estate — Unity
-        Catalog metadata, <code className="font-mono text-[12px]">DESCRIBE DETAIL</code>, lineage,
-        history, consumer runtimes, sharing — builds the manifest and seeds the Workstreams queue.
-        You approve, the app dispatches, the jobs read. Nothing changes yet.
+        Check Migration first. Another operator may have already assessed these tables.
+        Find a table in Tables, review issues in Needs attention and inspect runs in Activity.
+        The profiler checks Unity Catalog metadata, history, sharing and sampled lineage. {HOW_HELP.assessment}
       </>
     ),
   },
   {
     id: 'plan',
-    title: 'Plan — tables become waves',
+    title: HOW_LABELS.plan,
     body: (
       <>
         <code className="font-mono text-[12px]">job_02_wave_planner</code> groups eligible tables into
-        ordered, capped batches — waves — and records them in the control tables. One plan at a time:
-        wave-scoped reads pin a single plan snapshot rather than mixing plans.
+        waves. Each belongs to one plan. A small pilot limits the first change.
+        Check held tables separately, even if the plan is finished.
       </>
     ),
   },
   {
     id: 'prepare',
-    title: 'Prepare: dry run, then optionally freeze and authorize',
+    title: HOW_LABELS.prepare,
     body: (
       <>
-        <code className="font-mono text-[12px]">job_03_dry_run</code> runs 15 checks per table
-        (<code className="font-mono text-[12px]">DRY_RUN_OK</code> or <code className="font-mono text-[12px]">BLOCKED</code>).
-        Where a writer is live, <code className="font-mono text-[12px]">job_03c_freeze</code> pauses the
-        compaction job, disables Predictive Optimization, and stops streams — recording prior state so it
-        can be restored exactly. And where the convert identity is missing a permission,{' '}
-        <code className="font-mono text-[12px]">job_03d_lease_ownership</code> (Authorize) grants it only
-        what it is missing and records each grant. Ownership never changes. Both are separate launches,
-        and both are reversible.
+        A dry run checks the schema, which may include other waves. A pass alone does not approve conversion.
+        Preview shared workloads and coordinate manual stops. Approve any pauses and missing grants separately.
+        A preview is not proof that a job stopped.
+        <ReviewLinks review="workloads" />
       </>
     ),
   },
   {
     id: 'convert',
-    title: 'Convert — the one gate, fails closed',
+    title: HOW_LABELS.convert,
     body: (
       <>
-        <code className="font-mono text-[12px]">job_04_convert</code> runs{' '}
-        <code className="font-mono text-[12px]">ALTER TABLE … SET MANAGED</code>. It re-verifies every gate
-        at mutation time and <strong>fails closed</strong> if a schedulable compaction actor or an
-        attributed stream is still live, or if the convert identity is not authorized for a table. This is the only
-        step that changes a table — Guided and Expert are two modes, one gate.
+        {HOW_HELP.review} {HOW_HELP.maintenance} Check reader warnings and type the exact ID before approving.
+        The job rechecks live conditions before changing tables.
+        <ReviewLinks review="convert" />
       </>
     ),
   },
   {
     id: 'validate',
-    title: 'Validate — prove it, then finish the wave',
+    title: HOW_LABELS.validate,
     body: (
       <>
-        <code className="font-mono text-[12px]">job_05_validate</code> (read-only) compares the managed
-        table to its pre-convert snapshot: <code className="font-mono text-[12px]">CONVERTED → VALIDATED</code>.
-        Then the wave finishes with whichever steps apply, in order:{' '}
-        <code className="font-mono text-[12px]">job_05b</code> unfreezes what the freeze paused and restarts
-        streams, <code className="font-mono text-[12px]">job_08</code> re-shares Delta Sharing tables,{' '}
-        <code className="font-mono text-[12px]">job_08b</code> settles external readers (UC open APIs first,
-        Compatibility Mode only for a reader that cannot use them),
-        and <code className="font-mono text-[12px]">job_08c</code> turns on automatic liquid clustering
-        (Predictive Optimization is already on after the convert). Overview recommends each of these for the wave you just converted (the{' '}
-        <em>Finishing</em> stage) before it suggests a new wave. A re-share or Compat step the tool can&apos;t
-        close yet can be <strong>deferred</strong> with a reason: it stops holding the wave, stays on the runbook,
-        and can be reopened.
+        {HOW_HELP.outcome} Validation compares managed tables to their original snapshots.
+        A failed required check leaves a table converted but not validated. {HOW_HELP.uncertain}
+        <ReviewLinks review="results" />
+      </>
+    ),
+  },
+  {
+    id: 'finish',
+    title: HOW_LABELS.unfreeze,
+    body: (
+      <>
+        {HOW_HELP.restart} {HOW_HELP.forward} Review sharing, external readers and optimization separately.
+        Only sharing and external reader decisions can be deferred with a reason.
+        <ReviewLinks review="workloads" />
       </>
     ),
   },
   {
     id: 'rollback',
-    title: 'Rollback — the 14-day net',
+    title: HOW_LABELS.rollback,
     body: (
       <>
-        For 14 days, <code className="font-mono text-[12px]">job_06_rollback</code> can{' '}
-        <code className="font-mono text-[12px]">UNSET MANAGED</code> and return the table to external. The
-        window is advisory: after ~14 days Predictive Optimization deletes the old external files, so
-        rollback is only possible inside it.
+        Rollback is an alternative, not the next step. {HOW_HELP.history} {HOW_HELP.deadlines}
+        Inspect an interrupted operation separately with its owner.
+        <ReviewLinks review="rollback" />
+        <ReviewLinks review="recovery" />
       </>
     ),
   },
   {
     id: 'cleanup',
-    title: 'Clean up — finalize',
+    title: HOW_LABELS.cleanup,
     body: (
       <>
-        Once the window closes, <code className="font-mono text-[12px]">job_07_post_convert_cleanup</code>{' '}
-        VACUUMs the old external files (irreversible): state <code className="font-mono text-[12px]">CLEANED</code>,
-        and revokes only the grants Authorize added. The migration for that table is done.
+        {HOW_HELP.cleanup} In this example, the owner verifies cleanup before reviewing permissions.
+        <ReviewLinks review="cleanup" />
       </>
     ),
   },
-];
-
-const SAFETY_RAIL: { title: string; detail: string }[] = [
-  { title: 'Two modes, one gate', detail: 'Guided and Expert run the same convert job with the same safety checks.' },
-  { title: 'Pausing is separate', detail: 'Convert never pauses anything itself. It checks the pause and stops on a gap.' },
-  { title: 'Old files stay 14 days', detail: 'Nothing is deleted before about day 14. If Predictive Optimization is off, schedule VACUUM yourself.' },
-  { title: 'Rollback is 14 days', detail: 'You can undo a convert only while the old external files still exist.' },
-  { title: 'Pausing changes little', detail: 'Only reversible settings change. Stream checkpoints are recorded, never touched.' },
-  { title: 'Ownership never changes', detail: 'Authorize grants the convert identity only what it is missing. Cleanup revokes exactly those grants.' },
+  {
+    id: 'grants',
+    title: HOW_LABELS.grants,
+    body: `${HOW_HELP.grants} Check every dependent table before removing a shared grant. Only proven additions by Authorize qualify.`,
+  },
 ];
 
 interface Module {
@@ -142,20 +134,20 @@ const MODULES: Module[] = [
   },
   {
     to: '/how-it-works/workstreams',
-    title: SECTION_COPY.how.workstreamsModule.title,
-    teaser: SECTION_COPY.how.workstreamsModule.subtitle,
+    title: HOW_SECTIONS.workstreamsModule.title,
+    teaser: HOW_SECTIONS.workstreamsModule.subtitle,
     icon: Layers,
   },
   {
     to: '/how-it-works/waves',
-    title: SECTION_COPY.how.wavesModule.title,
-    teaser: SECTION_COPY.how.wavesModule.subtitle,
+    title: HOW_SECTIONS.wavesModule.title,
+    teaser: HOW_SECTIONS.wavesModule.subtitle,
     icon: WavesIcon,
   },
   {
     to: '/how-it-works/direct',
-    title: SECTION_COPY.how.directModule.title,
-    teaser: SECTION_COPY.how.directModule.subtitle,
+    title: HOW_SECTIONS.directModule.title,
+    teaser: HOW_SECTIONS.directModule.subtitle,
     icon: TerminalSquare,
   },
 ];
@@ -180,7 +172,8 @@ export function HowItWorksPage() {
 
       <NextLinks
         links={[
-          { to: '/overview', label: 'Overview', description: 'The guided next step for your estate.' },
+          HOW_LINKS.overview,
+          HOW_LINKS.held,
           { to: '/dashboard', label: 'Estate dashboard', description: 'The live migration KPIs and burn-down.' },
         ]}
       />
@@ -208,11 +201,11 @@ function SafetyRail() {
   return (
     <section ref={ref} className="how-reveal rounded-xl border border-border bg-card p-5" data-inview={inView}>
       <ModuleHeading
-        copy={SECTION_COPY.how.safetyRail}
+        copy={HOW_SECTIONS.safetyRail}
         icon={<ShieldCheck className="size-4 text-[var(--brand)]" aria-hidden />}
       />
       <div className="mt-3 grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
-        {SAFETY_RAIL.map((r) => (
+        {HOW_RULES.map((r) => (
           <div key={r.title} className="flex flex-col gap-1 rounded-lg border border-border bg-background p-3">
             <span className="text-[12px] font-semibold text-foreground">{r.title}</span>
             <span className="text-[11px] leading-snug text-muted-foreground">{r.detail}</span>

@@ -2248,6 +2248,7 @@
    "action_keys": [
     "RESTORE_OWNERSHIP|finance.*|MANAGE:11111111-2222-3333-4444-555555555555"
    ],
+   "audit": [],
    "ledger": [
     {
      "action_id": null,
@@ -2396,7 +2397,7 @@
      "sales.orders"
     ]
    },
-   "plan_id": "0a32e8843214",
+   "plan_id": "15e56b14df9a",
    "scopes": [],
    "states": {
     "finance.billing": {
@@ -2422,6 +2423,7 @@
     "RESTORE_OWNERSHIP|sales.orders|MANAGE:11111111-2222-3333-4444-555555555555",
     "RESTORE_OWNERSHIP|finance.*|MANAGE:11111111-2222-3333-4444-555555555555"
    ],
+   "audit": [],
    "ledger": [
     {
      "action_id": null,
@@ -2559,7 +2561,7 @@
       "grantee": "11111111-2222-3333-4444-555555555555",
       "ledger_key": "INSTALL|SCHEMA hr.pay|MANAGE|11111111-2222-3333-4444-555555555555",
       "privilege": "MANAGE",
-      "reason": "hr.pay has a table inside its 14-day rollback window; rollback needs these rights. It becomes possible after 2026-11-09.",
+      "reason": "hr.pay has a table inside its 14-day rollback window; rollback needs these rights. Recorded window estimate: 2026-11-09.",
       "securable": "hr.pay",
       "securable_type": "SCHEMA",
       "statement": "REVOKE MANAGE ON SCHEMA `hr`.`pay` FROM `11111111-2222-3333-4444-555555555555`"
@@ -2585,7 +2587,7 @@
     ],
     "waiting": []
    },
-   "plan_id": "5a459985cd10",
+   "plan_id": "aa5550bed216",
    "scopes": [
     "sales.orders",
     "hr.pay",
@@ -2611,21 +2613,928 @@
    }
   },
   {
+   "action_keys": [],
+   "audit": [],
+   "ledger": [
+    {
+     "action_id": null,
+     "action_key": null,
+     "added": true,
+     "catalog": "finance",
+     "dry_run": false,
+     "evidence": "{\"front_door\": \"app\", \"plan_id\": \"d04c4bab08e2\"}",
+     "full_name": null,
+     "granted_at": "2026-10-26 12:00:00",
+     "grantee": "11111111-2222-3333-4444-555555555555",
+     "leased_at": "2026-10-26 12:00:00",
+     "leased_by": "ann@x.com",
+     "ledger_key": "INSTALL|CATALOG finance|MANAGE|11111111-2222-3333-4444-555555555555",
+     "new_owner": null,
+     "notes": "installer convert rights (handed back with revoke_convert)",
+     "op_kind": "GRANT",
+     "plan_run_id": null,
+     "prior_held": false,
+     "prior_owner": null,
+     "privilege": "MANAGE",
+     "restored_at": null,
+     "restored_by": null,
+     "revoked_at": null,
+     "schema": null,
+     "scope": "CATALOG",
+     "securable_name": "finance",
+     "securable_type": "CATALOG",
+     "status": "HANDBACK_READY",
+     "table_name": null,
+     "updated_at": "2026-10-26 12:00:00",
+     "wave_id": null
+    }
+   ],
+   "name": "empty_ready",
+   "plan": {
+    "refused": [
+     {
+      "grantee": "11111111-2222-3333-4444-555555555555",
+      "ledger_key": "INSTALL|CATALOG finance|MANAGE|11111111-2222-3333-4444-555555555555",
+      "privilege": "MANAGE",
+      "reason": "finance needs a complete, non-empty scope of unclaimed CLEANED or ROLLED_BACK tables. Refresh the manifest and check outstanding work.",
+      "securable": "finance",
+      "securable_type": "CATALOG",
+      "statement": "REVOKE MANAGE ON CATALOG `finance` FROM `11111111-2222-3333-4444-555555555555`"
+     }
+    ],
+    "revokes": [],
+    "waiting": []
+   },
+   "plan_id": "0881979544ab",
+   "scopes": [],
+   "states": {},
+   "window_ends": {
+    "hr.pay": "2026-11-09"
+   }
+  },
+  {
+   "action_keys": [],
+   "audit": [],
+   "ledger": [
+    {
+     "action_id": null,
+     "action_key": null,
+     "added": true,
+     "catalog": "finance",
+     "dry_run": false,
+     "evidence": "{\"front_door\": \"app\", \"plan_id\": \"d04c4bab08e2\"}",
+     "full_name": null,
+     "granted_at": "2026-10-26 12:00:00",
+     "grantee": "11111111-2222-3333-4444-555555555555",
+     "leased_at": "2026-10-26 12:00:00",
+     "leased_by": "ann@x.com",
+     "ledger_key": "INSTALL|CATALOG finance|MANAGE|11111111-2222-3333-4444-555555555555",
+     "new_owner": null,
+     "notes": "installer convert rights (handed back with revoke_convert)",
+     "op_kind": "GRANT",
+     "plan_run_id": null,
+     "prior_held": false,
+     "prior_owner": null,
+     "privilege": "MANAGE",
+     "restored_at": null,
+     "restored_by": null,
+     "revoked_at": null,
+     "schema": null,
+     "scope": "CATALOG",
+     "securable_name": "finance",
+     "securable_type": "CATALOG",
+     "status": "HANDBACK_READY",
+     "table_name": null,
+     "updated_at": "2026-10-26 12:00:00",
+     "wave_id": null
+    }
+   ],
+   "name": "held_sibling",
+   "plan": {
+    "refused": [
+     {
+      "grantee": "11111111-2222-3333-4444-555555555555",
+      "ledger_key": "INSTALL|CATALOG finance|MANAGE|11111111-2222-3333-4444-555555555555",
+      "privilege": "MANAGE",
+      "reason": "finance needs a complete, non-empty scope of unclaimed CLEANED or ROLLED_BACK tables. Refresh the manifest and check outstanding work.",
+      "securable": "finance",
+      "securable_type": "CATALOG",
+      "statement": "REVOKE MANAGE ON CATALOG `finance` FROM `11111111-2222-3333-4444-555555555555`"
+     }
+    ],
+    "revokes": [],
+    "waiting": []
+   },
+   "plan_id": "0881979544ab",
+   "scopes": [],
+   "states": {
+    "finance.billing": {
+     "CLEANED": 2,
+     "ROLLED_BACK": 1
+    },
+    "finance.extra": {
+     "BLOCKED": 1
+    },
+    "hr.pay": {
+     "CONVERTED": 1
+    },
+    "ops.x": {
+     "CLEANED": 1
+    },
+    "sales.orders": {
+     "CLEANED": 3
+    }
+   },
+   "window_ends": {
+    "hr.pay": "2026-11-09"
+   }
+  },
+  {
+   "action_keys": [],
+   "audit": [],
+   "ledger": [
+    {
+     "action_id": null,
+     "action_key": null,
+     "added": true,
+     "catalog": "finance",
+     "dry_run": false,
+     "evidence": "{\"front_door\": \"app\", \"plan_id\": \"d04c4bab08e2\"}",
+     "full_name": null,
+     "granted_at": "2026-10-26 12:00:00",
+     "grantee": "11111111-2222-3333-4444-555555555555",
+     "leased_at": "2026-10-26 12:00:00",
+     "leased_by": "ann@x.com",
+     "ledger_key": "INSTALL|CATALOG finance|MANAGE|11111111-2222-3333-4444-555555555555",
+     "new_owner": null,
+     "notes": "installer convert rights (handed back with revoke_convert)",
+     "op_kind": "GRANT",
+     "plan_run_id": null,
+     "prior_held": false,
+     "prior_owner": null,
+     "privilege": "MANAGE",
+     "restored_at": null,
+     "restored_by": null,
+     "revoked_at": null,
+     "schema": null,
+     "scope": "CATALOG",
+     "securable_name": "finance",
+     "securable_type": "CATALOG",
+     "status": "HANDBACK_READY",
+     "table_name": null,
+     "updated_at": "2026-10-26 12:00:00",
+     "wave_id": null
+    }
+   ],
+   "name": "missing_member",
+   "plan": {
+    "refused": [
+     {
+      "grantee": "11111111-2222-3333-4444-555555555555",
+      "ledger_key": "INSTALL|CATALOG finance|MANAGE|11111111-2222-3333-4444-555555555555",
+      "privilege": "MANAGE",
+      "reason": "finance needs a complete, non-empty scope of unclaimed CLEANED or ROLLED_BACK tables. Refresh the manifest and check outstanding work.",
+      "securable": "finance",
+      "securable_type": "CATALOG",
+      "statement": "REVOKE MANAGE ON CATALOG `finance` FROM `11111111-2222-3333-4444-555555555555`"
+     }
+    ],
+    "revokes": [],
+    "waiting": []
+   },
+   "plan_id": "0881979544ab",
+   "scopes": [
+    "finance.*"
+   ],
+   "states": {
+    "finance.billing": {
+     "CLEANED": 2,
+     "ROLLED_BACK": 1
+    },
+    "finance.extra": {},
+    "hr.pay": {
+     "CONVERTED": 1
+    },
+    "ops.x": {
+     "CLEANED": 1
+    },
+    "sales.orders": {
+     "CLEANED": 3
+    }
+   },
+   "window_ends": {
+    "hr.pay": "2026-11-09"
+   }
+  },
+  {
+   "action_keys": [],
+   "audit": [],
+   "ledger": [
+    {
+     "action_id": null,
+     "action_key": null,
+     "added": true,
+     "catalog": "sales",
+     "dry_run": false,
+     "evidence": "{\"front_door\": \"app\", \"plan_id\": \"d04c4bab08e2\"}",
+     "full_name": null,
+     "granted_at": "2026-10-26 12:00:00",
+     "grantee": "11111111-2222-3333-4444-555555555555",
+     "leased_at": "2026-10-26 12:00:00",
+     "leased_by": "ann@x.com",
+     "ledger_key": "INSTALL|SCHEMA sales.orders|MANAGE|11111111-2222-3333-4444-555555555555",
+     "new_owner": null,
+     "notes": "installer convert rights (handed back with revoke_convert)",
+     "op_kind": "GRANT",
+     "plan_run_id": null,
+     "prior_held": false,
+     "prior_owner": null,
+     "privilege": "MANAGE",
+     "restored_at": null,
+     "restored_by": null,
+     "revoked_at": null,
+     "schema": "orders",
+     "scope": "SCHEMA",
+     "securable_name": "sales.orders",
+     "securable_type": "SCHEMA",
+     "status": "GRANTED",
+     "table_name": null,
+     "updated_at": "2026-10-26 12:00:00",
+     "wave_id": null
+    }
+   ],
+   "name": "invalid_count",
+   "plan": {
+    "refused": [
+     {
+      "grantee": "11111111-2222-3333-4444-555555555555",
+      "ledger_key": "INSTALL|SCHEMA sales.orders|MANAGE|11111111-2222-3333-4444-555555555555",
+      "privilege": "MANAGE",
+      "reason": "sales.orders needs a complete, non-empty scope of unclaimed CLEANED or ROLLED_BACK tables. Refresh the manifest and check outstanding work.",
+      "securable": "sales.orders",
+      "securable_type": "SCHEMA",
+      "statement": "REVOKE MANAGE ON SCHEMA `sales`.`orders` FROM `11111111-2222-3333-4444-555555555555`"
+     }
+    ],
+    "revokes": [],
+    "waiting": []
+   },
+   "plan_id": "0881979544ab",
+   "scopes": [
+    "sales.*"
+   ],
+   "states": {
+    "sales.orders": {
+     "CLEANED": 0
+    }
+   },
+   "window_ends": {
+    "hr.pay": "2026-11-09"
+   }
+  },
+  {
+   "action_keys": [],
+   "audit": [],
+   "ledger": [
+    {
+     "action_id": null,
+     "action_key": null,
+     "added": true,
+     "catalog": "sales",
+     "dry_run": false,
+     "evidence": "{\"front_door\": \"app\", \"plan_id\": \"d04c4bab08e2\"}",
+     "full_name": null,
+     "granted_at": "2026-10-26 12:00:00",
+     "grantee": "11111111-2222-3333-4444-555555555555",
+     "leased_at": "2026-10-26 12:00:00",
+     "leased_by": "ann@x.com",
+     "ledger_key": "INSTALL|SCHEMA sales.orders|MANAGE|11111111-2222-3333-4444-555555555555",
+     "new_owner": null,
+     "notes": "installer convert rights (handed back with revoke_convert)",
+     "op_kind": "GRANT",
+     "plan_run_id": null,
+     "prior_held": null,
+     "prior_owner": null,
+     "privilege": "MANAGE",
+     "restored_at": null,
+     "restored_by": null,
+     "revoked_at": null,
+     "schema": "orders",
+     "scope": "SCHEMA",
+     "securable_name": "sales.orders",
+     "securable_type": "SCHEMA",
+     "status": "GRANTED",
+     "table_name": null,
+     "updated_at": "2026-10-26 12:00:00",
+     "wave_id": null
+    }
+   ],
+   "name": "unknown_prior",
+   "plan": {
+    "refused": [],
+    "revokes": [],
+    "waiting": []
+   },
+   "plan_id": "0881979544ab",
+   "scopes": [
+    "sales.orders"
+   ],
+   "states": {
+    "finance.billing": {
+     "CLEANED": 2,
+     "ROLLED_BACK": 1
+    },
+    "hr.pay": {
+     "CONVERTED": 1
+    },
+    "ops.x": {
+     "CLEANED": 1
+    },
+    "sales.orders": {
+     "CLEANED": 3
+    }
+   },
+   "window_ends": {
+    "hr.pay": "2026-11-09"
+   }
+  },
+  {
+   "action_keys": [],
+   "audit": [],
+   "ledger": [
+    {
+     "action_id": null,
+     "action_key": null,
+     "added": true,
+     "catalog": "finance",
+     "dry_run": false,
+     "evidence": "{\"front_door\": \"app\", \"plan_id\": \"d04c4bab08e2\"}",
+     "full_name": null,
+     "granted_at": "2026-10-26 12:00:00",
+     "grantee": "11111111-2222-3333-4444-555555555555",
+     "leased_at": "2026-10-26 12:00:00",
+     "leased_by": "ann@x.com",
+     "ledger_key": "INSTALL|CATALOG finance|MANAGE|11111111-2222-3333-4444-555555555555",
+     "new_owner": null,
+     "notes": "installer convert rights (handed back with revoke_convert)",
+     "op_kind": "GRANT",
+     "plan_run_id": null,
+     "prior_held": false,
+     "prior_owner": null,
+     "privilege": "MANAGE",
+     "restored_at": null,
+     "restored_by": null,
+     "revoked_at": null,
+     "schema": null,
+     "scope": "CATALOG",
+     "securable_name": "finance",
+     "securable_type": "CATALOG",
+     "status": "HANDBACK_READY",
+     "table_name": null,
+     "updated_at": "2026-10-26 12:00:00",
+     "wave_id": null
+    },
+    {
+     "action_id": null,
+     "action_key": null,
+     "added": true,
+     "catalog": "finance",
+     "dry_run": false,
+     "evidence": "{\"front_door\": \"app\", \"plan_id\": \"d04c4bab08e2\"}",
+     "full_name": null,
+     "granted_at": "2026-10-26 12:00:00",
+     "grantee": "11111111-2222-3333-4444-555555555555",
+     "leased_at": "2026-10-26 12:00:00",
+     "leased_by": "ann@x.com",
+     "ledger_key": "INSTALL|CATALOG finance|MANAGE|11111111-2222-3333-4444-555555555555",
+     "new_owner": null,
+     "notes": "installer convert rights (handed back with revoke_convert)",
+     "op_kind": "GRANT",
+     "plan_run_id": null,
+     "prior_held": false,
+     "prior_owner": null,
+     "privilege": "MANAGE",
+     "restored_at": null,
+     "restored_by": null,
+     "revoked_at": null,
+     "schema": null,
+     "scope": "CATALOG",
+     "securable_name": "finance",
+     "securable_type": "CATALOG",
+     "status": "HANDBACK_READY",
+     "table_name": null,
+     "updated_at": "2026-10-26 12:00:00",
+     "wave_id": null
+    }
+   ],
+   "name": "ambiguous_key",
+   "plan": {
+    "refused": [],
+    "revokes": [],
+    "waiting": []
+   },
+   "plan_id": "0881979544ab",
+   "scopes": [],
+   "states": {
+    "finance.billing": {
+     "CLEANED": 2,
+     "ROLLED_BACK": 1
+    },
+    "hr.pay": {
+     "CONVERTED": 1
+    },
+    "ops.x": {
+     "CLEANED": 1
+    },
+    "sales.orders": {
+     "CLEANED": 3
+    }
+   },
+   "window_ends": {
+    "hr.pay": "2026-11-09"
+   }
+  },
+  {
+   "action_keys": [],
+   "audit": [],
+   "ledger": [
+    {
+     "action_id": null,
+     "action_key": null,
+     "added": true,
+     "catalog": "finance",
+     "dry_run": false,
+     "evidence": "{\"front_door\": \"app\", \"plan_id\": \"d04c4bab08e2\"}",
+     "full_name": null,
+     "granted_at": "2026-10-26 12:00:00",
+     "grantee": "11111111-2222-3333-4444-555555555555",
+     "leased_at": "2026-10-26 12:00:00",
+     "leased_by": "ann@x.com",
+     "ledger_key": "INSTALL|CATALOG finance|MANAGE|11111111-2222-3333-4444-555555555555",
+     "new_owner": null,
+     "notes": "installer convert rights (handed back with revoke_convert)",
+     "op_kind": "GRANT",
+     "plan_run_id": null,
+     "prior_held": false,
+     "prior_owner": null,
+     "privilege": "MANAGE",
+     "restored_at": null,
+     "restored_by": null,
+     "revoked_at": null,
+     "schema": null,
+     "scope": "CATALOG",
+     "securable_name": "finance",
+     "securable_type": "CATALOG",
+     "status": "HANDBACK_READY",
+     "table_name": null,
+     "updated_at": "2026-10-26 12:00:00",
+     "wave_id": null
+    },
+    {
+     "action_id": null,
+     "action_key": null,
+     "added": true,
+     "catalog": "finance",
+     "dry_run": false,
+     "evidence": "{\"front_door\": \"app\", \"plan_id\": \"d04c4bab08e2\"}",
+     "full_name": null,
+     "granted_at": "2026-10-26 12:00:00",
+     "grantee": "11111111-2222-3333-4444-555555555555",
+     "leased_at": "2026-10-26 12:00:00",
+     "leased_by": "ann@x.com",
+     "ledger_key": "INSTALL|bad",
+     "new_owner": null,
+     "notes": "installer convert rights (handed back with revoke_convert)",
+     "op_kind": "GRANT",
+     "plan_run_id": null,
+     "prior_held": false,
+     "prior_owner": null,
+     "privilege": "MANAGE",
+     "restored_at": null,
+     "restored_by": null,
+     "revoked_at": null,
+     "schema": null,
+     "scope": "CATALOG",
+     "securable_name": "finance",
+     "securable_type": "CATALOG",
+     "status": "HANDBACK_READY",
+     "table_name": null,
+     "updated_at": "2026-10-26 12:00:00",
+     "wave_id": null
+    }
+   ],
+   "name": "ambiguous_grant",
+   "plan": {
+    "refused": [],
+    "revokes": [],
+    "waiting": []
+   },
+   "plan_id": "0881979544ab",
+   "scopes": [],
+   "states": {
+    "finance.billing": {
+     "CLEANED": 2,
+     "ROLLED_BACK": 1
+    },
+    "hr.pay": {
+     "CONVERTED": 1
+    },
+    "ops.x": {
+     "CLEANED": 1
+    },
+    "sales.orders": {
+     "CLEANED": 3
+    }
+   },
+   "window_ends": {
+    "hr.pay": "2026-11-09"
+   }
+  },
+  {
+   "action_keys": [],
+   "audit": [],
+   "ledger": [
+    {
+     "action_id": null,
+     "action_key": null,
+     "added": true,
+     "catalog": "finance",
+     "dry_run": false,
+     "evidence": "{\"front_door\": \"app\", \"plan_id\": \"d04c4bab08e2\"}",
+     "full_name": null,
+     "granted_at": "2026-10-26 12:00:00",
+     "grantee": "11111111-2222-3333-4444-555555555555",
+     "leased_at": "2026-10-26 12:00:00",
+     "leased_by": "ann@x.com",
+     "ledger_key": "INSTALL|CATALOG finance|MANAGE|11111111-2222-3333-4444-555555555555",
+     "new_owner": null,
+     "notes": "installer convert rights (handed back with revoke_convert)",
+     "op_kind": "GRANT",
+     "plan_run_id": null,
+     "prior_held": false,
+     "prior_owner": null,
+     "privilege": "MANAGE",
+     "restored_at": null,
+     "restored_by": null,
+     "revoked_at": null,
+     "schema": null,
+     "scope": "CATALOG",
+     "securable_name": "finance",
+     "securable_type": "CATALOG",
+     "status": "HANDBACK_READY",
+     "table_name": null,
+     "updated_at": "2026-10-26 12:00:00",
+     "wave_id": null
+    },
+    {
+     "action_id": null,
+     "action_key": null,
+     "added": true,
+     "catalog": "finance",
+     "dry_run": false,
+     "evidence": "{\"front_door\": \"cli\", \"plan_id\": \"p\"}",
+     "full_name": null,
+     "granted_at": null,
+     "grantee": "11111111-2222-3333-4444-555555555555",
+     "leased_at": null,
+     "leased_by": "ann@x.com",
+     "ledger_key": "INSTALL|SCHEMA finance.absent|MANAGE|11111111-2222-3333-4444-555555555555",
+     "new_owner": null,
+     "notes": "installer convert rights (handed back with revoke_convert)",
+     "op_kind": "GRANT",
+     "plan_run_id": null,
+     "prior_held": false,
+     "prior_owner": null,
+     "privilege": "MANAGE",
+     "restored_at": null,
+     "restored_by": null,
+     "revoked_at": null,
+     "schema": "absent",
+     "scope": "SCHEMA",
+     "securable_name": "finance.absent",
+     "securable_type": "SCHEMA",
+     "status": "GRANTED",
+     "table_name": null,
+     "updated_at": null,
+     "wave_id": null
+    }
+   ],
+   "name": "missing_ledger_schema",
+   "plan": {
+    "refused": [
+     {
+      "grantee": "11111111-2222-3333-4444-555555555555",
+      "ledger_key": "INSTALL|CATALOG finance|MANAGE|11111111-2222-3333-4444-555555555555",
+      "privilege": "MANAGE",
+      "reason": "finance needs a complete, non-empty scope of unclaimed CLEANED or ROLLED_BACK tables. Refresh the manifest and check outstanding work.",
+      "securable": "finance",
+      "securable_type": "CATALOG",
+      "statement": "REVOKE MANAGE ON CATALOG `finance` FROM `11111111-2222-3333-4444-555555555555`"
+     }
+    ],
+    "revokes": [],
+    "waiting": [
+     "finance.absent"
+    ]
+   },
+   "plan_id": "0881979544ab",
+   "scopes": [],
+   "states": {
+    "finance.billing": {
+     "CLEANED": 2,
+     "ROLLED_BACK": 1
+    },
+    "hr.pay": {
+     "CONVERTED": 1
+    },
+    "ops.x": {
+     "CLEANED": 1
+    },
+    "sales.orders": {
+     "CLEANED": 3
+    }
+   },
+   "window_ends": {
+    "hr.pay": "2026-11-09"
+   }
+  },
+  {
+   "action_keys": [],
+   "audit": [
+    {
+     "action": "INSTALL_REVOKE",
+     "created_at": "2026-10-26 12:00:00",
+     "detail": "{\"added\": true, \"front_door\": \"cli\", \"grantee\": \"11111111-2222-3333-4444-555555555555\", \"grantee_kind\": \"service_principal\", \"plan_id\": \"abc123abc123\", \"prior_held\": false, \"privilege\": \"MANAGE\", \"scope\": \"finance.*\", \"securable\": \"finance\", \"securable_type\": \"CATALOG\", \"set\": \"Change\"}",
+     "phase": "SUCCESS"
+    }
+   ],
+   "ledger": [
+    {
+     "action_id": null,
+     "action_key": null,
+     "added": true,
+     "catalog": "finance",
+     "dry_run": false,
+     "evidence": "{\"front_door\": \"app\", \"plan_id\": \"d04c4bab08e2\"}",
+     "full_name": null,
+     "granted_at": "2026-10-26 12:00:00",
+     "grantee": "11111111-2222-3333-4444-555555555555",
+     "leased_at": "2026-10-26 12:00:00",
+     "leased_by": "ann@x.com",
+     "ledger_key": "INSTALL|CATALOG finance|MANAGE|11111111-2222-3333-4444-555555555555",
+     "new_owner": null,
+     "notes": "installer convert rights (handed back with revoke_convert)",
+     "op_kind": "GRANT",
+     "plan_run_id": null,
+     "prior_held": false,
+     "prior_owner": null,
+     "privilege": "MANAGE",
+     "restored_at": null,
+     "restored_by": null,
+     "revoked_at": null,
+     "schema": null,
+     "scope": "CATALOG",
+     "securable_name": "finance",
+     "securable_type": "CATALOG",
+     "status": "HANDBACK_READY",
+     "table_name": null,
+     "updated_at": "2026-10-26 12:00:00",
+     "wave_id": null
+    }
+   ],
+   "name": "already_revoked",
+   "plan": {
+    "refused": [
+     {
+      "grantee": "11111111-2222-3333-4444-555555555555",
+      "ledger_key": "INSTALL|CATALOG finance|MANAGE|11111111-2222-3333-4444-555555555555",
+      "privilege": "MANAGE",
+      "reason": "Installer grant history is ambiguous or conflicts with the ledger.",
+      "securable": "finance",
+      "securable_type": "CATALOG",
+      "statement": "REVOKE MANAGE ON CATALOG `finance` FROM `11111111-2222-3333-4444-555555555555`"
+     }
+    ],
+    "revokes": [],
+    "waiting": []
+   },
+   "plan_id": "0881979544ab",
+   "scopes": [],
+   "states": {
+    "finance.billing": {
+     "CLEANED": 2,
+     "ROLLED_BACK": 1
+    },
+    "hr.pay": {
+     "CONVERTED": 1
+    },
+    "ops.x": {
+     "CLEANED": 1
+    },
+    "sales.orders": {
+     "CLEANED": 3
+    }
+   },
+   "window_ends": {
+    "hr.pay": "2026-11-09"
+   }
+  },
+  {
+   "action_keys": [],
+   "audit": [
+    {
+     "action": "INSTALL_GRANT",
+     "created_at": "2026-10-26 12:00:00",
+     "detail": "{\"added\": false, \"front_door\": \"cli\", \"grantee\": \"11111111-2222-3333-4444-555555555555\", \"grantee_kind\": \"service_principal\", \"plan_id\": \"abc123abc123\", \"prior_held\": true, \"privilege\": \"MANAGE\", \"scope\": \"finance.*\", \"securable\": \"finance\", \"securable_type\": \"CATALOG\", \"set\": \"Change\"}",
+     "phase": "SUCCESS"
+    }
+   ],
+   "ledger": [
+    {
+     "action_id": null,
+     "action_key": null,
+     "added": true,
+     "catalog": "finance",
+     "dry_run": false,
+     "evidence": "{\"front_door\": \"app\", \"plan_id\": \"d04c4bab08e2\"}",
+     "full_name": null,
+     "granted_at": "2026-10-26 12:00:00",
+     "grantee": "11111111-2222-3333-4444-555555555555",
+     "leased_at": "2026-10-26 12:00:00",
+     "leased_by": "ann@x.com",
+     "ledger_key": "INSTALL|CATALOG finance|MANAGE|11111111-2222-3333-4444-555555555555",
+     "new_owner": null,
+     "notes": "installer convert rights (handed back with revoke_convert)",
+     "op_kind": "GRANT",
+     "plan_run_id": null,
+     "prior_held": false,
+     "prior_owner": null,
+     "privilege": "MANAGE",
+     "restored_at": null,
+     "restored_by": null,
+     "revoked_at": null,
+     "schema": null,
+     "scope": "CATALOG",
+     "securable_name": "finance",
+     "securable_type": "CATALOG",
+     "status": "HANDBACK_READY",
+     "table_name": null,
+     "updated_at": "2026-10-26 12:00:00",
+     "wave_id": null
+    }
+   ],
+   "name": "conflicting_grant",
+   "plan": {
+    "refused": [
+     {
+      "grantee": "11111111-2222-3333-4444-555555555555",
+      "ledger_key": "INSTALL|CATALOG finance|MANAGE|11111111-2222-3333-4444-555555555555",
+      "privilege": "MANAGE",
+      "reason": "Installer grant history is ambiguous or conflicts with the ledger.",
+      "securable": "finance",
+      "securable_type": "CATALOG",
+      "statement": "REVOKE MANAGE ON CATALOG `finance` FROM `11111111-2222-3333-4444-555555555555`"
+     }
+    ],
+    "revokes": [],
+    "waiting": []
+   },
+   "plan_id": "0881979544ab",
+   "scopes": [],
+   "states": {
+    "finance.billing": {
+     "CLEANED": 2,
+     "ROLLED_BACK": 1
+    },
+    "hr.pay": {
+     "CONVERTED": 1
+    },
+    "ops.x": {
+     "CLEANED": 1
+    },
+    "sales.orders": {
+     "CLEANED": 3
+    }
+   },
+   "window_ends": {
+    "hr.pay": "2026-11-09"
+   }
+  },
+  {
+   "action_keys": [],
+   "audit": [
+    {
+     "action": "INSTALL_GRANT",
+     "created_at": "2026-10-26 12:00:00",
+     "detail": "{\"added\": true, \"front_door\": \"cli\", \"grantee\": \"11111111-2222-3333-4444-555555555555\", \"grantee_kind\": \"service_principal\", \"plan_id\": \"abc123abc123\", \"prior_held\": false, \"privilege\": \"MANAGE\", \"scope\": \"finance.*\", \"securable\": \"finance\", \"securable_type\": \"CATALOG\", \"set\": \"Change\"}",
+     "phase": "SUCCESS"
+    },
+    {
+     "action": "INSTALL_REVOKE",
+     "created_at": "2026-10-26 12:00:00",
+     "detail": "{\"added\": true, \"front_door\": \"cli\", \"grantee\": \"11111111-2222-3333-4444-555555555555\", \"grantee_kind\": \"service_principal\", \"plan_id\": \"abc123abc123\", \"prior_held\": false, \"privilege\": \"MANAGE\", \"scope\": \"finance.*\", \"securable\": \"finance\", \"securable_type\": \"CATALOG\", \"set\": \"Change\"}",
+     "phase": "SUCCESS"
+    }
+   ],
+   "ledger": [
+    {
+     "action_id": null,
+     "action_key": null,
+     "added": true,
+     "catalog": "finance",
+     "dry_run": false,
+     "evidence": "{\"front_door\": \"app\", \"plan_id\": \"d04c4bab08e2\"}",
+     "full_name": null,
+     "granted_at": "2026-10-26 12:00:00",
+     "grantee": "11111111-2222-3333-4444-555555555555",
+     "leased_at": "2026-10-26 12:00:00",
+     "leased_by": "ann@x.com",
+     "ledger_key": "INSTALL|CATALOG finance|MANAGE|11111111-2222-3333-4444-555555555555",
+     "new_owner": null,
+     "notes": "installer convert rights (handed back with revoke_convert)",
+     "op_kind": "GRANT",
+     "plan_run_id": null,
+     "prior_held": false,
+     "prior_owner": null,
+     "privilege": "MANAGE",
+     "restored_at": null,
+     "restored_by": null,
+     "revoked_at": null,
+     "schema": null,
+     "scope": "CATALOG",
+     "securable_name": "finance",
+     "securable_type": "CATALOG",
+     "status": "HANDBACK_READY",
+     "table_name": null,
+     "updated_at": "2026-10-26 12:00:00",
+     "wave_id": null
+    }
+   ],
+   "name": "ambiguous_history",
+   "plan": {
+    "refused": [
+     {
+      "grantee": "11111111-2222-3333-4444-555555555555",
+      "ledger_key": "INSTALL|CATALOG finance|MANAGE|11111111-2222-3333-4444-555555555555",
+      "privilege": "MANAGE",
+      "reason": "Installer grant history is ambiguous or conflicts with the ledger.",
+      "securable": "finance",
+      "securable_type": "CATALOG",
+      "statement": "REVOKE MANAGE ON CATALOG `finance` FROM `11111111-2222-3333-4444-555555555555`"
+     }
+    ],
+    "revokes": [],
+    "waiting": []
+   },
+   "plan_id": "0881979544ab",
+   "scopes": [],
+   "states": {
+    "finance.billing": {
+     "CLEANED": 2,
+     "ROLLED_BACK": 1
+    },
+    "hr.pay": {
+     "CONVERTED": 1
+    },
+    "ops.x": {
+     "CLEANED": 1
+    },
+    "sales.orders": {
+     "CLEANED": 3
+    }
+   },
+   "window_ends": {
+    "hr.pay": "2026-11-09"
+   }
+  },
+  {
    "manifest": [
     {
      "catalog": "Sales",
+     "full_name": "Sales.Orders.t0",
+     "operation_id": null,
      "schema": "Orders",
-     "state": "CLEANED"
+     "scope_rows": 3,
+     "state": "CLEANED",
+     "table_name": "t0"
     },
     {
      "catalog": "sales",
+     "full_name": "sales.orders.t1",
+     "operation_id": "claimed",
      "schema": "orders",
-     "state": "CLEANED"
+     "scope_rows": 3,
+     "state": "CLEANED",
+     "table_name": "t1"
     },
     {
      "catalog": "hr",
+     "full_name": "hr.pay.t2",
+     "operation_id": null,
      "schema": "pay",
-     "state": "CONVERTED"
+     "scope_rows": 3,
+     "state": "CONVERTED",
+     "table_name": "t2"
     }
    ],
    "name": "schema_states",
@@ -2634,7 +3543,8 @@
      "CONVERTED": 1
     },
     "sales.orders": {
-     "CLEANED": 2
+     "CLEANED": 1,
+     "UNKNOWN": 1
     }
    }
   }
@@ -4686,7 +5596,7 @@
     }
    ],
    "name": "all_at_once",
-   "plan_id": "10a8e8813388"
+   "plan_id": "419a842c369a"
   },
   {
    "counts": {
@@ -5022,7 +5932,7 @@
     }
    ],
    "name": "per_wave_with_group",
-   "plan_id": "0f01466fe94e"
+   "plan_id": "e3b9385a6d92"
   },
   {
    "counts": {
@@ -5061,7 +5971,7 @@
     }
    ],
    "name": "grant_convert",
-   "plan_id": "75571e306ddb"
+   "plan_id": "54a742e04f89"
   },
   {
    "counts": {
@@ -5267,7 +6177,7 @@
     }
    ],
    "name": "app_add_scope",
-   "plan_id": "7b9815392b0b"
+   "plan_id": "24e16a499718"
   },
   {
    "counts": {
@@ -5522,7 +6432,7 @@
     }
    ],
    "name": "sp_reads_deploy_folder",
-   "plan_id": "e1d7d9d36a65"
+   "plan_id": "ab3620ea1978"
   }
  ],
  "resolve": [
@@ -6047,7 +6957,7 @@
    }
   }
  ],
- "rules_version": "2",
+ "rules_version": "3",
  "sql": {
   "audit_detail": "{\"added\": true, \"front_door\": \"app\", \"grantee\": \"11111111-2222-3333-4444-555555555555\", \"grantee_kind\": \"service_principal\", \"grantor\": \"`hr-owners`\", \"plan_id\": \"d04c4bab08e2\", \"prior_held\": false, \"privilege\": \"MANAGE\", \"scope\": \"sales.orders\", \"securable\": \"sales.orders\", \"securable_type\": \"SCHEMA\", \"set\": \"Change\"}",
   "audit_insert": "INSERT INTO main.migration.audit_log (audit_id, full_name, action, phase, from_state, to_state, operator, runtime_version, sql_command, pre_convert_version, pre_convert_num_files, pre_convert_size_bytes, error_class, error_message, detail, start_time, end_time, created_at, plan_run_id, wave_id, actual_cores, recommended_cores, cluster_size_status, job_id, job_run_id) VALUES ('00000000-0000-0000-0000-000000000001', 'sales.orders', 'INSTALL_GRANT', 'FAILED', NULL, NULL, 'o\\'brien@x.com', NULL, 'GRANT MANAGE ON SCHEMA `sales`.`orders` TO `11111111-2222-3333-4444-555555555555`', NULL, NULL, NULL, 'INSTALL_GRANT_FAILED', 'PERMISSION_DENIED: no MANAGE on `sales`\\\\x', '{\"added\": false, \"front_door\": \"app\", \"grantee\": \"11111111-2222-3333-4444-555555555555\", \"grantee_kind\": \"service_principal\", \"plan_id\": \"d04c4bab08e2\", \"prior_held\": null, \"privilege\": \"MANAGE\", \"scope\": \"sales.orders\", \"securable\": \"sales.orders\", \"securable_type\": \"SCHEMA\", \"set\": \"Change\"}', TIMESTAMP '2026-10-26 12:00:00', TIMESTAMP '2026-10-26 12:00:00', TIMESTAMP '2026-10-26 12:00:00', NULL, NULL, NULL, NULL, NULL, NULL, NULL)",
@@ -6079,9 +6989,8 @@
    "wave_id": null
   },
   "group_member": "SELECT is_account_group_member('o''neil-installers') AS m",
-  "handback_done": "UPDATE main.migration.migration_actions SET status = 'DONE', resolution = 'installer convert rights handed back', completed_by = 'ann@x.com', completed_at = TIMESTAMP '2026-10-26 12:00:00', updated_at = TIMESTAMP '2026-10-26 12:00:00' WHERE action_key IN ('RESTORE_OWNERSHIP|sales.orders|MANAGE:11111111-2222-3333-4444-555555555555', 'RESTORE_OWNERSHIP|finance.*|MANAGE:11111111-2222-3333-4444-555555555555') AND status NOT IN ('DONE', 'OBSOLETE')",
-  "install_audit": "SELECT action, phase, detail, created_at FROM main.migration.audit_log WHERE action IN ('INSTALL_GRANT', 'INSTALL_REVOKE')",
-  "installer_ledger": "SELECT * FROM main.migration.ownership_ledger WHERE ledger_key LIKE 'INSTALL|%' AND dry_run = false",
+  "install_audit": "SELECT action, phase, detail, created_at, count(*) OVER () AS scope_rows FROM main.migration.audit_log WHERE action IN ('INSTALL_GRANT', 'INSTALL_REVOKE')",
+  "installer_ledger": "SELECT *, count(*) OVER () AS scope_rows FROM main.migration.ownership_ledger WHERE upper(ledger_key) LIKE 'INSTALL|%' AND (dry_run = false OR dry_run IS NULL)",
   "job_run_commands": [
    "databricks permissions update jobs 7 --json '{\"access_control_list\": [{\"group_name\": \"mtm-jobs\", \"permission_level\": \"CAN_MANAGE_RUN\"}]}'",
    "databricks permissions update jobs 8 --json '{\"access_control_list\": [{\"group_name\": \"mtm-jobs\", \"permission_level\": \"CAN_MANAGE_RUN\"}]}'"
@@ -6187,7 +7096,7 @@
    "statement": "GRANT MANAGE ON SCHEMA `sales`.`orders` TO `11111111-2222-3333-4444-555555555555`",
    "wave_id": null
   },
-  "manifest_states": "SELECT catalog, schema, state FROM main.migration.table_manifest",
+  "manifest_states": "SELECT *, count(*) OVER () AS scope_rows FROM (SELECT catalog, schema, table_name, full_name, state, operation_id FROM main.migration.table_manifest UNION ALL SELECT DISTINCT l.catalog, l.schema, l.table_name, l.full_name, 'UNKNOWN', NULL FROM main.migration.ownership_ledger l WHERE (l.scope = 'TABLE' OR l.full_name IS NOT NULL) AND l.status IN ('GRANTED', 'LEASED') AND NOT EXISTS (SELECT 1 FROM main.migration.table_manifest m WHERE m.full_name = l.full_name AND m.catalog = l.catalog AND m.schema = l.schema AND m.table_name = l.table_name)) members",
   "scope_merge": "MERGE INTO main.migration.migration_scope t USING (SELECT 'sales.orders' AS scope, 'SCHEMA' AS scope_kind, 'ann@x.com' AS added_by, TIMESTAMP '2026-10-26 12:00:00' AS added_at, 'app' AS front_door, 'Change,Read' AS sets_granted, 'all_at_once' AS convert_rights, CAST(NULL AS TIMESTAMP) AS removed_at, NULL AS removed_by UNION ALL SELECT 'finance.*' AS scope, 'CATALOG' AS scope_kind, 'ann@x.com' AS added_by, TIMESTAMP '2026-10-26 12:00:00' AS added_at, 'app' AS front_door, 'Change,Read' AS sets_granted, 'all_at_once' AS convert_rights, CAST(NULL AS TIMESTAMP) AS removed_at, NULL AS removed_by) s ON t.scope = s.scope WHEN MATCHED THEN UPDATE SET t.sets_granted = s.sets_granted, t.convert_rights = s.convert_rights, t.removed_at = NULL, t.removed_by = NULL WHEN NOT MATCHED THEN INSERT (scope, scope_kind, added_by, added_at, front_door, sets_granted, convert_rights, removed_at, removed_by) VALUES (s.scope, s.scope_kind, s.added_by, s.added_at, s.front_door, s.sets_granted, s.convert_rights, s.removed_at, s.removed_by)",
   "scope_rows": [
    {
@@ -6213,7 +7122,7 @@
     "sets_granted": "Change,Read"
    }
   ],
-  "stored_scopes": "SELECT scope, scope_kind, added_by, added_at, front_door, sets_granted, convert_rights, removed_at, removed_by FROM main.migration.migration_scope WHERE removed_at IS NULL ORDER BY scope",
+  "stored_scopes": "SELECT scope, scope_kind, added_by, added_at, front_door, sets_granted, convert_rights, removed_at, removed_by, count(*) OVER () AS scope_rows FROM main.migration.migration_scope WHERE removed_at IS NULL ORDER BY scope",
   "window_ends": "SELECT lower(concat(split(full_name, '[.]')[0], '.', split(full_name, '[.]')[1])) AS scope, date_format(max(end_time) + INTERVAL 14 DAYS, 'yyyy-MM-dd') AS ends FROM main.migration.audit_log WHERE action = 'CONVERT' AND phase = 'SUCCESS' GROUP BY 1"
  },
  "verify": [

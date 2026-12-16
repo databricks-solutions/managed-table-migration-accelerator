@@ -94,10 +94,10 @@ def test_pick_next_wave_orders_and_skips_planned_and_done():
     assert nxt["resume_needed"] is False
 
 
-def test_pick_next_wave_resume_flag_when_converting():
+def test_pick_next_wave_flags_interruption_for_inspection_not_replay():
     rows = [_ws(wave_id="w1", wave_order=1, wave_state="IN_PROGRESS", converting=2)]
     nxt = c.pick_next_wave(rows)
-    assert nxt["resume_needed"] is True
+    assert c.needs_inspection(nxt) and nxt["resume_needed"] is False
 
 
 def test_pick_next_wave_excludes_streaming_by_default():
@@ -119,10 +119,10 @@ def test_classify_replan_when_no_plan():
     assert c.classify_next_step({"total_schemas": 0}, None, has_plan=False) == c.STEP_REPLAN
 
 
-def test_classify_convert_resume_validate_from_wave_counts():
+def test_classify_convert_interruption_validate_from_wave_counts():
     estate = {"total_schemas": 1, "pct_validated": 0.0}
     assert c.classify_next_step(estate, _ws(dry_run_ok=2, wave_state="READY"), has_plan=True) == c.STEP_CONVERT
-    assert c.classify_next_step(estate, _ws(converting=1, wave_state="IN_PROGRESS"), has_plan=True) == c.STEP_RESUME
+    assert c.classify_next_step(estate, _ws(converting=1, wave_state="IN_PROGRESS"), has_plan=True) == c.STEP_BLOCKED
     assert c.classify_next_step(estate, _ws(converted=2, wave_state="IN_PROGRESS"), has_plan=True) == c.STEP_VALIDATE
 
 
@@ -135,6 +135,8 @@ def test_classify_blocked_and_done():
     est_blocked = {"total_schemas": 1, "pct_validated": 0.0}
     assert c.classify_next_step(est_blocked, None, has_plan=True, has_blocked_waves=True) == c.STEP_BLOCKED
     est_done = {"total_schemas": 2, "pct_validated": 100.0}
+    assert c.classify_next_step(est_done, None, has_plan=True) == c.STEP_BLOCKED
+    est_done["plan_finished"] = True
     assert c.classify_next_step(est_done, None, has_plan=True) == c.STEP_DONE
 
 
@@ -163,9 +165,11 @@ def test_compute_eta_handles_empty_and_zero_parallelism():
 # --------------------------------------------------------------------------- #
 
 def test_schema_go_decision_go_when_runnable():
-    rows = [_ws(group_key="cat.sch", dry_run_ok=2, wave_state="READY")]
+    rows = [_ws(group_key="cat.sch", dry_run_ok=2, wave_state="READY", open_pre_convert=0)]
+    assert not c.schema_go_decision(rows, "cat.sch")["go"]  # only two of three
+    rows[0]["dry_run_ok"] = 3
     dec = c.schema_go_decision(rows, "cat.sch")
-    assert dec["go"] is True
+    assert dec["go"] is True and "review" in dec["reason"]
 
 
 def test_schema_go_decision_nogo_when_blocked_only():
@@ -368,8 +372,10 @@ def test_build_activity_summary_current_state_census():
     assert "3 validated" in summary
     assert "4 rolled back" in summary
     assert "2 schema(s)" in summary
-    assert "cat.a" in summary  # pct_validated >= 100 -> Done clause
+    assert "cat.a" not in summary  # a displayed 100% is not proof of completion
     assert "cat.b" not in summary
+    progress.append(_pg(schema="c", validated=10, migrated_tables=10, remaining_tables=0))
+    assert "cat.c" in c.build_activity_summary(progress)
 
 
 def test_build_activity_summary_omits_rollback_when_zero_and_is_census():
@@ -383,18 +389,14 @@ def test_build_activity_summary_omits_rollback_when_zero_and_is_census():
 # build_exact_command
 # --------------------------------------------------------------------------- #
 
-def test_build_exact_command_convert():
+def test_build_exact_command_convert_has_no_unreviewed_cli_fallback():
     cmd = c.build_exact_command({"kind": c.STEP_CONVERT, "target_schema": "cat.sch"})
-    assert cmd.startswith("databricks bundle run job_04_convert")
-    assert "make " not in cmd  # CLI-only backup — no Makefile surface
-    assert "target_schema=cat.sch" in cmd
-    assert "confirm_compaction_paused=true" in cmd
+    assert cmd == ""
 
 
 def test_build_exact_command_resume_matches_convert():
     cmd = c.build_exact_command({"kind": c.STEP_RESUME, "target_schema": "cat.sch"})
-    assert cmd.startswith("databricks bundle run job_04_convert")
-    assert "make " not in cmd
+    assert cmd == ""
 
 
 def test_build_exact_command_prep_and_replan():
@@ -426,7 +428,7 @@ def test_job_alias_for_step_fireable_kinds():
     assert c.job_alias_for_step(c.STEP_REPLAN) == "wave_planner"
     assert c.job_alias_for_step(c.STEP_PREP) == "campaign"
     assert c.job_alias_for_step(c.STEP_CONVERT) == "convert"
-    assert c.job_alias_for_step(c.STEP_RESUME) == "convert"
+    assert c.job_alias_for_step(c.STEP_RESUME) is None  # legacy vocabulary, never replay
     assert c.job_alias_for_step(c.STEP_VALIDATE) == "validate"
     assert c.job_alias_for_step(c.STEP_FREEZE) == "freeze"
     assert c.job_alias_for_step(c.STEP_UNFREEZE) == "unfreeze_verify"
@@ -454,7 +456,7 @@ def test_every_step_kind_is_fireable_or_navigate_only():
     fireable = {k for k in c.ALL_STEP_KINDS if c.job_alias_for_step(k) is not None}
     navigate = {k for k in c.ALL_STEP_KINDS if c.job_alias_for_step(k) is None}
     assert fireable | navigate == set(c.ALL_STEP_KINDS)
-    assert navigate == {c.STEP_ACTIONS, c.STEP_BLOCKED, c.STEP_DONE}
+    assert navigate == {c.STEP_ACTIONS, c.STEP_BLOCKED, c.STEP_DONE, c.STEP_RESUME}
 
 
 def test_next_job_alias_registered_in_next_actions():
@@ -487,8 +489,9 @@ def test_needs_profile_matches_golden_fixture():
 def _replan_row(estate, *, needs_profile_flag):
     kind = c.classify_next_step(estate, None, has_plan=False)
     assert kind == c.STEP_REPLAN
+    estate.update(c.decision_fields(dict(estate, evidence_complete=True), [], kind))
     return c.build_next_action_row(
-        as_of=None, plan_run_id=None, estate=estate, next_step_kind=kind, next_wave=None,
+        as_of="T", snapshot_id="id", plan_run_id=None, estate=estate, next_step_kind=kind, next_wave=None,
         implications=c.build_implications(kind, None, [], []), blockers=[], prev_summary="",
         exact_command=c.build_exact_command({"kind": kind, "bundle_target": "dev",
                                              "needs_profile": needs_profile_flag}),
@@ -510,20 +513,21 @@ def test_never_profiled_estate_recommends_the_profiler():
     assert c.row_needs_profile(row) is True
 
 
-def test_unreadable_manifest_with_no_plan_still_recommends_the_profiler():
-    # discovered_tables falls back to the planned total (0 with no plan).
-    estate = c.summarize_estate([], discovered_tables=None)
-    assert c.needs_profile(c.STEP_REPLAN, estate) is True
+def test_unreadable_manifest_is_not_a_first_profile():
+    estate = dict(c.summarize_estate([], discovered_tables=None), evidence_complete=False)
+    kind, wave = c.resolve_next_step(estate, [], has_plan=False)
+    assert kind == c.STEP_BLOCKED and wave is None
+    assert not c.needs_profile(kind, estate)
 
 
 def test_profiled_unplanned_estate_keeps_replan():
-    estate = c.summarize_estate([], discovered_tables=128)
+    estate = dict(c.summarize_estate([], discovered_tables=128, ineligible_tables=0), unplanned_tables=128)
     assert c.needs_profile(c.STEP_REPLAN, estate) is False
     row = _replan_row(estate, needs_profile_flag=False)
     assert row["next_step_title"] == "Re-plan waves"
     assert row["next_job_alias"] == "wave_planner"
     assert row["exact_command"] == "databricks bundle run job_02_wave_planner -t dev"
-    assert row["directive"].startswith("No current wave plan for this scope.")
+    assert row["directive"].startswith("Eligible tables are outside the current plan.")
     assert c.row_needs_profile(row) is False
 
 
@@ -543,8 +547,9 @@ def test_build_next_action_row_keys_match_columns():
     next_wave = c.pick_next_wave([_ws(dry_run_ok=2, wave_state="READY")])
     imp = c.build_implications(c.STEP_CONVERT, next_wave, [_member()], [])
     blockers = c.collect_blockers([_ws(blocked=2, wave_state="BLOCKED", wave_id="wb")])
+    estate.update(c.decision_fields(dict(estate, evidence_complete=True), [next_wave], c.STEP_CONVERT))
     row = c.build_next_action_row(
-        as_of=None,
+        as_of="T", snapshot_id="id",
         plan_run_id="p1",
         estate=estate,
         next_step_kind=c.STEP_CONVERT,
@@ -557,6 +562,7 @@ def test_build_next_action_row_keys_match_columns():
     )
     assert set(row.keys()) == set(c.NEXT_ACTIONS_COLUMN_NAMES)
     assert row["next_step_kind"] == c.STEP_CONVERT
+    assert row["exact_command"] == ""  # even a caller-supplied convert command must be removed
     assert row["mutates"] is True
     assert row["next_selector"] == "cat.sch"
     assert row["next_selector_kind"] == "target_schema"
@@ -579,14 +585,15 @@ def test_build_next_action_row_carries_readiness_evaluated():
     estate = c.summarize_estate([_pg(pct_migrated=0.0, pct_validated=0.0)])
     next_wave = c.pick_next_wave([_ws(dry_run_ok=2, wave_state="READY")])
     imp = c.build_implications(c.STEP_CONVERT, next_wave, [_member()], [])
+    estate.update(c.decision_fields(dict(estate, evidence_complete=True), [next_wave], c.STEP_CONVERT))
     row_uneval = c.build_next_action_row(
-        as_of=None, plan_run_id="p1", estate=estate, next_step_kind=c.STEP_CONVERT,
+        as_of="T", snapshot_id="id", plan_run_id="p1", estate=estate, next_step_kind=c.STEP_CONVERT,
         next_wave=next_wave, implications=imp, blockers=[], prev_summary="x",
         exact_command="", directive="go",
     )
     assert row_uneval["readiness_evaluated"] is False  # default when not supplied
     row_eval = c.build_next_action_row(
-        as_of=None, plan_run_id="p1", estate=estate, next_step_kind=c.STEP_CONVERT,
+        as_of="T", snapshot_id="id", plan_run_id="p1", estate=estate, next_step_kind=c.STEP_CONVERT,
         next_wave=next_wave, implications=imp, blockers=[], prev_summary="x",
         exact_command="", directive="go", readiness_evaluated=True,
     )
@@ -595,9 +602,11 @@ def test_build_next_action_row_carries_readiness_evaluated():
 
 
 def test_build_next_action_row_navigate_only_has_null_alias():
-    estate = c.summarize_estate([_pg(pct_migrated=100.0, pct_validated=100.0)])
+    estate = c.summarize_estate([_pg(migrated_tables=10, validated=10, remaining_tables=0)])
+    estate.update(c.decision_fields(dict(estate, evidence_complete=True),
+                                    [_ws(wave_state="DONE", validated=3, remaining_tables=0)], c.STEP_DONE))
     row = c.build_next_action_row(
-        as_of=None,
+        as_of="T", snapshot_id="id",
         plan_run_id="p1",
         estate=estate,
         next_step_kind=c.STEP_DONE,
@@ -608,7 +617,7 @@ def test_build_next_action_row_navigate_only_has_null_alias():
         exact_command="",
         directive="done",
     )
-    assert row["next_job_alias"] is None
+    assert row["disposition"] == "FINISHED" and row["next_job_alias"] is None
 
 
 def test_next_actions_columns_are_unique_and_named():
@@ -713,6 +722,7 @@ def test_readiness_gate_kinds_match_app_set():
 
 def _await(**kw):
     base = dict(wave_state="AWAITING_ACTIONS", wave_order=1, wave_id="w1",
+                plan_run_id="p1", group_key="cat.sch", bucket="normal",
                 open_pre_convert=0, open_pre_convert_auto=0, open_pre_convert_manual=0,
                 open_lease=0, open_post_convert=0, open_reshare=0, open_compat=0)
     base.update(kw)
@@ -768,7 +778,7 @@ def test_build_directive_unverified_lease_says_rerun():
     d = c.build_directive({}, c.STEP_LEASE, w, {}, [])
     assert d.startswith("NEXT: re-run Authorize for")
     assert c.unverified_lease_text(2) in d
-    assert "0 table(s)" not in d and "job_03d_lease_ownership (confirm_execute=true)" in d
+    assert "0 table(s)" not in d and "job_03d_lease_ownership in preview" in d and "confirm_execute=true" not in d
 
 
 def test_build_directive_open_lease_action_without_unverified_names_the_hold():
@@ -791,7 +801,8 @@ def test_unverified_lease_text_is_the_bulk_note():
     assert c.unverified_lease_text(3) == (
         "3 convert-permission grant(s) were applied but are not verified yet. Re-run Authorize to "
         "re-check; granting again is a no-op.")
-    assert pl.lease_step_note({"open_pre_convert_lease": 1, "open_pre_convert_lease_unverified": 3,
+    assert pl.lease_step_note({"evidence_complete": True, "disposition": "ACTIVE", "next_step": pl.STEP_BULK_LEASE,
+                               "open_pre_convert_lease": 3, "open_pre_convert_lease_unverified": 3,
                                "open_pre_convert_freeze": 0, "rollup": "AWAITING_ACTIONS"}) \
         == c.unverified_lease_text(3)
 
@@ -929,9 +940,9 @@ def test_classify_lease_preempts_convert_when_open_lease():
     # No open lease → straight to CONVERT (no regression to the existing path).
     ready_no_lease = _ws(dry_run_ok=2, wave_state="READY", open_lease=0)
     assert c.classify_next_step(estate, ready_no_lease, has_plan=True) == c.STEP_CONVERT
-    # RESUME (mid-conversion) still wins over LEASE — the lease is already in place.
+    # An interruption takes priority over Authorize, but cannot grant permission to replay.
     resuming = _ws(converting=1, wave_state="IN_PROGRESS", open_lease=2)
-    assert c.classify_next_step(estate, resuming, has_plan=True) == c.STEP_RESUME
+    assert c.classify_next_step(estate, resuming, has_plan=True) == c.STEP_BLOCKED
 
 
 def test_classify_missing_open_lease_does_not_greenlight_convert():
@@ -951,25 +962,25 @@ def test_lease_step_is_registered_and_non_mutating():
     assert c.STEP_LEASE not in c._MUTATING_STEPS
 
 
-def test_build_exact_command_lease_is_gated_and_skippable():
+def test_build_exact_command_lease_preview_without_a_bypass():
     cmd = c.build_exact_command({"kind": c.STEP_LEASE, "target_schema": "cat.sch"})
     assert "job_03d_lease_ownership" in cmd
-    assert "confirm_execute=true" in cmd
-    assert "require_ownership_leased=false" in cmd
+    assert "confirm_execute=false" in cmd
+    assert "require_ownership_leased=false" not in cmd
 
 
 def test_build_exact_command_lease_pins_the_wave_when_known():
     cmd = c.build_exact_command({"kind": c.STEP_LEASE, "target_schema": "cat.sch",
                                  "plan_run_id": "p1", "wave_id": "wave_02"})
-    assert "--params plan_run_id=p1,wave_id=wave_02,confirm_execute=true" in cmd
+    assert "--params plan_run_id=p1,wave_id=wave_02,confirm_execute=false" in cmd
     assert "target_schema=" not in cmd
 
 
-def test_build_directive_lease_counts_and_names_the_bypass():
+def test_build_directive_lease_counts_without_a_bypass():
     aw = _ws(dry_run_ok=2, wave_state="READY", open_lease=4)
     d = c.build_directive({}, c.STEP_LEASE, aw, {}, [])
     assert "4 table(s) still to convert are not yet authorized" in d
-    assert "job_03d_lease_ownership" in d and "require_ownership_leased=false" in d
+    assert "Preview job_03d_lease_ownership" in d and "require_ownership_leased=false" not in d
     assert "Ownership never changes" in d
     # A raw view row carries no lease_total / self-grant split: nothing is invented.
     assert " of " not in d.split(" — ", 1)[1].split(".", 1)[0]
@@ -1017,19 +1028,18 @@ def test_apply_runas_owned_to_open_lease_is_gone():
     assert not hasattr(c, "apply_runas_owned_to_open_lease")
 
 
-def test_build_exact_command_freeze_is_gated_and_skippable():
+def test_build_exact_command_freeze_preview_without_a_bypass():
     cmd = c.build_exact_command({"kind": c.STEP_FREEZE, "target_schema": "cat.sch"})
     assert "job_03c_freeze" in cmd
-    assert "confirm_execute=true" in cmd
+    assert "confirm_execute=false" in cmd
     assert "target_schema=cat.sch" in cmd
-    # advertises the skip path so the operator knows it is optional
-    assert "require_compaction_frozen=false" in cmd
+    assert "require_compaction_frozen=false" not in cmd
 
 
 def test_build_exact_command_unfreeze():
     cmd = c.build_exact_command({"kind": c.STEP_UNFREEZE, "target_schema": "cat.sch"})
     assert "job_05b_unfreeze_verify" in cmd
-    assert "confirm_execute=true" in cmd
+    assert "confirm_execute=false" in cmd
 
 
 def test_build_directive_freeze_marks_optional_and_counts():
@@ -1098,14 +1108,14 @@ def test_all_step_kinds_and_titles_cover_reshare_compat():
 def test_build_exact_command_reshare():
     cmd = c.build_exact_command({"kind": c.STEP_RESHARE, "target_schema": "cat.sch"})
     assert "job_08_reshare" in cmd
-    assert "confirm_execute=true" in cmd
+    assert "confirm_execute=false" in cmd
     assert "target_schema=cat.sch" in cmd
 
 
 def test_build_exact_command_compat_one_table_sends_one_location():
     cmd = c.build_exact_command({"kind": c.STEP_COMPAT, "target_schema": "cat.sch", "open_compat": 1})
     assert "job_08b_enable_compat" in cmd
-    assert "confirm_execute=true" in cmd
+    assert "confirm_execute=false" in cmd
     assert "compat_location=<EMPTY_EXTERNAL_LOCATION_PATH>" in cmd
     # the location is a human decision, never invented
     assert "never invented" in cmd.lower()
@@ -1340,7 +1350,7 @@ def test_build_exact_command_optimize_pins_the_wave_when_known():
     assert "plan_run_id=p1,wave_id=w1" in cmd
     assert "target_schema" not in cmd
     assert "enable_po_on_convert=true" in cmd
-    assert "confirm_execute=true" in cmd
+    assert "confirm_execute=false" in cmd
 
 
 def test_build_exact_command_optimize_falls_back_to_schema():
@@ -1465,7 +1475,7 @@ def test_resolve_lets_an_in_flight_wave_finish_converting_first():
     rows = [_finished(optimize_pending=True),
             _ws(wave_id="w1", wave_order=1, wave_state="IN_PROGRESS", converting=1, dry_run_ok=2)]
     kind, wave = c.resolve_next_step(_EST, rows, has_plan=True)
-    assert (kind, wave["wave_id"]) == (c.STEP_RESUME, "w1")
+    assert (kind, wave["wave_id"]) == (c.STEP_BLOCKED, "w1")
     rows[1] = _ws(wave_id="w1", wave_order=1, wave_state="IN_PROGRESS", converted=3)
     kind, wave = c.resolve_next_step(_EST, rows, has_plan=True)
     assert (kind, wave["wave_id"]) == (c.STEP_VALIDATE, "w1")
@@ -1517,13 +1527,13 @@ def test_resolve_restarts_a_converted_streaming_wave_before_the_next_wave():
     assert (kind, wave["wave_id"]) == (c.STEP_UNFREEZE, "w0")
 
 
-def test_resolve_resumes_a_higher_order_in_flight_wave_before_a_lower_ready_wave():
+def test_resolve_inspects_a_higher_order_in_flight_wave_before_a_lower_ready_wave():
     # A half-done wave keeps priority over both a lower not-yet-started wave and a finishing wave.
     rows = [_finished(optimize_pending=True), _ready_next(),
             _ws(wave_id="w2", wave_order=2, wave_state="IN_PROGRESS", converting=1, dry_run_ok=2)]
     kind, wave = c.resolve_next_step(_EST, rows, has_plan=True)
-    assert (kind, wave["wave_id"]) == (c.STEP_RESUME, "w2")
-    assert wave["resume_needed"] is True
+    assert (kind, wave["wave_id"]) == (c.STEP_BLOCKED, "w2")
+    assert wave["resume_needed"] is False
     assert c.pick_next_wave(rows)["wave_id"] == "w1"  # pick_next_wave itself is unchanged
 
 
@@ -1533,15 +1543,14 @@ def test_resolve_lone_ready_wave_still_yields_to_the_finishing_wave():
     assert (kind, wave["wave_id"]) == (c.STEP_OPTIMIZE, "w0")
 
 
-def test_resolve_in_flight_check_uses_the_runnable_streaming_filter():
-    # A started streaming wave is not runnable by default, so it does not hold back the finish step.
+def test_resolve_in_flight_check_cannot_hide_interrupted_streams():
     rows = [_finished(optimize_pending=True), _ready_next(),
             _ws(wave_id="w2", wave_order=2, bucket="streaming", wave_state="IN_PROGRESS",
                 converting=1)]
     kind, wave = c.resolve_next_step(_EST, rows, has_plan=True)
-    assert (kind, wave["wave_id"]) == (c.STEP_OPTIMIZE, "w0")
+    assert (kind, wave["wave_id"]) == (c.STEP_BLOCKED, "w2")
     kind, wave = c.resolve_next_step(_EST, rows, has_plan=True, include_streaming=True)
-    assert (kind, wave["wave_id"]) == (c.STEP_RESUME, "w2")
+    assert (kind, wave["wave_id"]) == (c.STEP_BLOCKED, "w2")
 
 
 def test_resolve_finishes_before_reporting_a_blocked_wave():
@@ -1587,30 +1596,28 @@ def _sel(kind, **kw):
 
 
 def test_pin_wave_commands_pin_the_wave_and_scope_validate():
-    assert "--params wave_ids=w2,confirm_compaction_paused=true" in c.build_exact_command(
-        _sel(c.STEP_CONVERT, pin_wave=True))
+    assert c.build_exact_command(_sel(c.STEP_CONVERT, pin_wave=True)) == ""
     for kind, job in ((c.STEP_FREEZE, "job_03c_freeze"), (c.STEP_UNFREEZE, "job_05b_unfreeze_verify"),
                       (c.STEP_RESHARE, "job_08_reshare")):
         cmd = c.build_exact_command(_sel(kind, pin_wave=True))
-        assert f"{job} -t dev --params plan_run_id=p1,wave_id=w2,confirm_execute=true" in cmd
+        assert f"{job} -t dev --params plan_run_id=p1,wave_id=w2,confirm_execute=false" in cmd
     assert c.build_exact_command(_sel(c.STEP_VALIDATE, pin_wave=True)).endswith(
         "--params catalog_filter=cat,schema_filter=sch")
     assert c.build_exact_command({**_sel(c.STEP_VALIDATE, pin_wave=True), "target_schema": "big"}).endswith(
         "--params catalog_filter=big")
 
 
-def test_without_pin_wave_commands_are_unchanged():
-    assert "--params target_schema=cat.sch,confirm_compaction_paused=true" in c.build_exact_command(
-        _sel(c.STEP_CONVERT))
-    assert "--params target_schema=cat.sch,confirm_execute=true" in c.build_exact_command(_sel(c.STEP_FREEZE))
-    assert c.build_exact_command(_sel(c.STEP_VALIDATE)) == "databricks bundle run job_05_validate -t dev"
-    # pin_wave without a wave pair falls back to the schema scope
-    assert "target_schema=cat.sch" in c.build_exact_command(
-        {**_sel(c.STEP_FREEZE, pin_wave=True), "wave_id": None})
+def test_estate_commands_never_widen_to_an_unreviewed_scope():
+    assert c.build_exact_command(_sel(c.STEP_CONVERT)) == ""
+    assert "--params plan_run_id=p1,wave_id=w2,confirm_execute=false" in c.build_exact_command(_sel(c.STEP_FREEZE))
+    assert c.build_exact_command(_sel(c.STEP_VALIDATE)).endswith("--params catalog_filter=cat,schema_filter=sch")
+    assert c.build_exact_command(_sel(c.STEP_FREEZE, pin_wave=True, wave_id=None)) == ""
 
 
 def test_next_action_row_pin_columns_default_null_and_serialize():
-    base = dict(as_of="T", plan_run_id="p1", estate={}, next_step_kind=c.STEP_DONE, next_wave=None,
+    base = dict(as_of="T", snapshot_id="id", plan_run_id="p1",
+                estate=dict(evidence_complete=True, disposition="ACTIVE", remaining_reasons=["CONVERT"]),
+                next_step_kind=c.STEP_CONVERT, next_wave=_ws(group_key="cat.a", dry_run_ok=3, wave_state="READY"),
                 implications={}, blockers=[], prev_summary="", exact_command="", directive="")
     row = c.build_next_action_row(**base)
     assert row["focus_pins"] is None and row["pin_applied_scope"] is None
@@ -1618,4 +1625,5 @@ def test_next_action_row_pin_columns_default_null_and_serialize():
                                   pin_applied_scope="cat.a")
     assert json.loads(row["focus_pins"])[0]["scope_key"] == "cat.a"
     assert row["pin_applied_scope"] == "cat.a"
-    assert c.NEXT_ACTIONS_COLUMN_NAMES[-2:] == ("focus_pins", "pin_applied_scope")
+    assert c.NEXT_ACTIONS_COLUMN_NAMES[-8:] == ("focus_pins", "pin_applied_scope", "snapshot_id", "scope_key",
+                                               "disposition", "evidence_complete", "remaining_reasons", "plan_finished")

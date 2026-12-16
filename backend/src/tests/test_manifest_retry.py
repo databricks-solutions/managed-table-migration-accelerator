@@ -83,14 +83,15 @@ class _FakeSpark:
         return _R()
 
 
-ROWS = [{"full_name": "c.s.t", "state": "CONVERTED"}]
+# Lifecycle fields have their own conditional retry tests in test_lifecycle_claims.
+ROWS = [{"full_name": "c.s.t", "size_band": "S"}]
 
 
 def test_merge_retries_then_succeeds():
     spark = _FakeSpark(fail_times=2, error="ConcurrentAppendException: files added")
     sleeps = []
     n = mf.merge_manifest_columns(
-        spark, "c", "s", ROWS, ["state"], max_attempts=5, sleep=sleeps.append
+        spark, "c", "s", ROWS, ["size_band"], max_attempts=5, sleep=sleeps.append
     )
     assert n == 1
     assert spark.sql_calls == 3        # 2 conflicts + 1 success
@@ -100,7 +101,7 @@ def test_merge_retries_then_succeeds():
 def test_merge_does_not_retry_metadata_conflict():
     spark = _FakeSpark(fail_times=1, error="MetadataChangedException: schema updated")
     try:
-        mf.merge_manifest_columns(spark, "c", "s", ROWS, ["state"], sleep=lambda _s: None)
+        mf.merge_manifest_columns(spark, "c", "s", ROWS, ["size_band"], sleep=lambda _s: None)
         assert False, "expected the metadata conflict to propagate"
     except RuntimeError as ex:
         assert "MetadataChangedException" in str(ex)
@@ -110,7 +111,7 @@ def test_merge_does_not_retry_metadata_conflict():
 def test_merge_exhausts_attempts_then_raises():
     spark = _FakeSpark(fail_times=99, error="ConcurrentAppendException")
     try:
-        mf.merge_manifest_columns(spark, "c", "s", ROWS, ["state"], max_attempts=3, sleep=lambda _s: None)
+        mf.merge_manifest_columns(spark, "c", "s", ROWS, ["size_band"], max_attempts=3, sleep=lambda _s: None)
         assert False, "expected the conflict to propagate after exhausting retries"
     except RuntimeError as ex:
         assert "ConcurrentAppendException" in str(ex)

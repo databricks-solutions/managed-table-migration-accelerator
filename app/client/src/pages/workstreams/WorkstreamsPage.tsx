@@ -6,6 +6,9 @@ import { DataSurface } from '../../components/DataSurface';
 import { Primer } from '../../components/Primer';
 import { SectionHeader } from '../../components/SectionHeader';
 import { PRIMER_COPY, SECTION_COPY, WORKSTREAM_COPY } from '../../lib/sectionCopy';
+import { useIssueOrigin } from '../../hooks/useIssueOrigin';
+import { issueHref } from '../../lib/issueOrigin.pure';
+import { count } from '../overview/remainingWork.pure';
 
 /** The eight workstreams, in the design's order. Keys match workstream_counts columns AND
  *  the :workstream route param the detail page filters table_manifest_flagged by. Titles and
@@ -21,23 +24,10 @@ const WORKSTREAM_ORDER: Workstream[] = [
   'maintenance',
 ];
 
-type CountsRow = {
-  streaming: number;
-  external_writer: number;
-  path_access: number;
-  compat_mode: number;
-  below_floor: number;
-  writer_jobs: number;
-  ownership: number;
-  maintenance: number;
-};
-
-/**
- * Workstreams — eight remediation tracks (seven parallel pre-convert + one post-convert Maintenance). workstream_counts returns a single row
- * of counts; each card links into the workstream detail, which lists the flagged tables.
- */
+/** The aggregate counts flags, permission checks and action rows, not a partition of the estate. */
 export function WorkstreamsPage() {
   const q = useMigrationQuery('workstream_counts', {});
+  const origin = useIssueOrigin();
 
   return (
     <div className="flex flex-col gap-6">
@@ -51,26 +41,31 @@ export function WorkstreamsPage() {
       </Primer>
       <Card>
         <SectionHeader copy={SECTION_COPY.workstreams.grid} />
-        <CardContent>
+        <CardContent className="space-y-3">
+          <p className="text-sm">
+            Estate-wide counts overlap. Maintenance counts recommendations, not tables. A zero does not verify coverage.
+            {' '}<Link to={issueHref('/blocked', origin)} className="underline">Review remaining reasons</Link>
+            {' · '}<Link to={issueHref('/runbook', origin)} className="underline">Review manual steps</Link>
+          </p>
           <DataSurface
             result={q}
-            emptyTitle="Not scanned yet"
-            emptyDescription="Run the source scan to populate the workstreams."
+            emptyTitle="No workstream counts available"
+            emptyDescription="Check the assessment scope and profiler run. The source scan looks for path access only."
           >
             {(rows) => {
-              const counts: CountsRow = rows[0];
+              const counts = rows.length === 1 ? rows[0] : null;
               return (
                 <div className="grid gap-3 sm:grid-cols-2" data-tour="workstreams-grid">
                   {WORKSTREAM_ORDER.map((key) => (
                     <Link
                       key={key}
-                      to={`/workstreams/${key}`}
+                      to={issueHref(`/workstreams/${key}`, origin)}
                       className="group flex flex-col gap-2 rounded-lg border border-border bg-card p-4 transition-colors hover:border-[var(--brand)]"
                     >
                       <div className="flex items-baseline justify-between gap-3">
                         <span className="text-sm font-medium text-foreground">{WORKSTREAM_COPY[key].title}</span>
                         <span className="font-mono text-lg font-semibold tabular-nums text-foreground">
-                          {counts[key]}
+                          {count(counts?.[key]) ?? 'Unknown'}
                         </span>
                       </div>
                       <p className="text-xs text-muted-foreground">{WORKSTREAM_COPY[key].subtitle}</p>

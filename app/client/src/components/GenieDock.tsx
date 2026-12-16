@@ -1,13 +1,14 @@
-import { useEffect, useState } from 'react';
-import { GenieChat, Badge, Button } from '@databricks/appkit-ui/react';
-import { Sparkles, X, Lock, Info } from 'lucide-react';
+import {
+  GenieChat, Badge, Button, Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle, SheetTrigger,
+} from '@databricks/appkit-ui/react';
+import { Sparkles, Lock, Info } from 'lucide-react';
 import { useCatalog } from '../context/CatalogProvider';
 import { SectionHeader } from './SectionHeader';
-import { SECTION_COPY } from '../lib/sectionCopy';
+import { LABEL_COPY, SECTION_COPY } from '../lib/sectionCopy';
 
 /**
- * GenieDock — the docked Genie panel (control_plane §3.13). A pill on EVERY route (rendered
- * once at the shell level, `fixed`) opens a right-hand drawer. Genie is READ-ONLY: it answers
+ * GenieDock — the header button opens a right-hand drawer on every route.
+ * Genie is READ-ONLY: it answers
  * from the control views and cannot trigger a job or change a table — the panel says so.
  *
  * The `genie()` plugin is always registered and looks the space up per request
@@ -27,81 +28,34 @@ const SUGGESTED_QUESTIONS = [
 ];
 
 export function GenieDock() {
-  const [open, setOpen] = useState(false);
   const { genieAvailable, refreshConfig } = useCatalog();
 
-  // Esc closes the drawer — a dialog affordance the hand-rolled panel must provide itself.
-  useEffect(() => {
-    if (!open) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setOpen(false);
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [open]);
-
   return (
-    <>
-      <button
-        type="button"
-        onClick={() => {
-          setOpen(true);
-          if (!genieAvailable) void refreshConfig();
-        }}
-        className="fixed bottom-4 right-4 z-40 flex items-center gap-2 rounded-full bg-[var(--brand)] px-4 py-2.5 text-sm font-medium text-[var(--fg-on-dark)] shadow-lg transition-colors hover:bg-[var(--brand-hover)]"
-        aria-label="Ask Genie"
-      >
-        <Sparkles className="size-4" aria-hidden />
-        Ask Genie
-      </button>
-
-      {open ? (
-        <>
-          <div
-            className="fixed inset-0 z-40 bg-black/30"
-            onClick={() => setOpen(false)}
-            aria-hidden
-          />
-          <aside
-            role="dialog"
-            aria-label="Genie"
-            className="fixed inset-y-0 right-0 z-50 flex w-full max-w-md flex-col border-l border-border bg-card shadow-xl"
-          >
-            <header className="flex items-start justify-between gap-3 border-b border-border p-4">
-              <div className="flex flex-col gap-1.5">
-                <div className="flex items-center gap-2">
-                  <Sparkles className="size-4 text-[var(--brand)]" aria-hidden />
-                  <span className="text-sm font-medium text-foreground">Genie</span>
-                  <Badge variant="outline" className="gap-1 text-[10px]">
-                    <Lock className="size-3" aria-hidden /> Read-only
-                  </Badge>
-                </div>
-                <p className="text-[11px] leading-snug text-muted-foreground">
-                  Answers from the control views and shows the SQL it ran. It cannot trigger a job
-                  or change a table.
-                </p>
-              </div>
-              <Button
-                variant="ghost"
-                size="icon"
-                onClick={() => setOpen(false)}
-                aria-label="Close Genie"
-              >
-                <X className="size-4" aria-hidden />
-              </Button>
-            </header>
-
-            <div className="flex min-h-0 flex-1 flex-col">
-              {genieAvailable ? (
-                <GenieLive />
-              ) : (
-                <GenieUnavailable />
-              )}
-            </div>
-          </aside>
-        </>
-      ) : null}
-    </>
+    <Sheet onOpenChange={(open) => { if (open && !genieAvailable) void refreshConfig(); }}>
+      <SheetTrigger asChild>
+        <Button type="button" variant="ghost" size="sm" aria-label={LABEL_COPY.askGenie} title={LABEL_COPY.askGenie}>
+          <Sparkles className="size-4" aria-hidden />
+          <span className="hidden lg:inline">{LABEL_COPY.askGenie}</span>
+        </Button>
+      </SheetTrigger>
+      <SheetContent className="w-full gap-0 overflow-y-auto sm:max-w-md motion-reduce:animate-none!">
+        <SheetHeader className="border-b pr-12">
+          <SheetTitle className="flex flex-wrap items-center gap-2">
+            Genie
+            <Badge variant="outline" className="gap-1 text-xs">
+              <Lock className="size-3" aria-hidden /> Read-only
+            </Badge>
+          </SheetTitle>
+          <SheetDescription>
+            Answers from the control views and shows the SQL it ran. It cannot trigger a job
+            or change a table.
+          </SheetDescription>
+        </SheetHeader>
+        <div className="flex min-h-64 flex-1 flex-col">
+          {genieAvailable ? <GenieLive /> : <GenieUnavailable />}
+        </div>
+      </SheetContent>
+    </Sheet>
   );
 }
 

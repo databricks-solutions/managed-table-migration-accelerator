@@ -15,7 +15,8 @@ hardcoded table lists) with a full audit trail.
 
 > **You build the tooling; a human runs the conversion.** Nothing here authorises running
 > `SET MANAGED`, `UNSET MANAGED`, or `VACUUM` from an editor. A person triggers the deployed
-> Workflow jobs. See [Overview](./01-overview.md#golden-safety-rules).
+> Workflow jobs. Live qualification in non-production is still required.
+> See [Overview](./01-overview.md#golden-safety-rules).
 
 ## Ways to use this repo
 
@@ -27,9 +28,9 @@ There is one engine and three front doors onto it.
    notebook (`backend/notebooks/09_cockpit.py`) is the guided driver, and
    `11_bulk_cockpit.py` is its app-free bulk twin. See
    [Using the notebooks](./11-using-notebooks.md).
-2. **Drive it through the app UI.** The `app/` control-plane (Databricks App:
-   AppKit/React/TypeScript) reads the same control Delta tables and triggers the same jobs.
-   It reflects state and launches one job per click; the job still enforces every gate. See
+2. **Review progress in the app UI.** The `app/` control plane reads the same
+   Delta tables and can launch supported stages. Its current dialogs cannot
+   submit conversion, rollback or cleanup approvals. See
    [Using the app](./12-using-the-app.md).
 3. **Drive it through Genie Code (MCP).** The app also exposes the control plane as a custom **MCP
    server** (`POST /mcp`), so an LLM can call governed tools (reads, stages, gated conversions behind
@@ -40,8 +41,8 @@ There is one engine and three front doors onto it.
 All surfaces talk to the engine only through the control tables and the job parameters.
 That interface is the authoritative contract, documented under `backend/docs/`.
 
-At estate scale, either front door can convert a whole **parallel-safe batch** of waves at
-once (the `job_11*` bulk jobs and the app's `/bulk` screen) instead of one wave at a time.
+At estate scale, the `job_11*` bulk jobs can convert a **parallel-safe batch**
+of waves at once. Use the app's `/bulk` screen to review progress.
 These are still separate, deliberate launches, with streaming waves kept serial. See
 [Bulk convert](./14-bulk-convert.md).
 
@@ -60,7 +61,7 @@ These are still separate, deliberate launches, with streaming waves kept serial.
 | [07b - Convert permissions and Authorize](./07b-convert-permissions.md) | What the convert identity needs on each table, the stored `convert_authority` verdict, Authorize (`03d`) granting only what is missing, and cleanup revoking it. Ownership never changes. |
 | [08 - Conversion and validation](./08-conversion-and-validation.md) | Dry-run gates, the fail-closed managed-location gate, the atomic per-wave convert (and the bulk fan-out), and validation. |
 | [08c - Post-convert maintenance policy](./08c-post-convert-maintenance.md) | The optimize finish step: enabling Predictive Optimization (opt-in) and automatic liquid clustering (opt-out) on the converted set; the `optimize_run_at` stamp; retiring the redundant OPTIMIZE or VACUUM job; the rollback reversal of those deltas. |
-| [09 - Rollback and cleanup](./09-rollback-and-cleanup.md) | The 14-day rollback window and the day-14 VACUUM cleanup. |
+| [09 - Rollback and cleanup](./09-rollback-and-cleanup.md) | Review historical impact, recover an interrupted operation, check the two UTC deadlines, and approve VACUUM separately from permission handback. |
 | [10 - Cockpit and conductor](./10-cockpit-and-conductor.md) | The recommend/approve/launch control loop (one wave end to end: finish the current wave before the next), the runbook, the digest, and the app-free bulk cockpit. |
 | [11 - Using the notebooks](./11-using-notebooks.md) | Stage order (incl. the `11*` bulk family), `bundle` commands, and safe convert invocation. |
 | [12 - Using the app](./12-using-the-app.md) | The app as UI orchestration: pages (incl. Bulk Convert), reads, the one narrow write, job triggers, and finishing a wave (finish steps, Defer / Reopen). |

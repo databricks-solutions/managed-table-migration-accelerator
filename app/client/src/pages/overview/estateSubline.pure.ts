@@ -1,13 +1,4 @@
-/**
- * Overview scope-clarity strings (PRESENTATION ONLY — pure, no calc beyond string assembly).
- *
- * The Overview tiles + subline describe the WHOLE planned estate, while the directive card
- * describes ONE wave/schema. These helpers name that split so a glance never confuses a
- * one-wave count for an estate figure. Every input is a precomputed field read straight off
- * `migration_next_actions` (`estate_*` + `next_selector_kind`) — the app does no aggregation.
- * AppKit's JSON transport sends those scalars as strings, so every count is coerced with `num`.
- */
-import { num } from '../../lib/focus.pure';
+import { count } from './remainingWork.pure';
 
 /** A count as it arrives from the query: a number, or the string AppKit's transport sends. */
 type WireCount = number | string;
@@ -23,53 +14,37 @@ export interface EstateSublineInput {
   migrated: WireCount;
   /** Whole-estate remaining (`estate_remaining_tables`). */
   remaining: WireCount;
-  /**
-   * Discovered tables held OUT of the plan by eligibility — BLOCKED/NEEDS_REVIEW
-   * (`estate_ineligible_tables`); the exact Blocked & review rows. Optional: when omitted
-   * (older snapshots pre-column) the held-back clause is dropped rather than fabricated.
-   */
+  /** Published held count, not the difference between discovered and planned. */
   heldBack?: WireCount | null;
 }
 
-/**
- * The estate subline, e.g.
- * `"119 planned of 126 discovered across 10 schemas — 0 migrated · 119 remaining · 7 held back"`.
- *
- * The "of M discovered" clause is dropped when `discovered <= planned` (nothing sits outside
- * the plan, so the gap would be zero/negative and only add noise). The "· N held back" clause is
- * appended only when `heldBack` is a positive number — it reconciles the gap so a glance sees
- * `discovered = planned + held back`. `schemas` is pluralized.
- */
-export function estateSubline({
-  planned,
-  discovered,
-  schemas,
-  migrated,
-  remaining,
-  heldBack,
-}: EstateSublineInput): string {
-  const schemaWord = num(schemas) === 1 ? 'schema' : 'schemas';
-  const scope =
-    num(discovered) > num(planned)
-      ? `${planned} planned of ${discovered} discovered across ${schemas} ${schemaWord}`
-      : `${planned} planned tables across ${schemas} ${schemaWord}`;
-  const held = num(heldBack);
-  const heldBackClause = held > 0 ? ` · ${held} held back` : '';
-  return `${scope} — ${migrated} migrated · ${remaining} remaining${heldBackClause}`;
+/** Estate totals describe progress, not how many tables are targeted or whether work is finished. */
+export function estateSubline(input: EstateSublineInput): string {
+  const planned = count(input.planned);
+  const discovered = count(input.discovered);
+  const schemas = count(input.schemas);
+  const migrated = count(input.migrated);
+  const remaining = count(input.remaining);
+  const held = count(input.heldBack);
+  if (planned === null || discovered === null || schemas === null || migrated === null || remaining === null
+    || planned > discovered || planned - migrated !== remaining || (planned > 0 && !schemas)) {
+    return 'Migration counts unavailable';
+  }
+  const facts = [planned ? `${migrated} of ${planned} planned ${planned === 1 ? 'table' : 'tables'} migrated` : '0 planned tables'];
+  if (held) facts.push(`${held} held for review`);
+  if (planned) facts.push(`${remaining} left to convert`);
+  if (discovered > planned) facts.push(`${discovered} discovered`);
+  if (schemas) facts.push(`${schemas} ${schemas === 1 ? 'schema' : 'schemas'} in plan`);
+  return facts.join(' · ');
 }
 
-/**
- * The directive card's scope chip label, from `migration_next_actions.next_selector_kind`.
- * A single-schema (`target_schema`) recommendation is always exactly one wave in the guided
- * flow (the pilot / a single-wave group), so it reads "This wave · one schema". Returns null
- * for navigate-only / done states (no selector) so no chip renders.
- */
+/** A schema check can include sibling groups. Only an exact wave pin identifies one group. */
 export function scopeChipLabel(selectorKind: string | null | undefined): string | null {
   switch (selectorKind) {
     case 'target_schema':
-      return 'This wave · one schema';
+      return 'Whole schema';
     case 'wave_id':
-      return 'This wave';
+      return 'One group';
     case 'bucket':
       return 'This bucket';
     default:
@@ -83,6 +58,7 @@ export interface SituationTilesInput {
   estate_pct_validated: WireCount | null;
   estate_migrated_tables: WireCount | null;
   estate_validated_tables: WireCount | null;
+  estate_converted?: WireCount | null;
   estate_remaining_tables: WireCount | null;
   estate_total_tables: WireCount | null;
   schemas_blocked: WireCount | null;
@@ -95,7 +71,7 @@ export interface SituationTile {
   value: string;
   /** What the number is out of, or its unit ("of 121", "tables"). */
   unit: string | null;
-  /** A secondary reading (the percentage), or null. */
+  /** Published percentage or count awaiting validation, if available. */
   caption: string | null;
 }
 
@@ -106,17 +82,37 @@ export interface SituationTile {
  * precomputed estate row: no aggregation.
  */
 export function situationTiles(n: SituationTilesInput): SituationTile[] {
-  const planned = num(n.estate_total_tables);
-  const remaining = num(n.estate_remaining_tables);
-  const pct = (v: WireCount | null) => `${v ?? 0}%`;
+  const planned = count(n.estate_total_tables);
+  const migrated = count(n.estate_migrated_tables);
+  const validated = count(n.estate_validated_tables);
+  const remaining = count(n.estate_remaining_tables);
+  const awaiting = count(n.estate_converted);
+  const schemas = count(n.estate_total_schemas);
+  const value = (v: number | null) => v === null ? 'Unknown' : String(v);
+  const unit = planned === null ? null : `of ${planned}`;
+  const pct = (v: WireCount | null, tables: number | null) => {
+    if (!planned || tables === null || tables > planned || !/^\d+(?:\.\d+)?$/.test(String(v))
+      || Number(v) > 100 || (Number(v) === 100 && tables !== planned)) return null;
+    return `${v}%`;
+  };
   return [
-    { label: 'Migrated', value: String(num(n.estate_migrated_tables)), unit: `of ${planned}`, caption: pct(n.estate_pct_migrated) },
-    { label: 'Validated', value: String(num(n.estate_validated_tables)), unit: `of ${planned}`, caption: pct(n.estate_pct_validated) },
-    { label: 'Remaining', value: String(remaining), unit: remaining === 1 ? 'table' : 'tables', caption: null },
+    { label: 'Migrated', value: value(migrated), unit, caption: pct(n.estate_pct_migrated, migrated) },
+    {
+      label: 'Validated',
+      value: value(validated),
+      unit,
+      caption: awaiting ? `${awaiting} awaiting validation` : pct(n.estate_pct_validated, validated),
+    },
+    {
+      label: 'Remaining to convert',
+      value: value(remaining),
+      unit: remaining === null ? null : remaining === 1 ? 'table' : 'tables',
+      caption: null,
+    },
     {
       label: 'Schemas blocked in plan',
-      value: String(num(n.schemas_blocked)),
-      unit: `of ${num(n.estate_total_schemas)}`,
+      value: value(count(n.schemas_blocked)),
+      unit: schemas === null ? null : `of ${schemas}`,
       caption: null,
     },
   ];

@@ -6,7 +6,7 @@ single append-only ``wave_gate_evaluation`` control table (mirroring ``audit.py`
 ``conductor.py``): one row per evaluation, carrying the byte-identical verdict AND
 reason text plus a JSON ``detail`` payload the UI can render without recomputation.
 A ``wave_gate_latest`` view exposes the latest row per (plan_run_id, wave_id,
-gate_kind) so the app never carries ROW_NUMBER dedup logic in its SQL.
+gate_kind, source). A later advisory refresh cannot displace an execution verdict.
 
 Gate kinds:
   - CAMPAIGN_GO_NOGO       (08_campaign_gate: conductor.schema_go_decision)
@@ -65,6 +65,7 @@ VERDICT_GO = "GO"
 VERDICT_NOGO = "NO-GO"
 VERDICT_PASS = "PASS"
 VERDICT_FAIL = "FAIL"
+VERDICT_UNKNOWN = "UNKNOWN"
 VERDICT_RESOLVED = "RESOLVED"
 VERDICT_EMPTY = "EMPTY"
 
@@ -84,7 +85,7 @@ GATE_EVAL_COLUMNS: tuple[tuple[str, str], ...] = (
     ("verdict", "STRING"),              # byte-identical short verdict token
     ("passed", "BOOLEAN"),              # machine boolean of the verdict
     ("reason", "STRING"),               # byte-identical reason text (UI shows this)
-    ("item_count", "INT"),              # #gaps / #resolved waves (0 for campaign)
+    ("item_count", "INT"),              # #gaps / #resolved waves (NULL if unknown; 0 for campaign)
     ("detail", "STRING"),               # JSON payload (display-only; never aggregated)
     ("selector", "STRING"),             # selector text for WAVE_TARGET_RESOLUTION
     ("include_streaming", "BOOLEAN"),   # selector context (campaign / wave-target)
@@ -118,7 +119,7 @@ def create_gate_eval_table_sql(manifest_catalog: str, manifest_schema: str) -> s
 
 
 def create_gate_eval_latest_view_sql(manifest_catalog: str, manifest_schema: str) -> str:
-    """Latest evaluation per (plan_run_id, wave_id, gate_kind).
+    """Latest evaluation per (plan_run_id, wave_id, gate_kind, source), not per run.
 
     The table is append-only, so this view does the ROW_NUMBER dedup once, in the
     backend, keeping the app query trivial (mirrors how ``wave_status`` encodes its
@@ -134,7 +135,7 @@ SELECT {cols}
 FROM (
   SELECT {cols},
     ROW_NUMBER() OVER (
-      PARTITION BY plan_run_id, wave_id, gate_kind
+      PARTITION BY plan_run_id, wave_id, gate_kind, source
       ORDER BY evaluated_at DESC, evaluation_id DESC
     ) AS _rn
   FROM {tbl}
@@ -208,7 +209,7 @@ def build_gate_eval_row(
     group_key: Optional[str] = None,
     catalog: Optional[str] = None,
     schema: Optional[str] = None,
-    item_count: int = 0,
+    item_count: Optional[int] = 0,
     detail: Optional[str] = None,
     selector: Optional[str] = None,
     include_streaming: Optional[bool] = None,
@@ -219,6 +220,10 @@ def build_gate_eval_row(
     evaluation_id: Optional[str] = None,
 ) -> dict:
     """Assemble one gate-evaluation row (every column present; Nones allowed)."""
+    if gate_kind == GATE_CAMPAIGN_GO_NOGO and item_count is None:
+        item_count = 0  # Campaigns have no countable items.
+    if verdict == VERDICT_UNKNOWN:
+        passed, item_count = False, None
     row = {
         "evaluation_id": evaluation_id or str(uuid.uuid4()),
         "evaluated_at": evaluated_at,
@@ -231,7 +236,7 @@ def build_gate_eval_row(
         "verdict": verdict,
         "passed": bool(passed),
         "reason": reason,
-        "item_count": int(item_count or 0),
+        "item_count": int(item_count) if item_count is not None else None,
         "detail": detail,
         "selector": selector,
         "include_streaming": include_streaming,

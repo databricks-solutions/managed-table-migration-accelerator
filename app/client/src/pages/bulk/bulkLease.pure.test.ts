@@ -24,13 +24,15 @@ describe('leaseCardView', () => {
   });
 
   it('names where the count comes from when Authorize is next', () => {
-    const v = leaseCardView({ ...base, open_lease_to_convert: 2 });
+    const v = leaseCardView({ ...base, open_lease_to_convert: 2, next_step: 'bulk_lease', evidence_complete: true });
     expect(v.hints[0]).toBe(AUTHORITY_PROVENANCE);
   });
 
   it('adds the unverified-grant note after the provenance', () => {
     const v = leaseCardView({
       ...base,
+      next_step: 'bulk_lease',
+      evidence_complete: true,
       rollup: 'AWAITING_ACTIONS',
       open_pre_convert: 1,
       open_pre_convert_freeze: 0,

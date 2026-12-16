@@ -72,9 +72,9 @@ export interface VerdictBadge {
 }
 
 const VERDICT_BADGES: Record<string, { label: string; tone: VerdictTone }> = {
-  SAFE_NOW: { label: 'Safe to convert now', tone: 'success' },
+  SAFE_NOW: { label: 'No conflict predicted at scan time', tone: 'success' },
   WARN_WINDOW: { label: 'Scheduled write approaching', tone: 'warn' },
-  MUST_STOP: { label: 'Stop writers before converting', tone: 'danger' },
+  MUST_STOP: { label: 'Advisory: stop writers before converting', tone: 'danger' },
   UNKNOWN: { label: 'Schedule unknown', tone: 'muted' },
 };
 

@@ -49,7 +49,7 @@ The tooling catalogues each streaming relationship a table takes part in (`strea
 For each it also records the role (reads or writes the table), a best-effort owner, and a restart instruction.
 
 - **Stop before.** A conversion needs the table quiet; a running stream can commit mid-conversion, which is exactly the concurrency to avoid.
-- **Restart after.** A Databricks rule: after a conversion you **must** restart every streaming job, read or write, that touches the table. Existing streams fail on their next checkpoint after the convert and resume from their last committed offset once restarted (the platform messages are in [Platform reference](platform_reference.md)). The unfreeze stage does the restart and confirms a run actually started after the convert; validation then checks it (see [Stages and gates](stages_and_gates.md)).
+- **Restart after.** After conversion you **must** restart every streaming reader and writer that touches the table. Streams resume from their last committed offset once restarted (see [Platform reference](platform_reference.md)). Table validation and verified restart are separate: even a `VALIDATED` table can owe `PENDING_RESTART`. Follow the conductor's unfreeze or manual inspection directive. Starting new streaming conversions can stay disabled throughout this follow-up.
 
 A streaming wave whose `streaming_plan` cannot be read **fails** rather than converting: the tooling will not convert a stream without knowing how to restart it. Why streaming tables always get their own waves is in [Planning and eligibility](planning_and_eligibility.md).
 

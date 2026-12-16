@@ -1,7 +1,10 @@
-import { describe, expect, it } from 'vitest';
-import { resolveRunPageUrl } from './job-trigger.js';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { registerJobTriggerRoute, resolveRunPageUrl } from './job-trigger.js';
 import { applyOperator, resolveOperator } from '../jobs/operator.js';
-import { migrationJobs } from '../jobs/job-params.js';
+import { triggerParams } from '../jobs/job-params.js';
+import { reviewedJob } from '../jobs/reviewed-job.testutil.js';
+import { call, fakeApp, fakeWorkspace, runsByJob } from '../sdk/fakeWorkspace.testutil.js';
+import { setWorkspaceForTest } from '../sdk/workspace.js';
 
 /**
  * The trigger route returns run_page_url on success so the client can seed its shared
@@ -38,30 +41,98 @@ describe('resolveRunPageUrl', () => {
   });
 });
 
-/**
- * The trigger route resolves the operator from the forwarded-identity header and injects it
- * into job_parameters AFTER the per-alias Zod parse — for mutating aliases only, never
- * client-spoofable. These assertions pin the exact parse→inject sequence the route performs
- * (offline: the route handler itself needs a live SDK + getExecutionContext, so we test its
- * pure core the same way resolveRunPageUrl is tested above).
- */
-describe('operator injection (trigger route core)', () => {
-  it('injects the header operator into a mutating alias job_parameters map after parse', () => {
-    const parsed = migrationJobs.jobs!.convert.params!.safeParse({ target_schema: 'cat.sch' });
-    expect(parsed.success).toBe(true);
-    if (!parsed.success) return;
+const reviewedWave = { wave_ids: 'wave_01', expected_plan_run_id: 'p1', expected_scope_digest: 'a'.repeat(64) };
+const requestId = '11111111-2222-4333-8444-555555555555';
 
-    const jobParameters: Record<string, string> = {};
-    for (const [k, v] of Object.entries(parsed.data)) {
-      if (typeof v === 'string') jobParameters[k] = v;
-      else if (typeof v === 'number' || typeof v === 'boolean') jobParameters[k] = String(v);
-    }
-    const operator = resolveOperator({ 'x-forwarded-preferred-username': 'alice@corp.com' });
-    const finalParams = applyOperator('convert', jobParameters, operator);
+describe.each([
+  { alias: 'convert' as const, scope: reviewedWave },
+  { alias: 'bulk_convert' as const, scope: { plan_run_id: 'p1', batch_id: 'batch_01', expected_batch_digest: 'b'.repeat(64) } },
+])('POST /api/jobs/$alias/trigger', ({ alias, scope }) => {
+  const { app, post } = fakeApp();
+  registerJobTriggerRoute(app);
+  const submit = (params: Record<string, unknown>) => call(post['/api/jobs/:alias/trigger'], {
+    params: { alias },
+    body: { request_id: requestId, params: { ...scope, confirm_compaction_paused: true, ...params } },
+    headers: { 'x-forwarded-preferred-username': 'alice@corp.com' },
+  });
+  const ws = fakeWorkspace({
+    ...runsByJob({}),
+    getJob: (id) => Promise.resolve(reviewedJob(alias, id)),
+    runNow: () => Promise.resolve({ run_id: 42 }),
+    getRun: () => Promise.resolve({}),
+  });
+  const sdk = vi.fn(() => ws);
 
-    expect(finalParams).toEqual({ target_schema: 'cat.sch', operator: 'alice@corp.com' });
+  beforeEach(() => {
+    vi.stubEnv(`DATABRICKS_JOB_${alias.toUpperCase()}`, '123');
+    vi.stubEnv('DATABRICKS_JOB_CONDUCTOR', '1');
+    vi.stubEnv('MIGRATION_CATALOG', 'control');
+    vi.stubEnv('MIGRATION_SCHEMA', 'migration');
+    vi.stubEnv('MTM_TELEMETRY_ENABLED', 'false');
+    setWorkspaceForTest({ app: sdk });
+  });
+  afterEach(() => {
+    setWorkspaceForTest(null);
+    vi.unstubAllEnvs();
+    sdk.mockClear();
+    ws.calls.length = 0;
   });
 
+  it.each([undefined, false, 'true', 1, null])('refuses VACUUM confirmation %j before even checking active runs', async (value) => {
+    // Even a fully reviewed scope cannot stand in for the operator's VACUUM confirmation.
+    const res = await submit(value === undefined ? {} : { confirm_vacuum_window: value });
+    expect(res.statusCode).toBe(400);
+    expect(res.body).toMatchObject({ issues: [{ path: 'confirm_vacuum_window' }] });
+    expect(res.body).toHaveProperty('issues.0.message', expect.stringMatching(/VACUUM.*120/i));
+    expect(sdk).not.toHaveBeenCalled();
+  });
+
+  it('rejects conflicting sibling fields even when the nested params describe a valid review', async () => {
+    const res = await call(post['/api/jobs/:alias/trigger'], {
+      params: { alias },
+      body: {
+        request_id: requestId,
+        params: { ...scope, confirm_compaction_paused: true, confirm_vacuum_window: true },
+        target_schema: 'cat.sch',
+        allow_unreviewed: true,
+      },
+    });
+    expect(res.statusCode).toBe(400);
+    expect(sdk).not.toHaveBeenCalled();
+  });
+
+  it('checks the exact deployment immediately before sending the reviewed scope, confirmations, operator and request ID', async () => {
+    const res = await submit({ confirm_vacuum_window: true });
+    expect(res.statusCode).toBe(200);
+    expect(res.body).toMatchObject({ alias, request_id: requestId, run_id: 42 });
+    expect(ws.calls.map((c) => c.method)).toEqual(['activeRuns', 'getJob', 'runNow', 'getRun']);
+    expect(ws.calls[1].args).toEqual([123]);
+    expect(ws.calls[2].args[0]).toEqual({
+      job_id: 123,
+      idempotency_token: requestId,
+      job_parameters: { ...scope, confirm_compaction_paused: 'true', confirm_vacuum_window: 'true', operator: 'alice@corp.com' },
+    });
+  });
+
+  it('refuses a job whose selector and worker agree on a different control namespace', async () => {
+    vi.stubEnv('MIGRATION_SCHEMA', 'reviewed_elsewhere');
+    const res = await submit({ confirm_vacuum_window: true });
+    expect(res.statusCode).toBe(503);
+    expect(ws.calls.map((c) => c.method)).toEqual(['activeRuns', 'getJob']);
+  });
+
+  it('returns a safe refusal when deployment metadata is unreadable, with no fallback launch', async () => {
+    const denied = fakeWorkspace({ ...runsByJob({}), getJob: () => Promise.reject(new Error('private workspace detail')) });
+    setWorkspaceForTest({ app: () => denied });
+    const res = await submit({ confirm_vacuum_window: true });
+    expect(res.statusCode).toBe(503);
+    expect(res.body).toHaveProperty('error', expect.stringMatching(/reviewed/i));
+    expect(JSON.stringify(res.body)).not.toContain('private workspace detail');
+    expect(denied.calls.map((c) => c.method)).toEqual(['activeRuns', 'getJob']);
+  });
+});
+
+describe('operator injection (trigger route core)', () => {
   it('does not inject operator for a non-mutating alias (wave_planner)', () => {
     const operator = resolveOperator({ 'x-forwarded-preferred-username': 'alice@corp.com' });
     expect(applyOperator('wave_planner', { wave_max_tables: '300' }, operator)).toEqual({
@@ -70,8 +141,10 @@ describe('operator injection (trigger route core)', () => {
   });
 
   it('a client-supplied operator in body.params is rejected by .strict() (not spoofable)', () => {
-    const parsed = migrationJobs.jobs!.convert.params!.safeParse({
-      target_schema: 'cat.sch',
+    const parsed = triggerParams('convert')!.safeParse({
+      ...reviewedWave,
+      confirm_compaction_paused: true,
+      confirm_vacuum_window: true,
       operator: 'spoofed@evil.com',
     });
     expect(parsed.success).toBe(false);

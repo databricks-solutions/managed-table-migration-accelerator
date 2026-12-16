@@ -57,7 +57,45 @@ def test_bulk_jobs_pass_the_operator_to_every_fanned_out_task(fname, job, fanout
     assert inner["operator"] == "{{job.parameters.operator}}"
 
 
-def test_bulk_convert_fans_out_with_every_single_wave_convert_parameter():
+@pytest.mark.parametrize("job,selector,loop,review", [
+    ("job_04_convert", "select_waves", "convert_waves",
+     dict(wave_ids="", expected_plan_run_id="", expected_scope_digest="", allow_unreviewed="false")),
+    ("job_11_bulk_convert", "select_batch", "convert_batch",
+     dict(batch_id="", expected_batch_digest="")),
+])
+def test_reviewed_convert_passes_request_and_independent_selector_pins(job, selector, loop, review):
+    spec = _job(f"{job}.yml", job)
+    assert spec["tags"]["mtm_review"] == "scope-v1"
+    assert spec["run_as"] == "${var.jobs_run_as}"
+    assert sorted(t["task_key"] for t in spec["tasks"]) == sorted(
+        [selector, loop, "recompute_next_step", "check_outcome"])
+    params = {p["name"]: p["default"] for p in spec["parameters"]}
+    assert len(params) == len(spec["parameters"])
+    assert review.items() <= params.items()
+    select = _task(spec, selector)["notebook_task"]["base_parameters"]
+    each = _task(spec, loop)["for_each_task"]
+    assert each["inputs"] == "{{tasks.%s.values.wave_targets}}" % selector
+    worker = each["task"]["notebook_task"]["base_parameters"]
+    for base in (select, worker):
+        assert base["job_id"] == "{{job.id}}"
+        assert base["job_run_id"] == "{{job.run_id}}"
+        for name in review:
+            assert base[name] == "{{job.parameters.%s}}" % name
+    if selector == "select_batch":
+        assert params["plan_run_id"] == ""
+        assert select["plan_run_id"] == "{{job.parameters.plan_run_id}}"
+    # Job parameters override base parameters. No old worker may get a complete legacy pair.
+    assert not ({"job_id", "job_run_id", "wave_id"} & params.keys())
+    assert not any(k.startswith("selected_") for k in params)
+    assert not ({"plan_run_id", "wave_id"} & worker.keys())
+    assert {k: v for k, v in worker.items() if k.startswith("selected_")} == {
+        "selected_plan_run_id": "{{input.plan_run_id}}",
+        "selected_wave_id": "{{input.wave_id}}",
+        "selected_scope_digest": "{{input.scope_digest}}",
+    }
+
+
+def test_bulk_convert_fans_out_with_every_shared_single_wave_convert_parameter():
     # A base parameter the bulk fan-out omits falls back to the 04_convert widget default — for
     # current_workspace_id that is the runtime probe, which returns None on serverless and makes
     # the owning-workspace guard refuse every table (M6.4 live run).
@@ -67,13 +105,14 @@ def test_bulk_convert_fans_out_with_every_single_wave_convert_parameter():
     bulk_params = {p["name"] for p in bulk["parameters"]}
     s_base = _task(single, "convert_waves")["for_each_task"]["task"]["notebook_task"]["base_parameters"]
     b_base = _task(bulk, "convert_batch")["for_each_task"]["task"]["notebook_task"]["base_parameters"]
-    q3_unpassed = {"table_owner_group"}  # bulk design §8 Q3: decided blank for bulk
-    missing = sorted(set(s_base) - set(b_base) - q3_unpassed)
-    assert not missing, missing
-    assert not q3_unpassed & set(b_base)
-    for name, value in s_base.items():
-        if name in q3_unpassed:
-            continue
+    # Distinct review contracts: the expert switch must never be available to bulk.
+    # table_owner_group remains intentionally blank for bulk (design §8 Q3).
+    assert s_base.keys() - b_base.keys() == {
+        "table_owner_group", "wave_ids", "expected_plan_run_id", "expected_scope_digest", "allow_unreviewed",
+    }
+    assert b_base.keys() - s_base.keys() == {"batch_id", "expected_batch_digest"}
+    for name in s_base.keys() & b_base.keys():
+        value = s_base[name]
         ref = f"{{{{job.parameters.{name}}}}}"
         if value == ref and name not in bulk_params:
             assert str(b_base[name]) == str(single_defaults[name]), name

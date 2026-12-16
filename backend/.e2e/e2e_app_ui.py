@@ -98,7 +98,8 @@ import argparse
 import json
 import os
 import re
-from urllib.parse import quote
+from contextlib import contextmanager
+from urllib.parse import parse_qs, quote, urlsplit
 import sys
 import time
 from pathlib import Path
@@ -1632,6 +1633,8 @@ def assert_journey(page, app_url: str, *, wave_id: str, confirm_execute: bool, c
 # --------------------------------------------------------------------------- #
 _TRIGGER_URL_RE = re.compile(r".*/api/jobs/[^/]+/trigger/?(\?.*)?$")
 _RUN_URL_GLOB = "**/api/jobs/**/run*"
+_REQUEST_ID = re.compile(r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}", re.I)
+_REVIEW_PATH = {"bulk_convert": "/api/convert/preflight", "rollback": "/api/rollback/impact"}
 _installed_guards: dict[int, list[tuple[object, object]]] = {}
 _BULK_DRY = {  # reversible brackets: dry run first, then execute
     "bulk_freeze": ("Plan the pause (dry run)", "Run dry run"),
@@ -1666,8 +1669,25 @@ def _guard_abort(route, alias: str, msg: str) -> None:
     route.abort()
 
 
-def _install_trigger_guard(page, guard) -> None:
-    """Route every job trigger through ``guard(alias, params)`` before it leaves the browser; FAIL aborts it."""
+def _review_response(request, app_url: str, alias: str, scope: dict):
+    """Read the completed browser GET, never a second query or a digest from the outgoing POST."""
+    endpoint, _, query = request.url.partition("?")
+    expected = ({"target": [f"batch:{scope['batch_id']}"], "for": ["bulk_convert"]} if alias == "bulk_convert"
+                else {"plan_run_id": [scope["plan_run_id"]], "wave_id": [scope["rollback_wave"]]})
+    if (endpoint != app_url + _REVIEW_PATH[alias] or request.redirected_from is not None
+            or parse_qs(query, keep_blank_values=True, strict_parsing=True, errors="strict") != expected):
+        return None
+    response = request.response()
+    if (response is None or response.status != 200 or response.request is not request
+            or response.url != request.url):
+        return None
+    return response.json()
+
+
+def _install_trigger_guard(page, *, app_url: str, **scope):
+    """Fail closed before sending. The returned context observes only a final confirm's fresh review."""
+    from migration import bulk_journey_oracle as bjo
+
     pid = id(page)
     for pattern, handler in _installed_guards.pop(pid, []):
         try:
@@ -1675,13 +1695,50 @@ def _install_trigger_guard(page, guard) -> None:
         except Exception:  # noqa: BLE001
             pass
 
+    read_review = None
+
+    @contextmanager
+    def confirm(alias):
+        nonlocal read_review
+        started = []
+        finished = None
+
+        def on_request(req):
+            if req.method == "GET" and urlsplit(req.url).path in _REVIEW_PATH.values():
+                started.append(req)
+
+        def on_finished(req):
+            nonlocal finished
+            if len(started) == 1 and req is started[0]:
+                finished = req
+
+        def read(post):
+            # Count starts too: a failed, pending or competing GET cannot leave a previous
+            # success usable. requestfinished (not response headers) proves body completion.
+            if post.url != f"{app_url}/api/jobs/{alias}/trigger" or len(started) != 1 or finished is None:
+                return None
+            result = _review_response(finished, app_url, alias, scope)
+            return result if len(started) == 1 else None  # reading the body can dispatch further events
+
+        page.on("request", on_request)
+        page.on("requestfinished", on_finished)
+        read_review = read
+        try:
+            yield
+        finally:
+            read_review = None
+            page.remove_listener("request", on_request)
+            page.remove_listener("requestfinished", on_finished)
+
     def handle_trigger(route) -> None:
+        nonlocal read_review
         alias = "?"
         try:
             req = route.request
             if req.method != "POST":
                 route.continue_()
                 return
+            read, read_review = read_review, None  # consume even a malformed or refused attempt
             alias = req.url.split("?")[0].rstrip("/").split("/")[-2]
             try:
                 body = req.post_data_json
@@ -1695,8 +1752,14 @@ def _install_trigger_guard(page, guard) -> None:
             if not isinstance(params, dict):
                 _guard_abort(route, alias, "trigger params not an object")
                 return
+            if alias in _REVIEW_PATH or read is not None:
+                if (read is None or alias not in _REVIEW_PATH or set(body) != {"request_id", "params"}
+                        or not isinstance(body["request_id"], str) or not _REQUEST_ID.fullmatch(body["request_id"])):
+                    _guard_abort(route, alias, "expected a single reviewed trigger with request_id and params")
+                    return
             try:
-                verdict, msg = guard(alias, params)
+                review = read(req) if read is not None else None
+                verdict, msg = bjo.trigger_guard(alias, params, review=review, **scope)
             except Exception as e:  # noqa: BLE001
                 verdict, msg = "FAIL", f"guard error: {type(e).__name__}: {e}"
             print(f"    trigger {alias} {json.dumps(params, sort_keys=True, default=str)}")
@@ -1709,10 +1772,12 @@ def _install_trigger_guard(page, guard) -> None:
             _guard_abort(route, alias, f"handler error: {type(e).__name__}: {e}")
 
     def handle_run(route) -> None:
+        nonlocal read_review
         try:
             if route.request.method != "POST":
                 route.continue_()
                 return
+            read_review = None
             _guard_abort(route, "run", "direct job /run is blocked by the harness (use /trigger only)")
         except Exception as e:  # noqa: BLE001
             _guard_abort(route, "run", f"handler error: {type(e).__name__}: {e}")
@@ -1720,6 +1785,7 @@ def _install_trigger_guard(page, guard) -> None:
     page.route(_TRIGGER_URL_RE, handle_trigger)
     page.route(_RUN_URL_GLOB, handle_run)
     _installed_guards[pid] = [(_TRIGGER_URL_RE, handle_trigger), (_RUN_URL_GLOB, handle_run)]
+    return confirm
 
 
 def _bulk_card(page, app_url: str, batch_id: str):
@@ -1800,7 +1866,7 @@ def _read_prechecks(dlg, *, settle_s: int = 90) -> tuple[list[tuple[str, str]], 
 
 
 def _bulk_convert(page, card, *, batch_id: str, members: list, confirm_convert: str | None,
-                  record: dict, rep) -> int | None:
+                  record: dict, rep, capture_review) -> int | None:
     """Open the Bulk convert confirm, record the pre-convert checks panel per member, then convert
     only when --confirm-convert names the batch and no check is blocked (else cancel: HUMAN GATE)."""
     from migration import bulk_journey_oracle as bjo
@@ -1865,7 +1931,8 @@ def _bulk_convert(page, card, *, batch_id: str, members: list, confirm_convert: 
         _bulk_convert_cancel(page, cancel)
         return None
     box.fill(batch_id)
-    return _click_confirm(page, dlg.get_by_role("button", name="Convert", exact=True).last)
+    with capture_review("bulk_convert"):
+        return _click_confirm(page, dlg.get_by_role("button", name="Convert", exact=True).last)
 
 
 def _pick_combobox(page, trigger, search_placeholder: str, value: str, what: str) -> bool:
@@ -1922,8 +1989,7 @@ def assert_prep_batch(page, app_url, *, batch_id: str, confirm_execute: bool,
         check(f"{batch_id} is a parallel batch of plan {prid}", False)
         return
     schemas = {str(m.get("group_key") or "") for m in members}
-    _install_trigger_guard(page, lambda alias, params: bjo.trigger_guard(
-        alias, params, plan_run_id=prid, batch_id=batch_id, member_schemas=schemas))
+    _install_trigger_guard(page, app_url=app_url, plan_run_id=prid, batch_id=batch_id, member_schemas=schemas)
     print(f"Prep (UI): plan {prid}, {batch_id}, {'EXECUTE' if confirm_execute else 'dry mode'}")
     for wid, schema, need, note in bjo.prep_targets(members, j.schemas_by_wave(prid)):
         if not need:
@@ -1982,8 +2048,8 @@ def assert_bulk_journey(page, app_url, *, batch_id: str, confirm_execute: bool, 
     names = {str(r["full_name"]) for w in wave_ids for r in j.members(prid, w)}
     fixture_keys = {str(r["action_key"]) for r in j.fixture_rows(names)}
     fixture_on = any(r.get("status") in ("OPEN", "IN_PROGRESS", "DEFERRED") for r in j.fixture_rows(names))
-    _install_trigger_guard(page, lambda alias, params: bjo.trigger_guard(
-        alias, params, plan_run_id=prid, batch_id=batch_id, member_schemas=set(), deferrable_keys=fixture_keys))
+    capture_review = _install_trigger_guard(page, app_url=app_url, plan_run_id=prid, batch_id=batch_id,
+                                            member_schemas=set(), deferrable_keys=fixture_keys)
     print(f"Bulk journey (UI): plan {prid}, {batch_id} = {', '.join(wave_ids)} ({len(names)} tables), "
           f"{'EXECUTE' if confirm_execute else 'dry mode — starts no run'}")
     if goto_guarded(page, f"{app_url}/overview", ready_marker=None, label="B0 /overview"):
@@ -2025,7 +2091,7 @@ def assert_bulk_journey(page, app_url, *, batch_id: str, confirm_execute: bool, 
         if not confirm_execute:
             if step == pl.STEP_BULK_CONVERT:
                 _bulk_convert(page, card, batch_id=batch_id, members=bjo.batch_members(joined, batch_id),
-                              confirm_convert=None, record=record, rep=rep)
+                              confirm_convert=None, record=record, rep=rep, capture_review=capture_review)
             warn(f"{tag} HUMAN GATE", f"dry mode: the card recommends {bjo.CARD_LABEL[step]!r}; "
                  "rerun with --confirm-execute")
             break
@@ -2082,7 +2148,7 @@ def assert_bulk_journey(page, app_url, *, batch_id: str, confirm_execute: bool, 
         fix = None
         if step == pl.STEP_BULK_CONVERT:
             run_id = _bulk_convert(page, card, batch_id=batch_id, members=bjo.batch_members(joined, batch_id),
-                                   confirm_convert=confirm_convert, record=record, rep=rep)
+                                   confirm_convert=confirm_convert, record=record, rep=rep, capture_review=capture_review)
         elif step == pl.STEP_BULK_COMPAT:
             fix = next((x for x in j.fixture_rows(names)
                         if x["action_kind"] == "ENABLE_COMPAT" and x["status"] == "OPEN"), None)
@@ -2156,7 +2222,6 @@ def assert_rollback_wave(page, app_url, *, wave_id: str, plan_run_id: str, reaso
     """Roll one wave back from /convert → Roll back… (06_rollback, UNSET MANAGED), pinned to its plan."""
     import e2e_journey as ej
     from databricks.sdk import WorkspaceClient
-    from migration import bulk_journey_oracle as bjo
     from migration import journey_oracle as jo
 
     j = ej.Journey(WorkspaceClient(profile=PROFILE))
@@ -2178,8 +2243,8 @@ def assert_rollback_wave(page, app_url, *, wave_id: str, plan_run_id: str, reaso
         warn("R1 HUMAN GATE", f"dry mode: would roll back {wave_id} from /convert → 'Roll back…'; "
              "rerun with --confirm-execute")
         return
-    _install_trigger_guard(page, lambda alias, params: bjo.trigger_guard(
-        alias, params, plan_run_id=plan_run_id, batch_id="", member_schemas=set(), rollback_wave=wave_id))
+    capture_review = _install_trigger_guard(page, app_url=app_url, plan_run_id=plan_run_id, batch_id="",
+                                            member_schemas=set(), rollback_wave=wave_id, rollback_reason=reason)
     if not goto_guarded(page, f"{app_url}/convert", ready_marker="Scope — one table or one wave", label="R1 /convert"):
         return
     _dismiss_tour(page)
@@ -2200,7 +2265,8 @@ def assert_rollback_wave(page, app_url, *, wave_id: str, plan_run_id: str, reaso
         page.keyboard.press("Escape")
         return
     box.fill(wave_id)
-    run_id = _confirm_and_capture(page, "Roll back")
+    with capture_review("rollback"):
+        run_id = _confirm_and_capture(page, "Roll back")
     if not run_id:
         return
     waited = _wait_run(j, run_id, 5400, "R1")
@@ -2731,7 +2797,7 @@ def main() -> int:
                              cockpit=args.cockpit, stop_before=args.stop_before, max_steps=args.max_steps,
                              plan_run_id=args.plan_run_id),
         "rollback_wave": dict(wave_id=args.rollback_wave, plan_run_id=args.plan_run_id,
-                              reason=(args.reason or "").strip(), confirm_execute=args.confirm_execute),
+                              reason=args.reason or "", confirm_execute=args.confirm_execute),
     }
     journey = dict(wave_id=args.wave, confirm_execute=args.confirm_execute, confirm_convert=args.confirm_convert,
                    allow_conscious_skip=args.allow_conscious_skip, convert_anyway=args.convert_anyway,

@@ -231,6 +231,24 @@ def test_freeze_ledger_fqn_and_view():
     assert ex.freeze_ledger_open_view_fqn("c", "s") == "c.s.freeze_ledger_open"
 
 
+def test_resource_claims_bootstrap_seeds_the_registrar_in_one_statement(monkeypatch):
+    from migration import manifest as mf
+
+    monkeypatch.setattr(mf, "ensure_manifest_table", lambda *a, **k: "c.s.table_manifest")
+    spark = _RecordingSpark()
+    fqns = b.ensure_control_plane(spark, "c", "s")
+    assert fqns["migration_resource_claims"] == "c.s.migration_resource_claims"
+    # The live bulk view must read claims, never seed a second registrar.
+    statements = [s for s in spark.statements if "migration_resource_claims" in s
+                  and not s.startswith("CREATE OR REPLACE VIEW c.s.bulk_decisions AS")]
+    assert len(statements) == 1
+    sql = " ".join(statements[0].replace("`", "").split())
+    assert sql.startswith("CREATE TABLE IF NOT EXISTS c.s.migration_resource_claims USING DELTA")
+    assert "'delta.isolationLevel' = 'Serializable'" in sql
+    assert " AS SELECT " in sql and "'REGISTRAR' AS status" in sql
+    assert " FROM " not in sql and " UNION " not in sql
+
+
 def test_ownership_ledger_fqn_pure():
     from migration import ownership as own
 
@@ -362,6 +380,18 @@ def test_ensure_control_plane_creates_wave_action_status_before_wave_status(monk
     )
 
 
+def test_bulk_decision_is_bootstrapped_after_wave_status(monkeypatch):
+    from migration import manifest
+
+    monkeypatch.setattr(manifest, "ensure_manifest_table", lambda *a, **k: "c.s.table_manifest")
+    spark = _RecordingSpark()
+    tables = b.ensure_control_plane(spark, "c", "s")
+    assert tables["bulk_decisions"] == "c.s.bulk_decisions"
+    views = [s.lower() for s in spark.statements if "create or replace view" in s.lower()]
+    wave = next(i for i, s in enumerate(views) if "view c.s.wave_status" in s)
+    assert any("view c.s.bulk_decisions" in s for s in views[wave + 1:])
+
+
 def test_ensure_control_plane_creates_and_returns_external_reader_readiness(monkeypatch):
     from migration import manifest as mf
 
@@ -432,6 +462,23 @@ def test_ensure_control_plane_creates_and_returns_run_ledger(monkeypatch):
         "c.s.profiler_run_ledger" in stmt and "CREATE TABLE" in stmt.upper()
         for stmt in spark.statements
     ), "profiler_run_ledger table was never created by ensure_control_plane"
+
+
+def test_receipts_bootstrap_is_append_only_and_does_not_expire_history(monkeypatch):
+    from migration import manifest as mf
+
+    monkeypatch.setattr(mf, "ensure_manifest_table", lambda *a, **k: "c.s.table_manifest")
+    spark = _RecordingSpark()
+    fqns = b.ensure_control_plane(spark, "c", "s")
+    assert fqns.get("operation_receipts") == "c.s.operation_receipts"
+    statements = [s for s in spark.statements if "operation_receipts" in s]
+    assert len(statements) == 1
+    ddl = " ".join(statements[0].replace("`", "").split())
+    assert ddl.startswith("CREATE TABLE IF NOT EXISTS c.s.operation_receipts (")
+    assert "USING DELTA" in ddl
+    assert "'delta.appendOnly' = 'true'" in ddl
+    assert "'delta.isolationLevel' = 'Serializable'" in ddl
+    assert "retention" not in ddl.lower()
 
 
 def test_ensure_control_plane_reports_coverage_report_fqn():

@@ -36,12 +36,21 @@ describe('KNOWN_ACTION_KINDS (parity with backend actions.ALL_KINDS)', () => {
 
 describe('actionKindLabel', () => {
   it('maps known action kinds to an operator phrase (no raw enum)', () => {
-    expect(actionKindLabel('FREEZE_COMPACTION')).toBe('Pause OPTIMIZE / compaction');
+    expect(actionKindLabel('FREEZE_COMPACTION')).toBe('Pause maintenance');
     expect(actionKindLabel('STOP_WRITER_JOB')).toBe('Pause the writer job');
     expect(actionKindLabel('FIX_PATH_ACCESS')).toBe('Switch consumers to name-based access');
   });
+  it('names missing permissions, not a transfer of ownership', () => {
+    expect(actionKindLabel('LEASE_OWNERSHIP')).toBe('Grant missing permissions');
+    expect(actionKindLabel('RESTORE_OWNERSHIP')).toBe('Hand back convert permission');
+  });
+  it('does not promise to resume redundant maintenance or equate a schedule with a run', () => {
+    expect(actionKindLabel('UNFREEZE_COMPACTION')).toBe('Review maintenance after conversion');
+    expect(actionKindLabel('RESTART_WRITER_JOB')).toBe('Restart the writer job or restore its schedule');
+    expect(actionKindLabel('RESTART_STREAM')).toBe('Restart the streaming job and verify the run');
+  });
   it('is case-insensitive on the kind', () => {
-    expect(actionKindLabel('freeze_compaction')).toBe('Pause OPTIMIZE / compaction');
+    expect(actionKindLabel('freeze_compaction')).toBe('Pause maintenance');
   });
   it('humanizes an unknown kind instead of showing the raw enum', () => {
     expect(actionKindLabel('SOME_NEW_KIND')).toBe('Some New Kind');

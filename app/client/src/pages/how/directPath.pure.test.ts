@@ -28,64 +28,79 @@ describe('buildCommand — string assembly', () => {
 
   it('emits params in field order; bool only when true; text when non-empty', () => {
     const r = buildCommand(
-      state('job_04_convert', { target_schema: 'main.sales', include_streaming: 'false', confirm_compaction_paused: 'true' }),
+      state('job_00_profiler', { schema_filter: 'sales', catalog_filter: 'main', force_rescan: 'false' }),
     );
     expect(r.command).toBe(
-      'databricks bundle run job_04_convert -t dev --params target_schema=main.sales,confirm_compaction_paused=true',
+      'databricks bundle run job_00_profiler -t dev --params catalog_filter=main,schema_filter=sales',
     );
+    expect(buildCommand(state('job_01_source_scan', { scan_source: 'true' })).command).toContain('scan_source=true');
   });
 });
 
-describe('convert selector rules', () => {
-  it('requires a selector', () => {
-    const r = buildCommand(state('job_04_convert', { confirm_compaction_paused: 'true' }));
-    expect(errors(r).some((e) => /requires a selector/.test(e.message))).toBe(true);
+describe('review-only stages', () => {
+  it.each(['job_04_convert', 'job_11_bulk_convert', 'job_06_rollback', 'job_07_post_convert_cleanup'])(
+    'never generates a command for %s, even with stale parameters', (key) => {
+      const staleParams: Record<string, string>[] = [
+        {},
+        { target_schema: 'main.sales', confirm_compaction_paused: 'true' },
+        { full_name: 'c.s.t', reason: 'example', confirm_vacuum: 'true' },
+      ];
+      for (const params of staleParams) {
+        expect(buildCommand(state(key, params)).command).toBe('');
+      }
+    },
+  );
+
+  it.each([
+    ['job_04_convert', 'convert'],
+    ['job_06_rollback', 'rollback'],
+    ['job_07_post_convert_cleanup', 'cleanup'],
+  ])('shows the review for %s without launch controls', (key, review) => {
+    expect(getStage(key)).toMatchObject({ review, fields: [] });
   });
 
-  it('accepts target_schema + confirm_compaction_paused cleanly', () => {
-    const r = buildCommand(state('job_04_convert', { target_schema: 'main.sales', confirm_compaction_paused: 'true' }));
-    expect(errors(r)).toHaveLength(0);
+  it('offers no approval toggles or manual overrides in examples', () => {
+    for (const stage of STAGES) {
+      expect(stage.fields.map((field) => field.key).join(' ')).not.toMatch(/confirm_|allow_unreviewed|recover_operation_id/);
+    }
+    for (const preset of PRESETS) {
+      expect(getStage(preset.state.bundleKey)?.mutates).toBe(false);
+      expect(buildCommand(preset.state).command).toMatch(/^databricks bundle run job_/);
+    }
   });
 
-  it('flags a non-streaming bucket used as a standalone selector', () => {
-    const r = buildCommand(state('job_04_convert', { bucket: 'normal', confirm_compaction_paused: 'true' }));
-    expect(errors(r).some((e) => /filter, not a standalone selector/.test(e.message))).toBe(true);
-  });
-
-  it('allows bucket=streaming standalone', () => {
-    const r = buildCommand(state('job_04_convert', { bucket: 'streaming', confirm_compaction_paused: 'true' }));
-    expect(errors(r)).toHaveLength(0);
-  });
-
-  it('rejects wave_ids combined with target_schema', () => {
-    const r = buildCommand(
-      state('job_04_convert', { wave_ids: 'wave_03', target_schema: 'main.sales', confirm_compaction_paused: 'true' }),
-    );
-    expect(errors(r).some((e) => /exclusive/.test(e.message))).toBe(true);
-  });
-
-  it('warns on comma-separated wave_ids (CLI delimiter)', () => {
-    const r = buildCommand(state('job_04_convert', { wave_ids: 'wave_03,wave_04', confirm_compaction_paused: 'true' }));
-    expect(warnings(r).some((w) => /comma-delimited/.test(w.message))).toBe(true);
-  });
-
-  it('requires confirm_compaction_paused=true', () => {
-    const r = buildCommand(state('job_04_convert', { target_schema: 'main.sales' }));
-    expect(errors(r).some((e) => /confirm_compaction_paused=true/.test(e.message))).toBe(true);
+  it.each([
+    ['job_03_dry_run', { target_schema: 'c.s' }],
+    ['job_10_campaign', { target_schema: 'c.*' }],
+    ['job_03c_freeze', { target_schema: 'c.s,confirm_execute=true' }],
+    ['job_03c_freeze', { target_schema: 'c.s', plan_run_id: 'p', wave_id: 'w' }],
+    ['job_08_conductor', { pin_action: 'clear' }],
+  ] as const)('does not emit a command for invalid or unsupported %s arguments', (key, params) => {
+    const r = buildCommand(state(key, params));
+    expect(r.command).toBe('');
+    expect(errors(r).length).toBeGreaterThan(0);
   });
 });
 
-describe('execute-gated stages', () => {
+describe('preview-only stages', () => {
+  it.each([
+    'job_03c_freeze', 'job_03d_lease_ownership', 'job_05b_unfreeze_verify',
+    'job_08_reshare', 'job_08b_enable_compat', 'job_08c_enable_optimization',
+  ])('pins %s to a preview, never an execution', (key) => {
+    const pin = { plan_run_id: 'p', wave_id: 'wave_03' };
+    const result = buildCommand(state(key, pin));
+    expect(result.command).toContain('plan_run_id=p,wave_id=wave_03,confirm_execute=false');
+    expect(errors(result)).toHaveLength(0);
+    expect(buildCommand(state(key, { ...pin, confirm_execute: 'true' })).command).toBe('');
+  });
+
   it('freeze needs a selector and warns about dry-run by default', () => {
     const missing = buildCommand(state('job_03c_freeze', {}));
     expect(errors(missing).some((e) => /plan_run_id \+ wave_id pair, or a target_schema/.test(e.message))).toBe(true);
 
     const dryRun = buildCommand(state('job_03c_freeze', { target_schema: 'main.sales' }));
     expect(errors(dryRun)).toHaveLength(0);
-    expect(warnings(dryRun).some((w) => /Dry-run only/.test(w.message))).toBe(true);
-
-    const exec = buildCommand(state('job_03c_freeze', { target_schema: 'main.sales', confirm_execute: 'true' }));
-    expect(warnings(exec).some((w) => /Dry-run only/.test(w.message))).toBe(false);
+    expect(warnings(dryRun).some((w) => /preview/i.test(w.message))).toBe(true);
   });
 
   it('half a plan+wave pair is an error', () => {
@@ -93,8 +108,8 @@ describe('execute-gated stages', () => {
     expect(errors(r).some((e) => /supplied together/.test(e.message))).toBe(true);
   });
 
-  it('compat warns when executing without a location', () => {
-    const r = buildCommand(state('job_08b_enable_compat', { target_schema: 'main.sales', confirm_execute: 'true' }));
+  it('compat warns when previewing without a location', () => {
+    const r = buildCommand(state('job_08b_enable_compat', { target_schema: 'main.sales' }));
     expect(warnings(r).some((w) => /stay manual/.test(w.message))).toBe(true);
   });
 
@@ -102,7 +117,6 @@ describe('execute-gated stages', () => {
     const r = buildCommand(
       state('job_08b_enable_compat', {
         target_schema: 'main.sales',
-        confirm_execute: 'true',
         finish_action: 'defer',
         defer_reason: 'no empty location chosen yet',
       }),
@@ -113,7 +127,7 @@ describe('execute-gated stages', () => {
 
   it('compat warns that a single compat_location serves one table only', () => {
     const r = buildCommand(state('job_08b_enable_compat', {
-      target_schema: 'main.sales', confirm_execute: 'true', compat_location: 'abfss://c@a.dfs.core.windows.net/p',
+      target_schema: 'main.sales', compat_location: 'abfss://c@a.dfs.core.windows.net/p',
     }));
     expect(warnings(r).some((w) => /shared by more than one table/.test(w.message))).toBe(true);
   });
@@ -130,21 +144,21 @@ describe('finish actions (defer / reopen)', () => {
     expect(errors(r).some((e) => /defer or reopen only/.test(e.message))).toBe(true);
   });
 
-  it('warns on comma-separated action_keys (CLI delimiter)', () => {
+  it('rejects comma-separated action_keys (CLI delimiter)', () => {
     const r = buildCommand(
       state('job_08_reshare', { target_schema: 'main.sales', finish_action: 'reopen', action_keys: 'a,b' }),
     );
-    expect(warnings(r).some((w) => /ONE action_key/.test(w.message))).toBe(true);
+    expect(errors(r).length).toBeGreaterThan(0);
+    expect(r.command).toBe('');
   });
 
-  it('emits a clean reopen command in field order', () => {
+  it('keeps a reason and action key together as one shell argument for a preview', () => {
     const r = buildCommand(
-      state('job_08_reshare', { target_schema: 'main.sales', confirm_execute: 'true', finish_action: 'reopen' }),
+      state('job_08_reshare', { target_schema: 'main.sales', finish_action: 'defer', defer_reason: 'ask owner',
+        action_keys: 'RESHARE_D2D|main.sales.t|s' }),
     );
     expect(errors(r)).toHaveLength(0);
-    expect(r.command).toBe(
-      'databricks bundle run job_08_reshare -t dev --params target_schema=main.sales,confirm_execute=true,finish_action=reopen',
-    );
+    expect(r.command).toContain("--params 'target_schema=main.sales,finish_action=defer,defer_reason=ask owner,action_keys=RESHARE_D2D|main.sales.t|s,confirm_execute=false'");
   });
 });
 
@@ -154,61 +168,30 @@ describe('enable optimization (08c)', () => {
     expect(errors(r).some((e) => /plan_run_id \+ wave_id pair, or a target_schema/.test(e.message))).toBe(true);
   });
 
-  it('builds the guided enable command cleanly', () => {
+  it('previews the proposed clustering policy without applying it', () => {
     const r = buildCommand(
       state('job_08c_enable_optimization', {
         plan_run_id: 'abc',
         wave_id: 'wave_03',
         enable_po_on_convert: 'true',
         auto_liquid_policy: 'enable_eligible',
-        confirm_execute: 'true',
       }),
     );
     expect(errors(r)).toHaveLength(0);
-    expect(warnings(r)).toHaveLength(0);
     expect(r.command).toBe(
-      'databricks bundle run job_08c_enable_optimization -t dev --params plan_run_id=abc,wave_id=wave_03,enable_po_on_convert=true,auto_liquid_policy=enable_eligible,confirm_execute=true',
+      'databricks bundle run job_08c_enable_optimization -t dev --params plan_run_id=abc,wave_id=wave_03,enable_po_on_convert=true,auto_liquid_policy=enable_eligible,confirm_execute=false',
     );
   });
 
-  it('warns that an executed run without PO records a decline, and still clusters', () => {
-    const r = buildCommand(state('job_08c_enable_optimization', { target_schema: 'main.sales', confirm_execute: 'true' }));
-    expect(warnings(r).some((w) => /operator declined PO/.test(w.message))).toBe(true);
-    expect(warnings(r).some((w) => /liquid clustering still runs/.test(w.message))).toBe(true);
-  });
-
-  // Liquid-clustering step M5: the app's "Skip clustering for now" is recommend + PO false.
-  it('explains that skipping clustering changes no table', () => {
-    const r = buildCommand(state('job_08c_enable_optimization', {
-      target_schema: 'main.sales', confirm_execute: 'true', auto_liquid_policy: 'recommend',
-    }));
-    const msgs = warnings(r).map((w) => w.message).join(' ');
-    expect(msgs).toMatch(/changes no table/);
-    expect(msgs).toMatch(/stay on the runbook/);
-    expect(msgs).not.toMatch(/liquid clustering still runs/);
+  it('explains skipping clustering without assuming Predictive Optimization is on', () => {
+    const note = getStage('job_08c_enable_optimization')?.note;
+    expect(note).toMatch(/skip clustering/i);
+    expect(note).toMatch(/runbook/i);
+    expect(note).not.toMatch(/already on/i);
   });
 });
 
-describe('rollback rules', () => {
-  it('requires a selector and a reason, and warns about the window', () => {
-    const r = buildCommand(state('job_06_rollback', {}));
-    expect(errors(r).some((e) => /full_name, or a plan_run_id \+ wave_id/.test(e.message))).toBe(true);
-    expect(errors(r).some((e) => /non-blank reason/.test(e.message))).toBe(true);
-    expect(warnings(r).some((w) => /within 14 days/.test(w.message))).toBe(true);
-  });
-
-  it('is clean with full_name + reason', () => {
-    const r = buildCommand(state('job_06_rollback', { full_name: 'main.sales.orders', reason: 'oops' }));
-    expect(errors(r)).toHaveLength(0);
-  });
-});
-
-describe('cleanup + campaign', () => {
-  it('cleanup always warns about irreversibility', () => {
-    const r = buildCommand(state('job_07_post_convert_cleanup', {}));
-    expect(warnings(r).some((w) => /irreversible/.test(w.message))).toBe(true);
-  });
-
+describe('campaign', () => {
   it('campaign requires a target_schema', () => {
     expect(errors(buildCommand(state('job_10_campaign', {}))).some((e) => /requires a target_schema/.test(e.message))).toBe(true);
     expect(errors(buildCommand(state('job_10_campaign', { target_schema: 'main.sales' })))).toHaveLength(0);
@@ -221,7 +204,7 @@ describe('catalog integrity', () => {
     expect(OPERATOR_BUNDLE_KEYS).not.toContain('job_99_setup');
     expect(OPERATOR_BUNDLE_KEYS).not.toContain('job_e2e_seed_stream');
     expect(OPERATOR_BUNDLE_KEYS).not.toContain('job_e2e_seed_fixture_estate');
-    // Every operator job in the jobs.md contract is present.
+    // Keep all of the original teaching tabs, including the review-only stages.
     for (const key of [
       'job_00_profiler', 'job_01_source_scan', 'job_02_wave_planner', 'job_03_dry_run',
       'job_03b_compaction_scan', 'job_03c_freeze', 'job_03d_lease_ownership', 'job_04_convert',

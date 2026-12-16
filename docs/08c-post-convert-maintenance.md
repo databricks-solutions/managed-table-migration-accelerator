@@ -20,28 +20,31 @@ meaning the wave is fully migrated and at least one member's `table_manifest.opt
 It never routes off open `ENABLE_*` action rows: a dry-run `08c` MERGEs those OPEN, and manual
 auto-liquid rows stay OPEN, so routing on them would pin the wave. Every surface can launch it:
 
-- **App.** The app binds the job as the `enable_optimization` alias. The Overview guided card
-  (the *Finishing* stage) and the Waves board's fully-migrated row offer three choices:
+- **App.** When optimization is the recommended step, open **Review optimization**
+  under **Finish** on [Migration](./12-using-the-app.md#finishing-a-wave). **Waves**
+  and **Bulk convert** also offer these choices for the applicable group:
   **Turn on liquid clustering** (`enable_po_on_convert=true`, `auto_liquid_policy=enable_eligible`,
   `confirm_execute=true`), **Review plan** (the same with `confirm_execute=false`, which stamps
   nothing and does not finish the step), and **Skip clustering for now** (`enable_po_on_convert=false`,
   `auto_liquid_policy=recommend`, `confirm_execute=true`; keeps clustering statements on the runbook
-  but changes no table). Each sends the wave pin (`plan_run_id` + `wave_id`) when both are known,
-  else `target_schema`.
+  but changes no table). Each starts `enable_optimization` after confirmation with
+  `plan_run_id` and the exact `wave_id` or `batch_id`. A missing wave pin does not
+  authorize a schema-wide launch.
 - **MCP.** `mtm_enable_optimization` (v2 tier, mutating, `confirm=true`); the estate next step
   recommends it with `enable_po_on_convert=true`.
 - **Cockpit / CLI.** `09_cockpit` `action=advance` sends `enable_po_on_convert=true` and the value
   of its `confirm_execute` widget (default `false`, a dry-run);
   `databricks bundle run job_08c_enable_optimization` works as before.
 
-The **job defaults do not change** (`enable_po_on_convert=false`, `confirm_execute=false`): only
-the guided step and the MCP next step pass `true` explicitly.
+The **job defaults** are `enable_po_on_convert=false` and `confirm_execute=false`.
+Check both choices before approving a run.
 
 **The stamp that finishes the step.** An executed `08c` (`confirm_execute=true`) stamps
 `optimize_run_at` on every in-scope converted table with no FAILED PO or auto-liquid op, which
 clears `optimize_pending`. PO-unreadable (MANUAL) and manual auto-liquid tables are stamped too;
 their `ENABLE_*` actions stay OPEN as runbook work but never hold the wave. A dry-run stamps
-nothing, and a FAILED table stays unstamped so optimize is offered again. With
+nothing. A FAILED table can remain unstamped **and claimed**. Inspect the original
+operation and live state before acting on another recommendation. With
 `enable_po_on_convert=false` (the Skip choice) only not-yet-stamped tables are stamped, and each
 is recorded as `optimize_po_declined` ("operator declined PO", with an
 `ENABLE_PREDICTIVE_OPTIMIZATION` `SKIPPED` audit row written first); a table already read as
@@ -88,7 +91,7 @@ falling back to the profiler's manifest fields when a read fails:
 9. **ZORDER hints** (found in the newest non-empty `DESCRIBE HISTORY` operationParameters.zOrderBy,
    at most 4 valid top-level clustering columns with statistics) → ELIGIBLE: the statement is a
    pair: `CLUSTER BY (hints)` followed by `CLUSTER BY AUTO`. If the platform rejects the hints
-   (e.g. missing stats), `08c` falls back to plain `CLUSTER BY AUTO` and records `hints_rejected`
+   specifically for missing statistics, `08c` can fall back to plain `CLUSTER BY AUTO` and record `hints_rejected`
    on the action evidence.
 10. **ZORDER but no valid hints** → ELIGIBLE: plain `CLUSTER BY AUTO`.
 11. **Clean** (Delta, unpartitioned, no keys, not already auto, PO on) → ELIGIBLE: `CLUSTER BY
@@ -99,11 +102,13 @@ falling back to the profiler's manifest fields when a read fails:
 `confirm_execute=false` (the default) is a **dry-run**: it prints AND persists the exact
 statement(s) on each action's `evidence` and runs nothing. With `confirm_execute=true` the stage
 runs the statement(s), then **verifies** against platform truth before closing the paired action.
-PO verification re-reads PO state via `DESCRIBE TABLE EXTENDED`; auto-liquid verification reads
-`clusterByAuto` from the live table. For ZORDER hints: if the platform rejects the hint statement,
-`08c` falls back to plain `CLUSTER BY AUTO` and records the fallback on the action evidence; if
-AUTO itself fails, `08c` undoes the keys and reports FAILED (the step is offered again). Applied-but-unverified
-stays `IN_PROGRESS`. Each table's auto-liquid is reversible per table with `ALTER TABLE ... CLUSTER BY NONE`.
+Execution requires the current proven conversion cycle and the same live MANAGED
+UC object. Manifest layout fallback can inform planning, not authorize a change.
+`08c` records the operation, `conversion_cycle_id`, `uc_table_id`, statement and
+live before-state. It checks configured and effective PO in Unity Catalog, and
+the full clustering layout including keys and AUTO. If AUTO fails after hints,
+`08c` can undo the keys only for specific rejections with unchanged evidence.
+Inspect any failed or unverified result; do not assume the keys were undone.
 Pure planner + verifier logic lives in `migration/optimization.py`; the notebook is a thin Spark edge.
 Clustering adds the `clustering`, `domainMetadata`, and `rowTracking` table features; `CLUSTER BY NONE`
 does not remove them (matters for external non-Databricks writers).
@@ -129,17 +134,18 @@ unfreeze restarts forward-looking; rollback restores exactly.**
 
 ## Rollback reverses these deltas (RB-M2)
 
-Because `08c` leaves one-way deltas, `06_rollback` reverses them so a rolled-back table returns
-to its exact pre-migration posture. `08c` records the table's layout before any `08c` changes in
-each audit row (`from_state`). With `reconcile_finalize=true` (default) rollback, after
-`UNSET MANAGED` and the exact-restore pass, reverses the table-grain finalize deltas: `REVERSE_PO`
-(`DISABLE PREDICTIVE OPTIMIZATION`) if PO was OFF before `08c`, and `REVERSE_AUTO_LIQUID` which
-reads `from_state` and returns the table to its exact prior clustering state (no clustering → `CLUSTER BY NONE`,
-manual keys → `CLUSTER BY (those keys)`, a failed pair's leftover keys removed, partitioned or
-already-AUTO → MANUAL; unreadable live layout → MANUAL). Each reversal is verified by a live re-read,
-and open `ENABLE_*` finalize actions are obsoleted. The two are reversed **independently**, so PO
-enabled by *inheritance* (no per-table `ALTER`) does not mask the auto-liquid reversal. See
-[Rollback and cleanup](./09-rollback-and-cleanup.md).
+After verified `UNSET MANAGED` and exact workload restore, `06` checks each
+kind of change separately. For the same UC object and conversion cycle it needs
+one matching `08c` `STARTED` / `SUCCESS` pair with verified live before/after
+evidence. Another cycle's changes never qualify. An already restored setting
+needs no SQL. Otherwise the live state must still match the recorded result.
+
+`06` restores clustering first (`CLUSTER BY NONE` or the original manual keys),
+then the prior table PO setting (`DISABLE` or `INHERIT`). Inherited PO alone
+does not prove that `08c` changed it. The job verifies each reversal before
+retiring open `ENABLE_*` actions. A failed hints pair, ambiguous history, live
+drift or uncertain reversal requires inspection, not a guessed undo. The table
+can remain `ROLLING_BACK`. See [Rollback and cleanup](./09-rollback-and-cleanup.md).
 
 ## Sequence
 
@@ -153,12 +159,11 @@ sequenceDiagram
   Cluster08c->>Cluster08c: ENABLE PREDICTIVE OPTIMIZATION (opt-in, only if PO is off), then CLUSTER BY AUTO or hints
   Cluster08c->>Cluster08c: verify PO state / clusterByAuto, close ENABLE_* actions, record from_state
   Unfreeze05b->>Unfreeze05b: prefer_po - retire the redundant OPTIMIZE/VACUUM job (RETIRE_MAINTENANCE_JOB)
-  Rollback06->>Rollback06: reconcile_finalize - restore layout from from_state, REVERSE_PO if needed, verified
+  Rollback06->>Rollback06: Verify cycle and live state, restore layout then PO if needed, verify
 ```
 
 The full `08c` parameters (`enable_po_on_convert`, `auto_liquid_policy`, `confirm_execute`),
-the `05b` `post_convert_maintenance_policy` knob, and the `06` `reconcile_finalize` /
-`restore_prior_state` knobs are authoritative in
+the `05b` `post_convert_maintenance_policy` knob, and the `06` restore behavior are documented in
 [`backend/docs/contracts/jobs.md`](../backend/docs/contracts/jobs.md); the manifest layout
 columns and the `migration_actions` kinds are in
 [`backend/docs/contracts/control-tables.md`](../backend/docs/contracts/control-tables.md) and

@@ -12,6 +12,7 @@ from __future__ import annotations
 from typing import Iterable, Optional
 
 from . import external_writes as _ew
+from . import streaming as st
 
 # --------------------------------------------------------------------------- #
 # Writer taxonomy
@@ -40,13 +41,30 @@ NOTE_WRITER_JOB_DELETED = "writer_job_deleted"
 
 # entity_type buckets (lineage WRITE edges). external is delegated to external_writes.
 _JOB_ENTITY_TYPES = {"JOB", "WORKFLOW"}
-_PIPELINE_ENTITY_TYPES = {"PIPELINE", "DLT_PIPELINE", "LAKEFLOW_PIPELINE"}
 _NOTEBOOK_ENTITY_TYPES = {"NOTEBOOK"}
 _USER_ENTITY_TYPES = {"QUERY", "DBSQL_QUERY", "SQL_QUERY", "DASHBOARD", "DBSQL_DASHBOARD",
                       "LEGACY_DASHBOARD"}
 
 # Trigger types with NO predictable next-run (Milestone C treats these as MUST_STOP).
 _EVENT_TRIGGER_TYPES = {"CONTINUOUS", "FILE_ARRIVAL", "TABLE_UPDATE", "MODEL_UPDATE"}
+
+
+def direct_sql_evidence_sql(columns, metadata_fields) -> str:
+    """All-null entity metadata means no Databricks entity, not no writer.
+
+    A statement ID identifies SQL, not a person or a guarantee of inactivity.
+    Evaluate before DISTINCT so a second, unproven NULL edge survives separately.
+    """
+    required = {"entity_type", "entity_id", "entity_run_id", "entity_metadata", "statement_id", "direct_access"}
+    entities = {"job_info", "dashboard_id", "legacy_dashboard_id", "notebook_id", "sql_query_id",
+                "dlt_pipeline_info", "genie_space_id", "alert_id"}
+    if not required.issubset(columns) or not entities.issubset(metadata_fields):
+        return "FALSE"
+    # Check the complete struct including new entity types, not just the known fields.
+    return """(l.entity_type IS NULL AND l.entity_id IS NULL AND l.entity_run_id IS NULL
+        AND l.direct_access IS TRUE AND trim(l.statement_id) <> ''
+        AND l.entity_metadata IS NOT NULL
+        AND to_json(l.entity_metadata, map('ignoreNullFields','true')) = '{}')"""
 
 
 def classify_writer(
@@ -69,7 +87,7 @@ def classify_writer(
         return WRITER_NOTEBOOK
     if e in _USER_ENTITY_TYPES:
         return WRITER_USER
-    if e in _PIPELINE_ENTITY_TYPES:
+    if st.is_dlt_entity(e):
         return WRITER_EVENT_JOB  # a continuous pipeline is an unpredictable writer
     if e in _JOB_ENTITY_TYPES:
         t = (trigger_type or "").strip().upper()
@@ -88,23 +106,57 @@ def _writer_confidence(writer_class: str, *, trigger_known: bool) -> str:
 def classify_writers(writer_rows: Optional[Iterable[dict]], *, trigger_known: bool = False) -> list[dict]:
     """Classify a table's WRITE-lineage rows into per-writer records.
 
-    ``writer_rows`` items carry ``entity_type``, ``entity_id`` and (optionally)
+    ``writer_rows`` items carry ``entity_type``, ``entity_id``, ``workspace_id`` and (optionally)
     ``trigger_type`` / ``engine_info``. Unplaceable rows are dropped (surfaced as a degrade
-    note by :func:`writer_profile`). Returns ``{entity_type, entity_id, writer_class, confidence}``.
+    note by :func:`writer_profile`). Preserve the actor's workspace even for ad-hoc writers.
     """
     out: list[dict] = []
     for r in (writer_rows or []):
-        wc = classify_writer(r.get("entity_type"), r.get("trigger_type"), r.get("engine_info"))
+        entity = r.get("entity_type")
+        wc = classify_writer(entity, r.get("trigger_type"), r.get("engine_info"))
+        if (r.get("direct_sql") is True and "entity_type" in r and entity is None
+                and "entity_id" in r and r["entity_id"] is None and canonical_workspace_id(r.get("workspace_id"))):
+            entity, wc = "SQL_STATEMENT", WRITER_USER
         if wc is None:
             continue
         eid = r.get("entity_id")
         out.append({
-            "entity_type": r.get("entity_type"),
+            "entity_type": entity,
             "entity_id": None if eid is None else str(eid),
+            "actor_workspace_id": st.lineage_workspace_id(r),
             "writer_class": wc,
             "confidence": _writer_confidence(wc, trigger_known=trigger_known),
         })
     return out
+
+
+def canonical_workspace_id(value) -> Optional[str]:
+    """Use the same positive, canonical ID rule as physical resource claims."""
+    from .resource_claims import _numeric_id
+
+    try:
+        return _numeric_id(value, "workspace_id")
+    except ValueError:
+        return None
+
+
+def same_workspace(actor_workspace_id, workspace_id) -> bool:
+    """Unavailable or malformed origins never match, even when both are missing."""
+    origin = canonical_workspace_id(actor_workspace_id)
+    return origin is not None and origin == canonical_workspace_id(workspace_id)
+
+
+def local_job_id(row: dict, workspace_id) -> Optional[str]:
+    """Only this SDK client's JOB/WORKFLOW lineage can be probed or excluded by id."""
+    from .resource_claims import _numeric_id
+
+    if (str(row.get("entity_type") or "").strip().upper() not in _JOB_ENTITY_TYPES
+            or not same_workspace(st.lineage_workspace_id(row), workspace_id)):
+        return None
+    try:
+        return _numeric_id(row.get("entity_id"), "job_id")
+    except ValueError:
+        return None
 
 
 def compaction_job_actor_ids(compaction_rows: Optional[Iterable[dict]]) -> set[str]:
@@ -124,38 +176,24 @@ def compaction_job_actor_ids(compaction_rows: Optional[Iterable[dict]]) -> set[s
 
 
 def exclude_compaction_actor_writers(
-    writer_rows: Optional[Iterable[dict]], compaction_job_ids: Iterable[str]
+    writer_rows: Optional[Iterable[dict]], compaction_job_ids: Iterable[str], *, workspace_id=None,
 ) -> list[dict]:
-    """Drop WRITE-lineage rows that are compaction JOB actors for THIS table.
+    """Drop only local WRITE-lineage jobs matching maintenance on THIS table.
 
     ``system.access.table_lineage`` records OPTIMIZE/VACUUM as a WRITE edge with no operation
     column, so a scheduled maintenance job is otherwise mis-attributed as a ``SCHEDULED_JOB``
     data-writer and double-bracketed: the compaction/PO path retires it (leaves it PAUSED) while
     the writer-stop path's forward-only unfreeze RESUMES it — the exact ``05b`` conflict
-    (``expected PAUSED (retired=True) but schedule is 'UNPAUSED'``). Compaction attribution is
-    authoritative, so a JOB whose id is a compaction actor for this table is maintenance, not a
-    data-writer: drop it here, upstream, before any ``STOP_WRITER_JOB`` action is generated.
-
-    Excluded per ``(table, job id)`` — a data-writer JOB on a DIFFERENT table, and every non-JOB
-    writer (notebook/user/external), pass through unchanged. Empty/None ``compaction_job_ids`` is a
-    pass-through (SR7: no compaction evidence never widens attribution). Row dicts are returned
-    verbatim, so this works on both raw ``{entity_type, entity_id}`` and already-classified rows.
+    (``expected PAUSED (retired=True) but schedule is 'UNPAUSED'``). History identifies a
+    maintenance operation, not its workspace. Never use it to discard a foreign or ambiguous
+    writer, or to establish the workspace of the maintenance actor itself.
     """
     ids = {str(j) for j in (compaction_job_ids or []) if j is not None}
-    if not ids:
-        return list(writer_rows or [])
-    kept: list[dict] = []
-    for r in (writer_rows or []):
-        e = str(r.get("entity_type") or "").strip().upper()
-        eid = r.get("entity_id")
-        if e in _JOB_ENTITY_TYPES and eid is not None and str(eid) in ids:
-            continue
-        kept.append(r)
-    return kept
+    return [r for r in writer_rows or [] if not ids or local_job_id(r, workspace_id) not in ids]
 
 
 def exclude_deleted_job_writers(
-    writer_rows: Optional[Iterable[dict]], deleted_job_ids: Optional[Iterable]
+    writer_rows: Optional[Iterable[dict]], deleted_job_ids: Optional[Iterable], *, workspace_id=None,
 ) -> tuple[list[dict], list[dict]]:
     """Split WRITE-lineage rows into ``(kept, excluded)``, dropping JOB rows for deleted jobs.
 
@@ -164,7 +202,7 @@ def exclude_deleted_job_writers(
     emits a blocking ``STOP_WRITER_JOB`` that nothing can execute (the freeze skips a deleted job),
     deadlocking the convert. ``deleted_job_ids`` must come from a STRICT probe
     (``executor.probe_job_existence`` -> ``deleted_job_ids``): only the typed not-found proves a job
-    is gone, so a permission/transient error never removes attribution. Only JOB-type rows match;
+    is gone, so a permission/transient error never removes attribution. Only local JOB-type rows match;
     pipelines and ad-hoc writers pass through. Empty/None ids is a pass-through. Row dicts are
     returned verbatim (raw ``{entity_type, entity_id}`` or classified rows both work).
     """
@@ -175,9 +213,7 @@ def exclude_deleted_job_writers(
     kept: list[dict] = []
     excluded: list[dict] = []
     for r in rows:
-        e = str(r.get("entity_type") or "").strip().upper()
-        eid = r.get("entity_id")
-        if e in _JOB_ENTITY_TYPES and eid is not None and str(eid) in ids:
+        if local_job_id(r, workspace_id) in ids:
             excluded.append(r)
         else:
             kept.append(r)
@@ -240,8 +276,10 @@ WRITER_SOURCES_COLUMNS: tuple[tuple[str, str], ...] = (
     ("scanned_at", "TIMESTAMP"),
     ("notes", "STRING"),
     ("next_scheduled_run_at", "TIMESTAMP"),  # next scheduled fire for a SCHEDULED_JOB writer (profiler, best-effort); NULL otherwise
+    ("actor_workspace_id", "STRING"),
 )
 WRITER_SOURCES_COLUMN_NAMES: tuple[str, ...] = tuple(c for c, _ in WRITER_SOURCES_COLUMNS)
+WRITER_IDENTITY = ("writer_class", "entity_id", "entity_type", "actor_workspace_id")
 
 
 def writer_sources_fqn(manifest_catalog: str, manifest_schema: str) -> str:
@@ -273,13 +311,19 @@ def writer_source_rows(
 ) -> list[dict]:
     """One detail row per classified writer for a table."""
     rows: list[dict] = []
+    seen = set()
     for c in (classified or []):
+        key = tuple(c.get(k) for k in WRITER_IDENTITY)
+        if key in seen:
+            continue
+        seen.add(key)
         rows.append({
             "full_name": full_name,
             "catalog": catalog,
             "schema": schema,
             "entity_type": c.get("entity_type"),
             "entity_id": c.get("entity_id"),
+            "actor_workspace_id": c.get("actor_workspace_id"),
             "writer_class": c.get("writer_class"),
             "confidence": c.get("confidence"),
             "scanned_at": scanned_at,

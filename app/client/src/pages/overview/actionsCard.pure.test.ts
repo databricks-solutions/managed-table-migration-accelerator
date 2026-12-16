@@ -1,7 +1,6 @@
+import { readFileSync } from 'node:fs';
 import { describe, it, expect } from 'vitest';
 import {
-  actionsWavePin,
-  consciousSkipConvertParams,
   isAutoFreezableAction,
   manualPreConvertActions,
   runbookHref,
@@ -67,25 +66,6 @@ describe('manualPreConvertActions', () => {
   });
 });
 
-describe('actionsWavePin (complete-pin-or-schema-fallback)', () => {
-  it('returns the pin when both wave_id and plan_run_id are present', () => {
-    expect(actionsWavePin('wave-002', 'plan-abc')).toEqual({ waveId: 'wave-002', planRunId: 'plan-abc' });
-  });
-  it('falls back (empty) when wave_id is missing', () => {
-    expect(actionsWavePin(null, 'plan-abc')).toEqual({ waveId: '', planRunId: '' });
-    expect(actionsWavePin('', 'plan-abc')).toEqual({ waveId: '', planRunId: '' });
-    expect(actionsWavePin(undefined, 'plan-abc')).toEqual({ waveId: '', planRunId: '' });
-  });
-  it('falls back (empty) when plan_run_id is missing', () => {
-    expect(actionsWavePin('wave-002', null)).toEqual({ waveId: '', planRunId: '' });
-    expect(actionsWavePin('wave-002', '')).toEqual({ waveId: '', planRunId: '' });
-  });
-  it('trims whitespace and falls back on blank', () => {
-    expect(actionsWavePin('  wave-002  ', '  plan-abc ')).toEqual({ waveId: 'wave-002', planRunId: 'plan-abc' });
-    expect(actionsWavePin('   ', 'plan-abc')).toEqual({ waveId: '', planRunId: '' });
-  });
-});
-
 describe('runbookHref', () => {
   it('builds a scope-carrying runbook link (mirrors freezePlanHref)', () => {
     expect(runbookHref('cat.sch')).toBe('/runbook?scope=cat.sch');
@@ -95,18 +75,13 @@ describe('runbookHref', () => {
   });
 });
 
-describe('consciousSkipConvertParams', () => {
-  it('adds the two gate-downgrade toggles as booleans, preserving the base', () => {
-    expect(consciousSkipConvertParams({ wave_ids: 'w1', confirm_compaction_paused: true })).toEqual({
-      wave_ids: 'w1',
-      confirm_compaction_paused: true,
-      require_pre_convert_actions_cleared: false,
-      require_compaction_frozen: false,
-    });
-  });
-  it('does not mutate the input', () => {
-    const base = { target_schema: 'c.s' };
-    consciousSkipConvertParams(base);
-    expect(base).toEqual({ target_schema: 'c.s' });
-  });
+it('keeps manual work inspection-only with a complete pin and no gate downgrade path', () => {
+  const page = readFileSync(new URL('./OverviewPage.tsx', import.meta.url), 'utf8');
+  const helpers = readFileSync(new URL('./actionsCard.pure.ts', import.meta.url), 'utf8');
+  const card = page.slice(page.indexOf('function GuidedActionsCta'), page.indexOf('function GuidedFreezeCard'));
+  expect(card).toContain('runbookHref(label)');
+  expect(card).toContain('plan_run_id: sql.string(planRunId)');
+  expect(card).toContain('wave_id: sql.string(waveId)');
+  expect(card).not.toMatch(/<GuidedConvertGate|<ConvertGateDialog|<JobTriggerDialog/);
+  expect(page + helpers).not.toMatch(/consciousSkipConvertParams|require_pre_convert_actions_cleared|require_compaction_frozen/);
 });

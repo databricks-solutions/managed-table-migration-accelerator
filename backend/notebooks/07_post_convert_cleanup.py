@@ -2,15 +2,14 @@
 # MAGIC %md
 # MAGIC # 07 — Post-conversion cleanup (VACUUM after day 14)
 # MAGIC
-# MAGIC For `VALIDATED` tables whose conversion is **>= 14 days** old, reclaim the old
-# MAGIC external-location data:
-# MAGIC - **`po_enabled == false`** → the old data is NOT auto-deleted → `VACUUM`.
-# MAGIC - **`po_enabled == true`**  → Predictive Optimization handles deletion → skip, unless
-# MAGIC   the operator sets `force_vacuum_po_tables=true` (documented small/infrequent edge case).
+# MAGIC Run-now requires one exact `full_name`. Estate cleanup requires an actual scheduled
+# MAGIC run and `allow_estate_cleanup=true`; the daily schedule is paused by default.
+# MAGIC `confirm_vacuum=true` authorizes only VACUUM. `confirm_execute=true` authorizes only
+# MAGIC permission revoke. Legacy ownership leases require manual review. Both flags default to false.
 # MAGIC
-# MAGIC **Hard guard:** never VACUUM inside the 14-day rollback window (the old external data is
-# MAGIC the only way back). Runs daily; naturally picks up tables as they age past 14 days.
-# MAGIC `VACUUM` requires DBR 17.0+ / Serverless. On success the table moves to `CLEANED`.
+# MAGIC Only a proven current MANAGED conversion strictly past 336 hours, still `VALIDATED`,
+# MAGIC with effective Predictive Optimization disabled outside a freeze can be cleaned.
+# MAGIC Requires DBR 17.3 LTS+ / Serverless. Inspect uncertain outcomes manually; do not retry.
 
 # COMMAND ----------
 
@@ -24,27 +23,32 @@ dbutils.widgets.text("job_id", "", "Databricks job id (provenance; set by the jo
 dbutils.widgets.text("job_run_id", "", "Databricks job run id (provenance; set by the job)")
 dbutils.widgets.text("manifest_schema", "migration", "Manifest schema")
 dbutils.widgets.text("operator", "", "Operator (server-injected attribution; blank = current_user)")
-dbutils.widgets.dropdown("force_vacuum_po_tables", "false", ["true", "false"],
-                         "Also VACUUM PO-enabled tables (edge case)")
+dbutils.widgets.dropdown("confirm_vacuum", "false", ["false", "true"],
+                         "Execute irreversible post-window VACUUM (false = preview)")
+dbutils.widgets.dropdown("allow_estate_cleanup", "false", ["false", "true"],
+                         "Permit estate scope only for a verified scheduled run")
 dbutils.widgets.dropdown("confirm_execute", "false", ["true", "false"],
-                         "Revoke added convert privileges / restore legacy leases (false = dry-run)")
+                         "Revoke added convert privileges (false = dry-run; legacy leases are manual)")
 dbutils.widgets.text("table_owner_group", "", "Deprecated (ignored): legacy lease provenance only")
-dbutils.widgets.text("full_name", "", "Single table full_name (optional)")
-dbutils.widgets.text("max_tables", "50", "Safety cap on tables VACUUMed per run")
+dbutils.widgets.text("full_name", "", "Exact catalog.schema.table (required for run-now)")
+dbutils.widgets.text("max_tables", "50", "Shared cap on tables for all cleanup work")
 dbutils.widgets.text("parallelism", "4", "Parallel VACUUMs (different tables only)")
 
 MANIFEST_CATALOG = dbutils.widgets.get("manifest_catalog").strip()
 MANIFEST_SCHEMA = dbutils.widgets.get("manifest_schema").strip()
-FORCE_VACUUM_PO = dbutils.widgets.get("force_vacuum_po_tables").strip().lower() == "true"
-CONFIRM_EXECUTE = dbutils.widgets.get("confirm_execute").strip().lower() == "true"
-FULL_NAME = dbutils.widgets.get("full_name").strip()
-MAX_TABLES = max(1, int(dbutils.widgets.get("max_tables")))
+CONFIRM_VACUUM = dbutils.widgets.get("confirm_vacuum") == "true"
+CONFIRM_EXECUTE = dbutils.widgets.get("confirm_execute") == "true"
+ALLOW_ESTATE_CLEANUP = dbutils.widgets.get("allow_estate_cleanup") == "true"
+RAW_FULL_NAME = dbutils.widgets.get("full_name")
+MAX_TABLES = int(dbutils.widgets.get("max_tables"))
+if MAX_TABLES < 1:
+    raise ValueError("max_tables must be a positive integer")
 PARALLELISM = max(1, int(dbutils.widgets.get("parallelism")))
 
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## Bootstrap + runtime gate (DBR 17.0+ / Serverless for VACUUM)
+# MAGIC ## Bootstrap + runtime gate (DBR 17.3 LTS+ / Serverless for VACUUM)
 
 # COMMAND ----------
 
@@ -81,17 +85,19 @@ from pyspark.sql import functions as F
 from migration import actions as ax
 from migration import audit
 from migration import cleanup as cl
+from migration import cleanup_guard as cg
+from migration import cycles
 from migration import eligibility as elig
 from migration import executor as ex
+from migration import lifecycle as lc
 from migration import manifest as mf
 from migration import ownership as own
-from migration import verifier as vf
+from migration import provision as pv
+from migration import recovery
+from migration import resource_claims as rc
 import uc_ext2managed  # noqa: F401,E402  product marker (opt-out: telemetry_enabled=false)
 from migration import telemetry as tm  # noqa: E402
 TM = tm.start("07_post_convert_cleanup", dbutils)  # usage telemetry: closed vocabulary only, never raises
-
-manifest_fqn = mf.manifest_fqn(MANIFEST_CATALOG, MANIFEST_SCHEMA)
-audit_fqn = audit.ensure_audit_table(spark, MANIFEST_CATALOG, MANIFEST_SCHEMA)
 
 
 def _now():
@@ -108,16 +114,13 @@ def _detect_runtime():
                 break
         except Exception:
             continue
-    import os
     # Databricks sets IS_SERVERLESS=TRUE on serverless compute (cluster-usage tags are absent there).
     is_serverless = os.environ.get("IS_SERVERLESS", "").strip().lower() == "true"
-    for key in ("spark.databricks.clusterUsageTags.clusterName",
-                "spark.databricks.clusterUsageTags.computeType"):
-        try:
-            if "serverless" in (spark.conf.get(key) or "").lower():
-                is_serverless = True
-        except Exception:
-            pass
+    try:
+        compute_type = spark.conf.get("spark.databricks.clusterUsageTags.computeType")
+        is_serverless = is_serverless or (compute_type or "").lower() == "serverless"
+    except Exception:
+        pass  # A user-chosen cluster name is not evidence of serverless compute.
     return elig.parse_dbr_version(raw), is_serverless, raw
 
 
@@ -125,93 +128,139 @@ RUNTIME_VERSION, IS_SERVERLESS, RAW_VERSION = _detect_runtime()
 _op = (dbutils.widgets.get("operator") or "").strip()
 OPERATOR = _op or spark.sql("SELECT current_user() AS u").collect()[0]["u"]
 # Record this run's Jobs provenance once so every audit row carries a verifiable run link.
-audit.set_run_context(
-    job_id=dbutils.widgets.get("job_id").strip(),
-    job_run_id=dbutils.widgets.get("job_run_id").strip(),
-)
+JOB_ID = dbutils.widgets.get("job_id").strip()
+JOB_RUN_ID = dbutils.widgets.get("job_run_id").strip()
+audit.set_run_context(job_id=JOB_ID, job_run_id=JOB_RUN_ID)
 print(f"runtime raw={RAW_VERSION} parsed={RUNTIME_VERSION} serverless={IS_SERVERLESS} "
-      f"operator={OPERATOR} force_vacuum_po={FORCE_VACUUM_PO}")
+      f"operator={OPERATOR} confirm_vacuum={CONFIRM_VACUUM} confirm_execute={CONFIRM_EXECUTE}")
 
 if not elig.runtime_supports_set_managed(RUNTIME_VERSION, IS_SERVERLESS):
     raise RuntimeError(
-        f"Runtime gate FAILED: VACUUM requires DBR 17.0+ or Serverless. Detected {RAW_VERSION}."
+        f"Runtime gate FAILED: VACUUM requires DBR 17.3 LTS+ or Serverless. Detected {RAW_VERSION}."
     )
+
+_workspace = ex.workspace_client()
+FULL_NAME = cg.selector(
+    RAW_FULL_NAME, allow_estate=ALLOW_ESTATE_CLEANUP,
+    scheduled=(RAW_FULL_NAME == "" and ALLOW_ESTATE_CLEANUP
+               and cg.is_scheduled(dbutils, _workspace, JOB_ID, JOB_RUN_ID)),
+)
+manifest_fqn = mf.manifest_fqn(MANIFEST_CATALOG, MANIFEST_SCHEMA)
+mf.reconcile_manifest_columns(spark, MANIFEST_CATALOG, MANIFEST_SCHEMA)
+audit_fqn = audit.ensure_audit_table(spark, MANIFEST_CATALOG, MANIFEST_SCHEMA)
 
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## Select VALIDATED tables, read conversion end_time, apply age + PO decisions
+# MAGIC ## Select VALIDATED tables using current conversion proof, effective PO and prior intent
 
 # COMMAND ----------
 
-sel = spark.table(manifest_fqn).where(F.col("state") == audit.STATE_VALIDATED)
-if FULL_NAME:
-    sel = sel.where(F.col("full_name") == FULL_NAME)
-candidates = sel.collect()
-print(f"VALIDATED candidates: {len(candidates)}")
+def _complete(frame):
+    rows = [r.asDict() for r in frame.collect()]
+    if not pv.complete_rows(rows):
+        raise ValueError("incomplete cleanup dependency read")
+    for row in rows:
+        del row["scope_rows"]
+    return rows
 
-# Latest successful conversion end_time + pre-convert size per table (from the audit log).
-end_by_table, presize_by_table = {}, {}
-for r in (
-    spark.table(audit_fqn)
-    .where((F.col("action") == audit.ACTION_CONVERT) & (F.col("phase") == audit.PHASE_SUCCESS))
-    .collect()
-):
-    d = r.asDict()
-    cur = end_by_table.get(d["full_name"])
-    if cur is None or (d["end_time"] and d["end_time"] > cur):
-        end_by_table[d["full_name"]] = d["end_time"]
-        presize_by_table[d["full_name"]] = d.get("pre_convert_size_bytes")
 
-# Freeze-ledger truth: a schema with a FROZEN (not-yet-UNFROZEN) DISABLE_PO row has PO
-# temporarily disabled by our freeze — its manifest po_enabled reads "off" transiently.
-# Map catalog.schema -> prior_po_enabled (the RESTORED steady state) so we reconcile the
-# VACUUM decision against the ledger and never VACUUM a schema mid-freeze on a false "PO off".
-frozen_po_prior_by_schema = {}
-try:
-    ledger_fqn = ex.freeze_ledger_fqn(MANIFEST_CATALOG, MANIFEST_SCHEMA)
-    for lr in (
-        spark.table(ledger_fqn)
-        .where((F.col("op_kind") == ex.OP_DISABLE_PO) & (F.col("status") == ex.LEDGER_FROZEN)
-               & (F.col("dry_run") == False))  # noqa: E712
-        .collect()
-    ):
-        d = lr.asDict()
-        frozen_po_prior_by_schema[(d.get("catalog"), d.get("schema"))] = d.get("prior_po_enabled")
-except Exception as ex_led:  # noqa: BLE001
-    print(f"freeze_ledger unavailable; using manifest po_enabled verbatim ({str(ex_led)[:120]})")
+def _handback():
+    # Never create a missing dependency table and then interpret it as proof of no siblings.
+    fqn = own.ownership_ledger_fqn(MANIFEST_CATALOG, MANIFEST_SCHEMA)
+    ledger = _complete(spark.sql(f"SELECT *, count(*) OVER () AS scope_rows FROM {fqn}"))
+    stored = _complete(spark.sql(pv.stored_scopes_sql(MANIFEST_CATALOG, MANIFEST_SCHEMA)))
+    manifest = own.read_handback_manifest(spark, MANIFEST_CATALOG, MANIFEST_SCHEMA)
+    if not pv.complete_rows(manifest) or (manifest and not pv.handback_members(manifest)):
+        raise ValueError("incomplete cleanup dependency read")
+    return cg.Handback(manifest, ledger, [r["scope"] for r in stored])
 
-now = _now()
-to_vacuum, skipped = [], []
-for r in candidates:
-    d = r.asDict()
-    age = cl.cleanup_age_status(end_by_table.get(d["full_name"]), now=now)
-    if not age["eligible"]:
-        skipped.append((d, "age", age["reason"]))
+
+_po_store = rc.ResourceStore(spark, MANIFEST_CATALOG, MANIFEST_SCHEMA)
+ledger_fqn = ex.freeze_ledger_fqn(MANIFEST_CATALOG, MANIFEST_SCHEMA)
+
+
+def _vacuum_check(row, proof, operation_id=None):
+    name, cat, sch = row["full_name"], row["catalog"], row["schema"]
+    history = spark.sql(
+        "SELECT full_name, action, operation_id, phase, conversion_cycle_id, uc_table_id, "
+        f"from_state, to_state, sql_command, count(*) OVER () AS scope_rows FROM {audit_fqn} "
+        "WHERE lower(full_name) = lower(:name) AND (upper(trim(action)) IN ('CLEANUP', 'ROLLBACK') "
+        "OR (upper(trim(action)) = 'RECONCILE' AND (conversion_cycle_id IS NOT NULL "
+        "OR from_state = 'ROLLING_BACK' OR to_state = 'ROLLED_BACK')))", args={"name": name})
+    cg.require_history_clear(_complete(history), proof, operation_id)
+    po_key = ex.ledger_key(ex.OP_DISABLE_PO, f"{cat}.{sch}", None)
+    freezes = spark.sql(
+        f"SELECT *, count(*) OVER () AS scope_rows FROM {ledger_fqn} WHERE lower(ledger_key) = lower(:key) OR "
+        "((upper(op_kind) = 'DISABLE_PO' OR scope = 'SCHEMA') AND "
+        "(catalog IS NULL OR lower(catalog) = lower(:cat)) AND (schema IS NULL OR lower(schema) = lower(:sch)))",
+        args={"key": po_key, "cat": cat, "sch": sch})
+    ledger = _complete(freezes)
+    if operation_id is not None:
+        current = cycles.read_cycles(spark, MANIFEST_CATALOG, MANIFEST_SCHEMA, [name]).get(name)
+        if current != proof:
+            raise ValueError("conversion proof changed or is no longer current")
+    resource = _po_store.read(rc.resource_key(dict(op_kind=ex.OP_DISABLE_PO, catalog=cat, schema=sch,
+                                                   scope="SCHEMA", target_kind="NONE"), None))
+    effective = cg.managed_effective_po(_workspace.tables.get(full_name=name), name, proof)
+    cg.require_po_off(effective, ledger, resource)
+    return cl.vacuum_decision(effective)
+
+
+_initial = _handback()
+_targets = {}
+# An explicit handback-only run does not need conversion proofs or UC PO visibility.
+if CONFIRM_VACUUM or not CONFIRM_EXECUTE:
+    _snapshots = spark.table(manifest_fqn).select(
+        "full_name", "catalog", "schema", "table_name", "state", "state_revision", "operation_id",
+        "conversion_cycle_id", "table_size_bytes")
+    for _row in _snapshots.collect():
+        d = _row.asDict()
+        name = d["full_name"]
+        if d["state"] == audit.STATE_VALIDATED and (not FULL_NAME or name == FULL_NAME):
+            if name in _targets or name not in _initial.tables:
+                raise ValueError("Ambiguous or changed manifest membership")
+            _targets[name] = d
+candidates = sorted(_targets)
+_cleanup_proofs = cycles.read_cycles(spark, MANIFEST_CATALOG, MANIFEST_SCHEMA, candidates) if candidates else {}
+_eligible, skipped = [], []
+for name in candidates:
+    d = _targets[name]
+    proof = _cleanup_proofs.get(name)
+    try:
+        if (d["operation_id"] is not None or not proof
+                or d["conversion_cycle_id"] != proof["conversion_cycle_id"]):
+            raise ValueError("outstanding owner or no proven current conversion")
+        now = _now()
+        if recovery.age_permissions(proof["start_time"], proof["end_time"], now)["cleanup"] is not True:
+            raise ValueError("not provably past the rollback window")
+        decision = _vacuum_check(d, proof)
+    except Exception as err:  # Unavailable evidence never falls back to the manifest PO flag.
+        skipped.append(name)
+        print(f"[SKIP] {name}: {err}")
         continue
-    _sch_key = (d.get("catalog"), d.get("schema"))
-    _frozen = _sch_key in frozen_po_prior_by_schema
-    po_effective = cl.resolve_po_enabled(
-        d.get("po_enabled"), frozen_disable_po=_frozen,
-        prior_po_enabled=frozen_po_prior_by_schema.get(_sch_key),
-    )
-    decision = cl.vacuum_decision(po_effective, force_vacuum_po=FORCE_VACUUM_PO)
-    if decision["vacuum"]:
-        to_vacuum.append((d, age, decision))
-    else:
-        skipped.append((d, decision["code"], decision["reason"]))
+    age = cl.cleanup_age_status(proof["end_time"], now=now)
+    _eligible.append((d, age, decision))
+    if len(_eligible) == MAX_TABLES:
+        break
 
-# Safety cap.
-capped = False
-if len(to_vacuum) > MAX_TABLES:
-    capped = True
-    to_vacuum = to_vacuum[:MAX_TABLES]
-
-print(f"Eligible to VACUUM: {len(to_vacuum)} (cap={MAX_TABLES}{' — CAPPED' if capped else ''})   "
-      f"Skipped: {len(skipped)}")
-from collections import Counter
-for code, n in Counter(reason for _d, reason, _msg in skipped).most_common():
-    print(f"  skip[{code}]: {n}")
+to_vacuum = _eligible if CONFIRM_VACUUM else []
+if not CONFIRM_VACUUM:
+    for d, _, _ in _eligible:
+        print(f"[DRY-RUN] {cl.build_vacuum_command(mf.make_full_name(d['catalog'], d['schema'], d['table_name']))}")
+# Only outstanding installer actions may reserve slots; completed grants otherwise
+# keep consuming the scheduled budget forever. The update rechecks both records.
+_pending_actions = []
+if pv.revoked_handbacks(_initial.ledger.values()):
+    _pending_actions = [r["action_key"] for r in _complete(spark.sql(
+        f"SELECT action_key, count(*) OVER () AS scope_rows FROM {ax.actions_fqn(MANIFEST_CATALOG, MANIFEST_SCHEMA)} "
+        "WHERE source = '07_post_convert_cleanup' AND action_kind = 'RESTORE_OWNERSHIP' "
+        "AND scope = 'SCHEMA' AND full_name IS NULL AND status IN ('OPEN', 'IN_PROGRESS')"))]
+_cleanup_scope = _initial.capped_scope(FULL_NAME, MAX_TABLES, [d["full_name"] for d, _, _ in to_vacuum],
+                                      pending_action_keys=_pending_actions)
+_scoped_handbacks = {k: members for k, members in _initial.reconciliation_candidates(_pending_actions).items()
+                     if members <= _cleanup_scope}
+print(f"Scoped tables: {len(_cleanup_scope)} (cap={MAX_TABLES}); VACUUM attempts: {len(to_vacuum)}")
 
 # COMMAND ----------
 
@@ -220,42 +269,112 @@ for code, n in Counter(reason for _d, reason, _msg in skipped).most_common():
 
 # COMMAND ----------
 
-# STARTED audit for the set we will VACUUM.
+# Claim only the capped, eligible set, using the rows that informed the age
+# and PO decisions. VALIDATED stays unchanged while cleanup holds the owner.
+def _vacuum_target(d):
+    parts = d["catalog"], d["schema"], d["table_name"]
+    if (CONFIRM_VACUUM is not True or d["full_name"] not in _cleanup_scope
+            or d.get("conversion_cycle_id") != _cleanup_proofs.get(d["full_name"], {}).get("conversion_cycle_id")
+            or d["full_name"] != mf.plain_full_name(*parts)):
+        raise lc.ClaimConflict(f"Cleanup target does not match manifest key: {d['full_name']}")
+    return mf.make_full_name(*parts)
+
+
+def _cycle_fields(name):
+    proof = _cleanup_proofs[name]
+    return {key: proof[key] for key in ("conversion_cycle_id", "uc_table_id", "plan_run_id", "wave_id")}
+
+
+_vacuum_targets = {d["full_name"]: _vacuum_target(d) for d, _, _ in to_vacuum}
 if to_vacuum:
+    claim = lc.claim(spark, MANIFEST_CATALOG, MANIFEST_SCHEMA, [d for d, _, _ in to_vacuum],
+                     stage="cleanup", operator=OPERATOR)
     audit.append_audit_rows(spark, MANIFEST_CATALOG, MANIFEST_SCHEMA, [
         audit.build_audit_row(
             full_name=d["full_name"], action=audit.ACTION_CLEANUP, phase=audit.PHASE_STARTED,
             from_state=audit.STATE_VALIDATED, to_state=audit.STATE_VALIDATED, operator=OPERATOR,
-            runtime_version=RAW_VERSION,
-            sql_command=cl.build_vacuum_command(mf.make_full_name(d["catalog"], d["schema"], d["table_name"])),
+            runtime_version=RAW_VERSION, operation_id=claim.operation_id,
+            sql_command=cl.build_vacuum_command(_vacuum_targets[d["full_name"]]),
             detail=f"{decision['code']}: {decision['reason']} | days_elapsed={age['days_elapsed']}",
-            start_time=_now(), created_at=_now(),
+            start_time=_now(), created_at=_now(), **_cycle_fields(d["full_name"]),
         ) for d, age, decision in to_vacuum
     ])
 
 
 def _vacuum_one(item):
     d, _age, decision = item
-    bt = mf.make_full_name(d["catalog"], d["schema"], d["table_name"])
+    bt = _vacuum_target(d)
+    if bt != _vacuum_targets.get(d["full_name"]):
+        raise lc.ClaimConflict("Cleanup target differs from intent")
     start = _now()
+    claim.consume_dispatch(d["full_name"])  # a lost claim is not a VACUUM error
+    proof = _cleanup_proofs[d["full_name"]]
     try:
-        # Defense in depth: re-assert the hard window guard right before mutating.
-        cl.assert_past_window(end_by_table.get(d["full_name"]), now=_now())
+        _vacuum_check(d, proof, claim.operation_id)
+        if recovery.age_permissions(proof["start_time"], proof["end_time"], _now())["cleanup"] is not True:
+            raise ValueError("not provably past the rollback window")
+    except Exception as err:  # No SQL dispatched: audit SKIPPED before releasing the unused owner.
+        return {"row": d, "ok": False, "unused": True, "decision": decision, "message": str(err),
+                "start": start, "end": _now()}
+    claim.verify_targets([d["full_name"]])
+    try:
         cl.execute_vacuum(spark, bt)
-        freed = cl.freed_space_estimate(presize_by_table.get(d["full_name"]), d.get("table_size_bytes"))
+        freed = cl.freed_space_estimate(proof.get("pre_convert_size_bytes"), d.get("table_size_bytes"))
         return {"row": d, "ok": True, "decision": decision, "freed": freed,
                 "start": start, "end": _now()}
-    except Exception as ex:  # noqa: BLE001
-        return {"row": d, "ok": False, "decision": decision, "message": str(ex),
+    except Exception as err:  # noqa: BLE001
+        return {"row": d, "ok": False, "decision": decision, "message": str(err),
                 "start": start, "end": _now()}
 
 
 results = []
+dispatch_error = None
 if to_vacuum:
     with ThreadPoolExecutor(max_workers=PARALLELISM) as pool:
         futures = [pool.submit(_vacuum_one, it) for it in to_vacuum]
         for f in as_completed(futures):
-            results.append(f.result())
+            try:
+                results.append(f.result())
+            except Exception as err:  # persist any completed workers' evidence before refusing
+                dispatch_error = err
+
+final_audit = []
+total_freed = 0
+
+for res in results:
+    d = res["row"]
+    full_name = d["full_name"]
+    bt = _vacuum_targets[full_name]
+    if res["ok"]:
+        freed = res["freed"] or 0
+        total_freed += freed
+        final_audit.append(audit.build_audit_row(
+            full_name=full_name, action=audit.ACTION_CLEANUP, phase=audit.PHASE_SUCCESS,
+            from_state=audit.STATE_VALIDATED, to_state=audit.STATE_CLEANED, operator=OPERATOR,
+            operation_id=claim.operation_id,
+            runtime_version=RAW_VERSION, sql_command=cl.build_vacuum_command(bt),
+            pre_convert_size_bytes=_cleanup_proofs[full_name].get("pre_convert_size_bytes"),
+            **_cycle_fields(full_name),
+            detail=f"{res['decision']['code']} | vacuum_at={res['end'].isoformat()} | "
+                   f"freed_estimate={cl.humanize_bytes(res['freed'])}",
+            start_time=res["start"], end_time=res["end"], created_at=_now(),
+        ))
+    else:
+        final_audit.append(audit.build_audit_row(
+            full_name=full_name, action=audit.ACTION_CLEANUP, operation_id=claim.operation_id,
+            phase=audit.PHASE_SKIPPED if res.get("unused") else audit.PHASE_FAILED,
+            **_cycle_fields(full_name),
+            from_state=audit.STATE_VALIDATED, to_state=audit.STATE_VALIDATED, operator=OPERATOR,
+            runtime_version=RAW_VERSION, sql_command=cl.build_vacuum_command(bt),
+            error_class=None if res.get("unused") else "VACUUM_FAILED", error_message=res["message"],
+            detail=res["decision"]["code"], start_time=res["start"], end_time=res["end"], created_at=_now(),
+        ))
+
+# Report any workers that acted before a sibling was refused exactly here,
+# never on a replay of the outcome cell.
+if dispatch_error:
+    audit.append_audit_rows(spark, MANIFEST_CATALOG, MANIFEST_SCHEMA, final_audit)
+    raise dispatch_error
 
 # COMMAND ----------
 
@@ -264,43 +383,29 @@ if to_vacuum:
 
 # COMMAND ----------
 
-cleaned_states, final_audit = [], []
-total_freed = 0
+if dispatch_error:
+    raise dispatch_error
+if final_audit:
+    if any(row["operation_id"] != claim.operation_id for row in final_audit):
+        raise lc.ClaimConflict("Cleanup outcomes belong to a different operation")
+    claim.consume_effect([row["full_name"] for row in final_audit], ("outcomes",))
+    audit.append_audit_rows(spark, MANIFEST_CATALOG, MANIFEST_SCHEMA, final_audit)
 
-for res in results:
-    d = res["row"]
-    full_name = d["full_name"]
-    bt = mf.make_full_name(d["catalog"], d["schema"], d["table_name"])
-    if res["ok"]:
-        freed = res["freed"] or 0
-        total_freed += freed
-        cleaned_states.append({"full_name": full_name, "state": audit.STATE_CLEANED, "updated_at": _now()})
-        final_audit.append(audit.build_audit_row(
-            full_name=full_name, action=audit.ACTION_CLEANUP, phase=audit.PHASE_SUCCESS,
-            from_state=audit.STATE_VALIDATED, to_state=audit.STATE_CLEANED, operator=OPERATOR,
-            runtime_version=RAW_VERSION, sql_command=cl.build_vacuum_command(bt),
-            pre_convert_size_bytes=presize_by_table.get(full_name),
-            detail=f"{res['decision']['code']} | vacuum_at={res['end'].isoformat()} | "
-                   f"freed_estimate={cl.humanize_bytes(res['freed'])}",
-            start_time=res["start"], end_time=res["end"], created_at=_now(),
-        ))
-    else:
-        # Cleanup failure is NOT terminal: keep VALIDATED so the daily run retries.
-        final_audit.append(audit.build_audit_row(
-            full_name=full_name, action=audit.ACTION_CLEANUP, phase=audit.PHASE_FAILED,
-            from_state=audit.STATE_VALIDATED, to_state=audit.STATE_VALIDATED, operator=OPERATOR,
-            runtime_version=RAW_VERSION, sql_command=cl.build_vacuum_command(bt),
-            error_class="VACUUM_FAILED", error_message=res["message"],
-            detail=res["decision"]["code"], start_time=res["start"], end_time=res["end"], created_at=_now(),
-        ))
-
+# Only a pre-dispatch refusal proves there was no effect. A lost VACUUM
+# acknowledgement must keep its owner even though state remains VALIDATED.
+unused = [{"full_name": row["full_name"]} for row in final_audit if row["phase"] == audit.PHASE_SKIPPED]
+cleaned_states = [{"full_name": row["full_name"], "state": audit.STATE_CLEANED, "updated_at": _now()}
+                  for row in final_audit if row["phase"] == audit.PHASE_SUCCESS]
+if unused:
+    claim.finish(unused, [])
 if cleaned_states:
-    mf.merge_manifest_columns(spark, MANIFEST_CATALOG, MANIFEST_SCHEMA, cleaned_states, ["state", "updated_at"])
-audit.append_audit_rows(spark, MANIFEST_CATALOG, MANIFEST_SCHEMA, final_audit)
+    claim.finish(cleaned_states, ["state", "updated_at"])
 
-cleaned = sum(1 for r in results if r["ok"])
-print(f"CLEANED: {cleaned}   FAILED (kept VALIDATED): {len(results) - cleaned}   "
-      f"Skipped: {len(skipped)}")
+cleaned = len(cleaned_states)
+vacuum_failed = len(results) - cleaned - len(unused)
+skipped_count = len(skipped) + len(unused)
+print(f"CLEANED: {cleaned}   FAILED (inspection required): {vacuum_failed}   "
+      f"Skipped: {skipped_count}")
 print(f"Estimated space reclaimed this run: {cl.humanize_bytes(total_freed)}")
 
 # COMMAND ----------
@@ -334,20 +439,22 @@ display(
 
 # COMMAND ----------
 
-own.ensure_ownership_ledger_table(spark, MANIFEST_CATALOG, MANIFEST_SCHEMA)
-ax.ensure_actions_table(spark, MANIFEST_CATALOG, MANIFEST_SCHEMA)
+# Keep the full ledger for grouping and action closure. A table-scoped call or
+# budget boundary must not make a shared privilege look like a single-table one.
+def _revoke_plan():
+    rights = _handback()
+    _terminal = rights.tables.values()  # complete evidence, including nonterminal and unknown members
+    _granted = [r for r in rights.ledger.values() if r.get("status") == own.LEDGER_GRANTED
+                and not pv.is_installer_ledger_row(r)]
+    plan = own.revoke_plan(_granted, _terminal)
+    plan["revokes"] = [g for g in plan["revokes"] if rights.allows_revoke(g, _cleanup_scope)]
+    return rights, _granted, plan
 
-_terminal = {
-    r["full_name"]
-    for r in spark.table(manifest_fqn).select("full_name", "state")
-    .where(F.col("state").isin(audit.STATE_CLEANED, audit.STATE_ROLLED_BACK)).collect()
-    if cl.revoke_eligible(r["state"])
-}
-_granted = own.read_granted_ledger_rows(spark, MANIFEST_CATALOG, MANIFEST_SCHEMA)
-_rplan = own.revoke_plan(_granted, _terminal)
+
+_rights, _granted, _rplan = _revoke_plan()
 for g in _rplan["held_back"]:
-    waiting = [fn for fn in g["full_names"] if fn not in _terminal]
-    print(f"[HELD] {g['statement']} — still needed by {len(waiting)} table(s), e.g. {waiting[0]}")
+    if any(fn in _cleanup_scope and cl.revoke_eligible(_rights.tables[fn]["state"]) for fn in g["full_names"]):
+        print(f"[HELD] {g['statement']} — insufficient grant or dependency evidence")
 
 revoke_audit, revoked_keys, unverified = [], [], []
 if _rplan["revokes"] and not CONFIRM_EXECUTE:
@@ -364,6 +471,9 @@ elif _rplan["revokes"]:
     for g in _rplan["revokes"]:
         err, gone = None, False
         try:
+            _, _, current_plan = _revoke_plan()
+            if g not in current_plan["revokes"]:
+                raise ValueError("Grant dependencies changed; inspect before revoking")
             spark.sql(g["statement"])
             gone = not own.held_directly(
                 own.read_direct_grants(spark, g["securable_type"], g["securable_name"], g["grantee"]),
@@ -375,14 +485,18 @@ elif _rplan["revokes"]:
                 full_name=fn, action=audit.ACTION_REVOKE_PRIVILEGE,
                 phase=(audit.PHASE_SUCCESS if gone else audit.PHASE_FAILED), operator=OPERATOR,
                 runtime_version=RAW_VERSION, sql_command=g["statement"],
-                detail=f"revoked; verified={gone}", error_message=err,
+                detail=f"revoke verified={gone}", error_message=err,
                 error_class=(None if gone else ("REVOKE_FAILED" if err else "REVOKE_UNVERIFIED")),
                 start_time=_start, end_time=_now(), created_at=_now(),
             ))
         (revoked_keys.extend(g["ledger_keys"]) if gone else unverified.append(g["statement"]))
     audit.append_audit_rows(spark, MANIFEST_CATALOG, MANIFEST_SCHEMA, revoke_audit)
-    own.mark_revoked(spark, MANIFEST_CATALOG, MANIFEST_SCHEMA, revoked_keys, revoked_by=OPERATOR)
+    if revoked_keys:
+        own.mark_revoked(spark, MANIFEST_CATALOG, MANIFEST_SCHEMA, revoked_keys, revoked_by=OPERATOR)
     _close = own.restore_actions_to_close(_granted, revoked_keys)
+    if _close:
+        pending = _handback().pending_lease_actions()
+        _close = [key for key in _close if key not in pending]
     if _close:
         ax.set_action_progress(spark, MANIFEST_CATALOG, MANIFEST_SCHEMA, _close,
                                status=ax.STATUS_DONE, resolution="added convert privileges revoked (verified)",
@@ -402,25 +516,48 @@ print(f"REVOKE: eligible grants={len(_rplan['revokes'])}  held back={len(_rplan[
 # MAGIC `CLEANED` or `ROLLED_BACK`, the row is marked `HANDBACK_READY` and a schema-scoped
 # MAGIC `RESTORE_OWNERSHIP` action opens with the exact `REVOKE` (reopened when an earlier grant
 # MAGIC cycle on the same schema closed it). A person runs it: the installer's
-# MAGIC `action=revoke_convert`, or Hand back in the app. This changes no grant, so it also runs when
-# MAGIC `confirm_execute=false`.
+# MAGIC `action=revoke_convert`, or Hand back in the app. After the installer records the revoke,
+# MAGIC the next in-scope cleanup closes the action. This bookkeeping changes no grant, so it also
+# MAGIC runs when `confirm_execute=false`.
 
 # COMMAND ----------
 
-from migration import provision as pv  # noqa: E402
+def _installer_scope():
+    rights = _handback()
+    # Never hide a conflicting grant or a missing schema by prefiltering the ledger.
+    rows = [r for r in rights.ledger.values() if pv.is_installer_ledger_row(r)]
+    allowed = {r["ledger_key"] for r in rows if rights.allowed(r, _cleanup_scope)}
+    return rows, pv.schema_states(rights.tables.values(), rights.stored_scopes), allowed
 
-_installer_rows = [r.asDict() for r in spark.sql(pv.installer_ledger_sql(MANIFEST_CATALOG, MANIFEST_SCHEMA)).collect()]
-_schema_states = pv.schema_states(
-    [r.asDict() for r in spark.sql(pv.manifest_states_sql(MANIFEST_CATALOG, MANIFEST_SCHEMA)).collect()])
-_ready = pv.handback_ready_keys(_installer_rows, _schema_states)
+
+_installer_rows, _schema_states, _allowed = _installer_scope()
+_ready = [k for k in pv.handback_ready_keys(_installer_rows, _schema_states) if k in _allowed]
 if _ready:
     spark.sql(pv.ledger_status_sql(MANIFEST_CATALOG, MANIFEST_SCHEMA, _ready,
                                    status=pv.LEDGER_STATUS_HANDBACK_READY, now=_now()))
+    _installer_rows, _schema_states, _allowed = _installer_scope()
+_reopenable = set(pv.handback_reopen_keys(_installer_rows, [], _schema_states))
+_verified_ready = {r["ledger_key"]: pv.handback_action_key(r) for r in _installer_rows
+                   if r["ledger_key"] in _allowed and r["status"] == pv.LEDGER_STATUS_HANDBACK_READY
+                   and pv.handback_action_key(r) in _reopenable}
+if not set(_ready) <= _verified_ready.keys():
+    raise RuntimeError("Installer handback changed during publication; inspect the ledger and dependencies")
+if _ready:
     ax.merge_action_rows(spark, MANIFEST_CATALOG, MANIFEST_SCHEMA,
                          pv.handback_action_rows(_installer_rows, _ready, now=_now()))
-_reopen = pv.handback_reopen_keys(_installer_rows, _ready)
+_reopen = sorted(_verified_ready.values())
 if _reopen:
     spark.sql(pv.handback_reopen_sql(MANIFEST_CATALOG, MANIFEST_SCHEMA, _reopen, now=_now()))
+
+# Independent of newly ready grants: a retry after installer hand-back can have
+# an empty plan. Do not let a disappeared sibling shrink a shared grant into scope.
+_reconcile_keys = []
+if _scoped_handbacks:
+    _current = _handback().reconciliation_candidates(_pending_actions)
+    _reconcile_keys = [k for k, members in _scoped_handbacks.items() if _current.get(k) == members]
+    if _reconcile_keys:
+        spark.sql(pv.reconcile_handback_actions_sql(MANIFEST_CATALOG, MANIFEST_SCHEMA, _reconcile_keys,
+                                                   now=_now(), by=OPERATOR))
 for _r in _installer_rows:
     if _r["ledger_key"] in _ready:
         print(f"[HAND BACK] {pv.revoke_sql(_r['privilege'], _r['securable_type'], _r['securable_name'], _r['grantee'])};")
@@ -430,119 +567,56 @@ print(f"HAND BACK: installer MANAGE rows ready={len(_ready)}")
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## Legacy ownership restore — hand back leases taken before convert authority existed
+# MAGIC ## Legacy ownership restore — manual inspection only
 # MAGIC
-# MAGIC Cleanup is the ONLY safe restore point: ownership is held through convert -> validate -> the
-# MAGIC 14-day rollback window (because `UNSET MANAGED` also needs ownership), so we restore only for
-# MAGIC tables that reached `CLEANED` (`cleanup.restore_eligible`). For each real `LEASED`
-# MAGIC (`dry_run=false`) ledger row we restore **exactly** to the captured `prior_owner` — never to a
-# MAGIC guessed owner (SR7). `confirm_execute=false` is a dry-run: it prints the exact `OWNER TO`
-# MAGIC statements and mutates nothing. On execute we verify the live owner before flipping the ledger
-# MAGIC to `RESTORED` and closing the paired `RESTORE_OWNERSHIP` action.
+# MAGIC Legacy leases record the prior and temporary owners but no immutable UC table ID.
+# MAGIC A replacement can have the same name and owner. A later conversion cannot establish
+# MAGIC which object was leased. Leave the lease and restore action open for manual review.
 
 # COMMAND ----------
 
-# CLEANED tables are the only restore-eligible ones (past day 14 → rollback no longer possible).
-_cleaned = {
-    r["full_name"]
-    for r in spark.table(manifest_fqn)
-    .select("full_name", "state")
-    .where(F.col("state") == audit.STATE_CLEANED)
-    .collect()
-    if cl.restore_eligible(r["state"])
-}
-
-# Real LEASED ledger rows still awaiting restore, narrowed to the CLEANED set (legacy leases only:
-# Authorize never changes ownership, so no new LEASED rows are written).
+_rights = _handback()
 _leased = [
     r for r in own.read_leased_ledger_rows(spark, MANIFEST_CATALOG, MANIFEST_SCHEMA)
-    if r.get("full_name") in _cleaned
+    if _rights.allowed(r, _cleanup_scope)
 ]
 
+_manual_reason = "Legacy lease has no immutable UC table ID; verify original object and owner manually"
 restore_audit = []
-restored_keys, done_action_keys, inprogress_action_keys = [], [], []
-
 for lr in _leased:
-    op = own.restore_op_from_ledger(lr)
-    fn = op["full_name"]
-    prior = op.get("prior_owner")
-    stmt = own.set_owner_sql(fn, prior) if prior else "-- prior owner unknown; cannot restore"
-
-    # should_act is False when prior_owner is unknown: leave LEASED + surface, never guess (SR7).
-    if not op["should_act"]:
-        print(f"[MANUAL] {fn}: {op['reason']}")
-        continue
-
-    if not CONFIRM_EXECUTE:
-        print(f"[DRY-RUN] RESTORE {fn} -> {prior}  ->  {stmt}")
-        continue
-
-    _start = _now()
-    try:
-        own.set_table_owner(spark, fn, prior)
-        live = own.read_table_owner(spark, fn)
-        verified = own.owner_verified(live, prior)
+    fn = lr["full_name"]
+    print(f"[MANUAL] {fn}: {_manual_reason}")
+    if CONFIRM_EXECUTE:
         restore_audit.append(audit.build_audit_row(
-            full_name=fn, action=audit.ACTION_RESTORE_OWNERSHIP,
-            phase=(audit.PHASE_SUCCESS if verified else audit.PHASE_FAILED),
+            full_name=fn, action=audit.ACTION_RESTORE_OWNERSHIP, phase=audit.PHASE_SKIPPED,
             from_state=audit.STATE_CLEANED, to_state=audit.STATE_CLEANED, operator=OPERATOR,
-            runtime_version=RAW_VERSION, sql_command=stmt,
-            detail=f"restored owner -> {prior} | verified={verified} | live={live}",
-            error_class=(None if verified else "OWNER_UNVERIFIED"),
-            start_time=_start, end_time=_now(), created_at=_now(),
+            runtime_version=RAW_VERSION, detail=f"MANUAL: {_manual_reason}", created_at=_now(),
         ))
-        if verified:
-            restored_keys.append(op["ledger_key"])
-            if op.get("paired_action_key"):
-                done_action_keys.append(op["paired_action_key"])
-        elif op.get("paired_action_key"):
-            inprogress_action_keys.append(op["paired_action_key"])
-    except Exception as e:  # noqa: BLE001 — persist the failure, keep LEASED, fail loud below
-        restore_audit.append(audit.build_audit_row(
-            full_name=fn, action=audit.ACTION_RESTORE_OWNERSHIP, phase=audit.PHASE_FAILED,
-            from_state=audit.STATE_CLEANED, to_state=audit.STATE_CLEANED, operator=OPERATOR,
-            runtime_version=RAW_VERSION, sql_command=stmt,
-            error_class="RESTORE_FAILED", error_message=str(e),
-            start_time=_start, end_time=_now(), created_at=_now(),
-        ))
-        if op.get("paired_action_key"):
-            inprogress_action_keys.append(op["paired_action_key"])
 
 if restore_audit:
     audit.append_audit_rows(spark, MANIFEST_CATALOG, MANIFEST_SCHEMA, restore_audit)
-if restored_keys:
-    own.mark_restored(spark, MANIFEST_CATALOG, MANIFEST_SCHEMA, restored_keys,
-                      restored_by=OPERATOR, evidence=f"restored by {OPERATOR}")
-if done_action_keys:
-    ax.set_action_progress(spark, MANIFEST_CATALOG, MANIFEST_SCHEMA, done_action_keys,
-                           status=ax.STATUS_DONE, resolution="ownership restored to prior owner",
-                           completed_by=OPERATOR, updated_at=_now())
-if inprogress_action_keys:
-    ax.set_action_progress(spark, MANIFEST_CATALOG, MANIFEST_SCHEMA, inprogress_action_keys,
-                           status=ax.STATUS_IN_PROGRESS,
-                           evidence="restore applied but unverified — re-run 07 to confirm",
-                           updated_at=_now())
+print(f"RESTORE: legacy leases requiring manual review={len(_leased)}  restored=0")
 
-print(f"RESTORE: eligible-leased={len(_leased)}  restored={len(restored_keys)}  "
-      f"unverified={len(inprogress_action_keys)}  confirm_execute={CONFIRM_EXECUTE}")
-
-TM.finish(  # usage telemetry (opt-out: telemetry_enabled=false) — before the fail-loud raise
-    (tm.OUTCOME_FAILED if (CONFIRM_EXECUTE and (unverified or inprogress_action_keys))
-     else tm.OUTCOME_OK if (results or revoked_keys or restored_keys) else tm.OUTCOME_NOOP),
-    mode=tm.MODE_EXECUTE if CONFIRM_EXECUTE else tm.MODE_DRY_RUN,
-    selector="none",
-    counts={"targets": tm.size(to_vacuum), "skipped": tm.size(skipped),
-            "failed": tm.tally(results, "ok").get(False, 0),
-            "restored": tm.size(restored_keys), "verified": tm.size(revoked_keys)},
-    extra={"force_vacuum": bool(FORCE_VACUUM_PO)},
-)
-
-# Fail loud (after persisting all state) if any revoke or legacy restore did not verify.
+# Fail loud after persisting evidence. Never recommend replaying an uncertain VACUUM.
 _problems = []
+if CONFIRM_VACUUM and FULL_NAME and not to_vacuum and _initial.tables[FULL_NAME]["state"] != audit.STATE_CLEANED:
+    _problems.append(f"VACUUM refused for {FULL_NAME}: inspect state, cycle, age and effective PO evidence")
+if unused:
+    _problems.append(f"{len(unused)} cleanup check(s) changed before dispatch; inspect SKIPPED audit rows")
+if vacuum_failed:
+    _problems.append(f"{vacuum_failed} VACUUM outcome(s) uncertain; inspect live state and audit_log "
+                     f"for operation {claim.operation_id} before recovery")
 if CONFIRM_EXECUTE and unverified:
     _problems.append(f"{len(unverified)} revoke(s) failed or did NOT verify (ledger kept GRANTED): {unverified[:5]}")
-if CONFIRM_EXECUTE and inprogress_action_keys:
-    _problems.append(f"{len(inprogress_action_keys)} legacy ownership restore(s) did NOT verify (ledger kept LEASED)")
+
+TM.finish(
+    (tm.OUTCOME_FAILED if _problems else tm.OUTCOME_OK if (results or revoked_keys or _ready or _reconcile_keys)
+     else tm.OUTCOME_NOOP),
+    mode=tm.MODE_EXECUTE if CONFIRM_EXECUTE or CONFIRM_VACUUM else tm.MODE_DRY_RUN,
+    selector="table" if FULL_NAME else "none",
+    counts={"targets": tm.size(to_vacuum), "skipped": skipped_count,
+            "failed": vacuum_failed,
+            "restored": 0, "verified": tm.size(revoked_keys)},
+)
 if _problems:
-    raise RuntimeError("; ".join(_problems) + ". State is persisted; re-run 07_post_convert_cleanup — "
-                       "revoking or restoring again is a no-op.")
+    raise RuntimeError("; ".join(_problems))

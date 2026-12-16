@@ -233,9 +233,23 @@ def test_build_disable_po_sql_exact():
     assert opt.build_disable_po_sql("c.s.t") == "ALTER TABLE c.s.t DISABLE PREDICTIVE OPTIMIZATION;"
 
 
+_PO_ON = dict(source="live", po_enabled=True, po_setting="ENABLE")
+_PO_OFF = dict(source="live", po_enabled=False, po_setting="DISABLE")
+
+
+def _po_reverse(live, prior=_PO_OFF):
+    return {opt.REVERSE_PO: dict(before=prior, after=_PO_ON), "po_live": live}
+
+
 def test_reverse_po_decision_reverts_when_finalized_and_live_on():
-    v, reason = opt.reverse_po_decision({"finalized_po": True, "po_live": True})
-    assert v == opt.REVERT and reason == "revert_to_prior_off"
+    assert opt.reverse_po_decision(_po_reverse(_PO_ON)) == (opt.REVERT, "restore_prior_po")
+
+
+def test_reverse_po_reinstates_inheritance_instead_of_pinning_off():
+    row = dict(_po_reverse(_PO_ON, dict(_PO_OFF, po_setting="INHERIT")), full_name="c.s.t")
+    ops, manual, skipped = opt.plan_reverse_po([row], reconcile=True)
+    assert not manual and not skipped
+    assert ops[0]["statement"] == "ALTER TABLE c.s.t INHERIT PREDICTIVE OPTIMIZATION;"
 
 
 def test_reverse_po_decision_skips_when_not_finalized():
@@ -245,12 +259,11 @@ def test_reverse_po_decision_skips_when_not_finalized():
 
 
 def test_reverse_po_decision_skips_when_already_off():
-    v, reason = opt.reverse_po_decision({"finalized_po": True, "po_live": False})
-    assert v == opt.RV_SKIP and reason == "already_off"
+    assert opt.reverse_po_decision(_po_reverse(_PO_OFF)) == (opt.RV_SKIP, "already_restored")
 
 
 def test_reverse_po_decision_manual_when_live_unknown():
-    v, reason = opt.reverse_po_decision({"finalized_po": True, "po_live": None})
+    v, reason = opt.reverse_po_decision(_po_reverse(None))
     assert v == opt.RV_MANUAL and reason == "po_unknown"
 
 
@@ -262,16 +275,13 @@ def test_po_reversal_verified_only_when_off():
 
 # --- RB-M2: auto-liquid reversal ------------------------------------------- #
 
-def _al_rev_row(**over):
-    base = {
-        "finalized_auto_liquid": True,
-        "cluster_by_auto_live": True,
-        "partition_columns": [],
-        "clustering_columns": [],
-        "cluster_by_auto": None,   # manifest PROFILE-time (pre-migration) value
-    }
-    base.update(over)
-    return base
+_PRE_CLEAN = {"cluster_by_auto": False, "clustering_columns": [], "partition_columns": [], "source": "live"}
+_PRE_KEYS = dict(_PRE_CLEAN, clustering_columns=["region"])
+
+
+def _al_rev_row(pre=_PRE_CLEAN, **live):
+    post = dict(pre, cluster_by_auto=True)
+    return {opt.REVERSE_AUTO_LIQUID: dict(before=pre, after=post), "layout_live": dict(post, **live)}
 
 
 def test_build_disable_auto_liquid_sql_exact():
@@ -284,18 +294,18 @@ def test_reverse_auto_liquid_reverts_clean_finalized_live_on():
 
 
 def test_reverse_auto_liquid_skips_not_finalized():
-    v, reason = opt.reverse_auto_liquid_decision(_al_rev_row(finalized_auto_liquid=False))
+    v, reason = opt.reverse_auto_liquid_decision({"layout_live": _PRE_CLEAN})
     assert v == opt.RV_SKIP and reason == "not_finalized"
 
 
 def test_reverse_auto_liquid_skips_already_off():
-    v, reason = opt.reverse_auto_liquid_decision(_al_rev_row(cluster_by_auto_live=False))
-    assert v == opt.RV_SKIP and reason == "already_off"
+    v, reason = opt.reverse_auto_liquid_decision(_al_rev_row(cluster_by_auto=False))
+    assert v == opt.RV_SKIP and reason == "already_restored"
 
 
 def test_reverse_auto_liquid_manual_when_live_unknown():
-    v, reason = opt.reverse_auto_liquid_decision(_al_rev_row(cluster_by_auto_live=None))
-    assert v == opt.RV_MANUAL and reason == "cba_unknown"
+    v, reason = opt.reverse_auto_liquid_decision(_al_rev_row(cluster_by_auto=None))
+    assert v == opt.RV_MANUAL and reason == "layout_unknown"
 
 
 def test_reverse_auto_liquid_manual_when_layout_unread():
@@ -306,17 +316,11 @@ def test_reverse_auto_liquid_manual_when_layout_unread():
     assert v2 == opt.RV_MANUAL and reason2 == "layout_unknown"
 
 
-def test_reverse_auto_liquid_manual_when_prior_explicit_layout():
+def test_reverse_auto_liquid_manual_when_live_layout_changed():
     v, reason = opt.reverse_auto_liquid_decision(_al_rev_row(clustering_columns=["c1"]))
-    assert v == opt.RV_MANUAL and reason == "prior_explicit_layout"
+    assert v == opt.RV_MANUAL and reason == "layout_drift"
     v2, reason2 = opt.reverse_auto_liquid_decision(_al_rev_row(partition_columns=["p1"]))
-    assert v2 == opt.RV_MANUAL and reason2 == "prior_explicit_layout"
-
-
-def test_reverse_auto_liquid_manual_when_prior_already_auto():
-    # Contradiction (08c would not have enabled an already-auto table) -> surface, never auto-NONE.
-    v, reason = opt.reverse_auto_liquid_decision(_al_rev_row(cluster_by_auto=True))
-    assert v == opt.RV_MANUAL and reason == "prior_auto_conflict"
+    assert v2 == opt.RV_MANUAL and reason2 == "layout_unknown"
 
 
 def test_auto_liquid_reversal_verified_only_when_off():
@@ -328,16 +332,16 @@ def test_auto_liquid_reversal_verified_only_when_off():
 # --- RB-M2: planners + evidence -------------------------------------------- #
 
 def test_plan_reverse_po_gate_off_skips_everything():
-    rows = [{"full_name": "c.s.t", "finalized_po": True, "po_live": True}]
+    rows = [dict(_po_reverse(_PO_ON), full_name="c.s.t")]
     ops, manual, skip = opt.plan_reverse_po(rows, reconcile=False)
     assert ops == [] and manual == [] and len(skip) == 1
 
 
 def test_plan_reverse_po_splits_ops_manual_skip():
     rows = [
-        {"full_name": "c.s.revert", "catalog": "c", "schema": "s", "finalized_po": True, "po_live": True},
-        {"full_name": "c.s.unknown", "catalog": "c", "schema": "s", "finalized_po": True, "po_live": None},
-        {"full_name": "c.s.none", "catalog": "c", "schema": "s", "finalized_po": False, "po_live": True},
+        dict(_po_reverse(_PO_ON), full_name="c.s.revert"),
+        dict(_po_reverse(None), full_name="c.s.unknown"),
+        {"full_name": "c.s.none", "po_live": _PO_ON},
     ]
     ops, manual, skip = opt.plan_reverse_po(rows, reconcile=True)
     assert [o["full_name"] for o in ops] == ["c.s.revert"]
@@ -349,15 +353,9 @@ def test_plan_reverse_po_splits_ops_manual_skip():
 
 def test_plan_reverse_auto_liquid_splits_ops_manual_skip():
     rows = [
-        {"full_name": "c.s.clean", "catalog": "c", "schema": "s", "finalized_auto_liquid": True,
-         "cluster_by_auto_live": True, "partition_columns": [], "clustering_columns": [],
-         "cluster_by_auto": None},
-        {"full_name": "c.s.keys", "catalog": "c", "schema": "s", "finalized_auto_liquid": True,
-         "cluster_by_auto_live": True, "partition_columns": [], "clustering_columns": ["c1"],
-         "cluster_by_auto": None},
-        {"full_name": "c.s.na", "catalog": "c", "schema": "s", "finalized_auto_liquid": False,
-         "cluster_by_auto_live": True, "partition_columns": [], "clustering_columns": [],
-         "cluster_by_auto": None},
+        dict(_al_rev_row(), full_name="c.s.clean"),
+        dict(_al_rev_row(clustering_columns=["c1"]), full_name="c.s.keys"),
+        {"full_name": "c.s.na"},
     ]
     ops, manual, skip = opt.plan_reverse_auto_liquid(rows, reconcile=True)
     assert [o["full_name"] for o in ops] == ["c.s.clean"]
@@ -368,27 +366,16 @@ def test_plan_reverse_auto_liquid_splits_ops_manual_skip():
 
 
 def test_plan_reverse_auto_liquid_gate_off_skips_everything():
-    rows = [{"full_name": "c.s.clean", "finalized_auto_liquid": True, "cluster_by_auto_live": True,
-             "partition_columns": [], "clustering_columns": [], "cluster_by_auto": None}]
+    rows = [dict(_al_rev_row(), full_name="c.s.clean")]
     ops, manual, skip = opt.plan_reverse_auto_liquid(rows, reconcile=False)
     assert ops == [] and manual == [] and len(skip) == 1
 
 
-def test_finalized_full_names_filters_action_and_success():
-    rows = [
-        {"full_name": "c.s.a", "action": "ENABLE_PREDICTIVE_OPTIMIZATION", "phase": "SUCCESS"},
-        {"full_name": "c.s.b", "action": "ENABLE_PREDICTIVE_OPTIMIZATION", "phase": "FAILED"},
-        {"full_name": "c.s.c", "action": "ENABLE_AUTO_LIQUID", "phase": "SUCCESS"},
-        {"full_name": "", "action": "ENABLE_PREDICTIVE_OPTIMIZATION", "phase": "SUCCESS"},
-    ]
-    po = opt.finalized_full_names(rows, action="ENABLE_PREDICTIVE_OPTIMIZATION")
-    al = opt.finalized_full_names(rows, action="ENABLE_AUTO_LIQUID")
-    assert po == {"c.s.a"}      # b failed (not applied), blank ignored
-    assert al == {"c.s.c"}
-
-
-def test_finalized_full_names_empty_input():
-    assert opt.finalized_full_names(None, action="ENABLE_PREDICTIVE_OPTIMIZATION") == set()
+def test_bare_success_and_manifest_layout_are_never_reversal_authority():
+    legacy = dict(full_name="c.s.t", finalized_po=True, po_live=True, finalized_auto_liquid=True,
+                  cluster_by_auto_live=True, partition_columns=[], clustering_columns=[], cluster_by_auto=False)
+    for plan in (opt.plan_reverse_po, opt.plan_reverse_auto_liquid):
+        assert plan([legacy], reconcile=True)[0] == []
 
 
 def _c(fn, stamped=None):
@@ -603,8 +590,13 @@ def test_compensation_statement_restores_the_pre_state():
     assert opt.compensation_statement("c.s.t", None) is None
 
 
+class _SparkRejection(RuntimeError):
+    def getCondition(self):
+        return str(self).split("]", 1)[0].lstrip("[")
+
+
 class _Sql:
-    """A fake spark.sql: records statements; fails those listed in `fail` (message carries the class)."""
+    """Recording SQL edge; reject the listed statements with typed Spark conditions."""
 
     def __init__(self, fail=None):
         self.ran, self.fail = [], dict(fail or {})
@@ -613,11 +605,14 @@ class _Sql:
         self.ran.append(stmt)
         for needle, err in self.fail.items():
             if needle in stmt:
-                raise RuntimeError(err)
+                raise _SparkRejection(err)
 
 
-def _layout(cba, ccs=None):
-    return lambda: {"partition_columns": [], "clustering_columns": ccs or [], "cluster_by_auto": cba}
+def _layouts(*observed):
+    return iter(observed).__next__
+
+
+_HINTED = dict(_PRE_CLEAN, clustering_columns=["event_date", "customer_id"])
 
 
 def _zop():
@@ -628,7 +623,8 @@ def _zop():
 
 def test_execute_runs_the_pair_and_verifies():
     sql = _Sql()
-    res = opt.execute_auto_liquid_op(_zop(), run_sql=sql, read_layout=_layout(True, ["event_date", "customer_id"]))
+    res = opt.execute_auto_liquid_op(_zop(), run_sql=sql, read_layout=_layouts(
+        _PRE_CLEAN, _HINTED, dict(_HINTED, cluster_by_auto=True)))
     assert res["status"] == "CLUSTERED" and res["verified"] is True and res["fallback"] is False
     assert sql.ran == _zop()["statements"] and res["statements_run"] == sql.ran
     assert "clustering_columns=['event_date', 'customer_id']" in res["evidence"]
@@ -636,148 +632,114 @@ def test_execute_runs_the_pair_and_verifies():
 
 def test_execute_falls_back_to_plain_auto_when_the_hints_are_rejected():
     sql = _Sql(fail={"CLUSTER BY (": "[DELTA_CLUSTERING_COLUMN_MISSING_STATS] Liquid clustering requires stats"})
-    res = opt.execute_auto_liquid_op(_zop(), run_sql=sql, read_layout=_layout(True))
+    res = opt.execute_auto_liquid_op(_zop(), run_sql=sql, read_layout=_layouts(
+        _PRE_CLEAN, _PRE_CLEAN, dict(_PRE_CLEAN, cluster_by_auto=True)))
     assert res["status"] == "CLUSTERED" and res["verified"] is True and res["fallback"] is True
     assert res["statements_run"] == ["ALTER TABLE c.s.t CLUSTER BY AUTO;"]
     assert "hints_rejected=DELTA_CLUSTERING_COLUMN_MISSING_STATS" in res["evidence"]
 
 
 def test_execute_undoes_the_keys_when_auto_fails_after_them():
-    sql = _Sql(fail={"CLUSTER BY AUTO": "[SOME_ERROR] auto refused"})
-    res = opt.execute_auto_liquid_op(_zop(), run_sql=sql, read_layout=_layout(False))
-    assert res["status"] == "FAILED" and "SOME_ERROR" in res["error"]
+    sql = _Sql(fail={"CLUSTER BY AUTO": "[PARSE_SYNTAX_ERROR] auto refused"})
+    res = opt.execute_auto_liquid_op(_zop(), run_sql=sql, read_layout=_layouts(
+        _PRE_CLEAN, _HINTED, _HINTED, _PRE_CLEAN))
+    assert res["status"] == "FAILED" and "PARSE_SYNTAX_ERROR" in res["error"]
     assert sql.ran[-1] == "ALTER TABLE c.s.t CLUSTER BY NONE;"
     assert res["compensated"] is True  # re-read: no keys, not auto -> back to the pre-state
 
 
 def test_execute_reports_an_unverified_undo():
-    sql = _Sql(fail={"CLUSTER BY AUTO": "[SOME_ERROR] auto refused", "CLUSTER BY NONE": "[X] none refused"})
-    res = opt.execute_auto_liquid_op(_zop(), run_sql=sql, read_layout=_layout(False, ["event_date", "customer_id"]))
+    sql = _Sql(fail={"CLUSTER BY AUTO": "[PARSE_SYNTAX_ERROR] auto refused", "CLUSTER BY NONE": "[X] none refused"})
+    res = opt.execute_auto_liquid_op(_zop(), run_sql=sql, read_layout=_layouts(
+        _PRE_CLEAN, _HINTED, _HINTED, _HINTED))
     assert res["status"] == "FAILED" and res["compensated"] is False
     assert res["post_layout"]["clustering_columns"] == ["event_date", "customer_id"]  # residue recorded
 
 
 def test_execute_single_statement_failure_is_failed_without_undo():
-    op = opt.plan_enable_auto_liquid([_al(parts=[], clus=[])], policy="enable_eligible")[0][0]
+    row = dict(_al(parts=[], clus=[]), pre_layout=opt.layout_state_json(_PRE_CLEAN, "live"))
+    op = opt.plan_enable_auto_liquid([row], policy="enable_eligible")[0][0]
     sql = _Sql(fail={"CLUSTER BY AUTO": "[PERMISSION_DENIED] no"})
-    res = opt.execute_auto_liquid_op(op, run_sql=sql, read_layout=_layout(False))
+    res = opt.execute_auto_liquid_op(op, run_sql=sql, read_layout=_layouts(_PRE_CLEAN, _PRE_CLEAN))
     assert res["status"] == "FAILED" and res["compensated"] is None and sql.ran == [op["statement"]]
 
 
-# --------------------------------------------------------------------------- #
-# Liquid-clustering step M3: rollback restores what 08c recorded, not the profile-time manifest
-# --------------------------------------------------------------------------- #
-
-import json as _json  # noqa: E402
-
-_PRE_CLEAN = {"cluster_by_auto": False, "clustering_columns": [], "partition_columns": [], "source": "live"}
-_PRE_KEYS = {"cluster_by_auto": False, "clustering_columns": ["region"], "partition_columns": [], "source": "live"}
+def test_failed_pair_never_overwrites_intervening_layout_even_during_undo():
+    sql = _Sql(fail={"CLUSTER BY AUTO": "[PARSE_SYNTAX_ERROR] auto refused"})
+    res = opt.execute_auto_liquid_op(_zop(), run_sql=sql, read_layout=_layouts(
+        _PRE_CLEAN, _HINTED, _PRE_KEYS, _PRE_KEYS))
+    assert res["status"] == "FAILED" and res["compensated"] is False
+    assert sql.ran == _zop()["statements"]
 
 
-def _arow(phase, frm=None, to=None, at="2026-10-16T00:00:00Z", fn="c.s.t"):
-    return {"full_name": fn, "action": "ENABLE_AUTO_LIQUID", "phase": phase, "created_at": at,
-            "from_state": _json.dumps(frm) if frm is not None else None,
-            "to_state": _json.dumps(to) if to is not None else None}
+def test_intervening_layout_stops_second_statement_without_compensation():
+    sql = _Sql()
+    res = opt.execute_auto_liquid_op(_zop(), run_sql=sql, read_layout=_layouts(
+        _PRE_CLEAN, _PRE_KEYS, _PRE_KEYS))
+    assert res["status"] == "FAILED" and sql.ran == _zop()["statements"][:1]
 
 
-def test_rollback_facts_take_the_earliest_recorded_pre_state():
-    rows = [_arow("SUCCESS", _PRE_KEYS, at="2026-10-16T02:00:00Z"),
-            _arow("SUCCESS", _PRE_CLEAN, at="2026-10-16T01:00:00Z"),
-            _arow("SKIPPED", {"cluster_by_auto": True}, at="2026-10-16T00:30:00Z")]  # SKIPPED never counts
-    facts = opt.auto_liquid_rollback_facts(rows)["c.s.t"]
-    assert facts["finalized"] is True and facts["recorded_pre"] == _PRE_CLEAN and facts["residue"] is False
+def test_rejected_hint_fallback_cannot_overwrite_new_keys():
+    sql = _Sql(fail={"CLUSTER BY (": "[DELTA_CLUSTERING_COLUMN_MISSING_STATS] requires stats"})
+    res = opt.execute_auto_liquid_op(_zop(), run_sql=sql, read_layout=_layouts(
+        _PRE_CLEAN, _PRE_KEYS, _PRE_KEYS))
+    assert res["status"] == "FAILED" and sql.ran == _zop()["statements"][:1]
 
 
-def test_rollback_facts_flag_a_failed_pair_that_left_keys_behind():
-    rows = [_arow("FAILED", _PRE_CLEAN, {"cluster_by_auto": False, "clustering_columns": ["a", "b"],
-                                          "partition_columns": [], "source": "live"})]
-    facts = opt.auto_liquid_rollback_facts(rows)["c.s.t"]
-    assert facts["finalized"] is False and facts["residue"] is True
+def test_unacknowledged_hints_or_auto_are_not_retried_or_compensated():
+    for command, count in (("CLUSTER BY (", 1), ("CLUSTER BY AUTO", 2)):
+        sql = _Sql(fail={command: "[DEADLINE_EXCEEDED] acknowledgement lost"})
+        res = opt.execute_auto_liquid_op(_zop(), run_sql=sql, read_layout=_layouts(
+            _PRE_CLEAN, _HINTED, _HINTED, _HINTED))
+        assert res["status"] == "FAILED" and sql.ran == _zop()["statements"][:count]
 
 
-def test_rollback_facts_a_clean_failure_is_not_residue_and_old_rows_have_no_pre():
-    rows = [_arow("FAILED", _PRE_CLEAN, _PRE_CLEAN), _arow("SUCCESS", None)]
-    facts = opt.auto_liquid_rollback_facts(rows)["c.s.t"]
-    assert facts["residue"] is False and facts["recorded_pre"] == _PRE_CLEAN
-    assert opt.auto_liquid_rollback_facts([_arow("SUCCESS", None)])["c.s.t"]["recorded_pre"] is None
-
-
-def _rv(recorded_pre, *, live_cba=True, live_ccs=None, finalized=True, residue=False, **manifest):
-    return {"finalized_auto_liquid": finalized, "residue_auto_liquid": residue,
-            "recorded_pre_layout": recorded_pre, "cluster_by_auto_live": live_cba,
-            "clustering_columns_live": live_ccs if live_ccs is not None else [],
-            "partition_columns": manifest.get("pcs", []), "clustering_columns": manifest.get("ccs", []),
-            "cluster_by_auto": manifest.get("cba")}
-
-
-def test_reverse_from_a_recorded_clean_pre_state_is_cluster_by_none():
-    assert opt.reverse_auto_liquid_decision(_rv(_PRE_CLEAN)) == (opt.REVERT, "revert_to_prior_none")
+def test_manifest_fallback_is_not_a_live_precondition():
+    op = dict(_zop(), pre_layout=opt.layout_state_json(_PRE_CLEAN, "mixed"))
+    sql = _Sql()
+    res = opt.execute_auto_liquid_op(op, run_sql=sql, read_layout=_layouts(_PRE_CLEAN))
+    assert res["status"] == "FAILED" and not sql.ran
 
 
 def test_reverse_restores_recorded_manual_keys():
-    row = dict(_rv(_PRE_KEYS, live_ccs=["region"]), full_name="c.s.t")
+    row = dict(_al_rev_row(_PRE_KEYS), full_name="c.s.t")
     assert opt.reverse_auto_liquid_decision(row) == (opt.REVERT, "restore_prior_keys")
     ops, _, _ = opt.plan_reverse_auto_liquid([row], reconcile=True)
     assert ops[0]["statement"] == "ALTER TABLE c.s.t CLUSTER BY (`region`);"
-    assert ops[0]["expected_keys"] == ["region"]
+    assert ops[0]["expected_keys"] == ("region",)
 
 
 def test_reverse_skips_keys_that_are_already_restored():
-    row = _rv(_PRE_KEYS, live_cba=False, live_ccs=["region"])
+    row = _al_rev_row(_PRE_KEYS, cluster_by_auto=False)
     assert opt.reverse_auto_liquid_decision(row) == (opt.RV_SKIP, "already_restored")
 
 
-def test_reverse_undoes_the_residue_of_a_failed_pair():
-    row = _rv(_PRE_CLEAN, live_cba=False, live_ccs=["a", "b"], finalized=False, residue=True)
-    assert opt.reverse_auto_liquid_decision(row) == (opt.REVERT, "revert_to_prior_none")
-
-
-def test_reverse_recorded_pre_state_conflicts_stay_manual():
-    part = dict(_PRE_CLEAN, partition_columns=["dt"])
-    assert opt.reverse_auto_liquid_decision(_rv(part)) == (opt.RV_MANUAL, "prior_explicit_layout")
-    auto = dict(_PRE_CLEAN, cluster_by_auto=True)
-    assert opt.reverse_auto_liquid_decision(_rv(auto)) == (opt.RV_MANUAL, "prior_auto_conflict")
-
-
-def test_reverse_without_a_recorded_pre_state_keeps_the_manifest_path():
-    # Rows written before M1 carry no from_state: today's fail-closed manifest decisions hold.
-    assert opt.reverse_auto_liquid_decision(_rv(None)) == (opt.REVERT, "revert_to_prior_none")
-    assert opt.reverse_auto_liquid_decision(_rv(None, ccs=["k"])) == (opt.RV_MANUAL, "prior_explicit_layout")
-
-
-def test_reverse_live_unknown_stays_manual():
-    row = dict(_rv(_PRE_CLEAN), cluster_by_auto_live=None, clustering_columns_live=None)
-    assert opt.reverse_auto_liquid_decision(row) == (opt.RV_MANUAL, "cba_unknown")
-
-
 def test_reversal_verified_layout_checks_the_flag_and_the_keys():
-    assert opt.auto_liquid_reversal_verified_layout(
-        {"expected_keys": []}, {"cluster_by_auto": False, "clustering_columns": []}) is True
-    assert opt.auto_liquid_reversal_verified_layout(
-        {"expected_keys": ["region"]}, {"cluster_by_auto": False, "clustering_columns": ["region"]}) is True
-    assert opt.auto_liquid_reversal_verified_layout(
-        {"expected_keys": []}, {"cluster_by_auto": False, "clustering_columns": ["a"]}) is False
-    assert opt.auto_liquid_reversal_verified_layout(
-        {"expected_keys": []}, {"cluster_by_auto": True, "clustering_columns": []}) is False
-    assert opt.auto_liquid_reversal_verified_layout({"expected_keys": []}, None) is False
+    assert opt.auto_liquid_reversal_verified_layout({"expected_keys": []}, _PRE_CLEAN)
+    assert opt.auto_liquid_reversal_verified_layout({"expected_keys": ["region"]}, _PRE_KEYS)
+    for state in (None, _PRE_KEYS, dict(_PRE_CLEAN, cluster_by_auto=True),
+                  dict(_PRE_CLEAN, partition_columns=None), dict(_PRE_CLEAN, clustering_columns=None)):
+        assert not opt.auto_liquid_reversal_verified_layout({"expected_keys": []}, state)
 
 
 def _round_trip(pre, scope_extra, live_after_run):
     """08c (M2) on a table, then the rollback decision on what 08c recorded, then verify."""
     row = dict(_al(parts=pre["partition_columns"], clus=pre["clustering_columns"]), **scope_extra,
-               pre_layout=_json.dumps(pre, sort_keys=True))
+               pre_layout=opt.layout_state_json(pre, "live"))
     op = opt.plan_enable_auto_liquid([row], policy="enable_eligible")[0][0]
-    res = opt.execute_auto_liquid_op(op, run_sql=lambda s: None, read_layout=lambda: live_after_run)
-    audit_row = _arow("SUCCESS", pre, live_after_run)
-    facts = opt.auto_liquid_rollback_facts([audit_row])["c.s.t"]
-    rv = {"full_name": "c.s.t", "finalized_auto_liquid": facts["finalized"],
-          "residue_auto_liquid": facts["residue"], "recorded_pre_layout": facts["recorded_pre"],
-          "cluster_by_auto_live": live_after_run["cluster_by_auto"],
-          "clustering_columns_live": live_after_run["clustering_columns"],
-          "partition_columns": [], "clustering_columns": [], "cluster_by_auto": None}
+    readings = [pre]
+    if op["hints"]:
+        readings.append(dict(pre, clustering_columns=op["hints"]))
+    res = opt.execute_auto_liquid_op(op, run_sql=_Sql(), read_layout=_layouts(*readings, live_after_run))
+    proof = dict(conversion_cycle_id="cycle", uc_table_id="id")
+    intent = dict(proof, full_name="c.s.t", operation_id="optimize:1", phase="STARTED",
+                  action="ENABLE_AUTO_LIQUID", sql_command=op["statement"], from_state=op["pre_layout"])
+    result = dict(intent, phase="SUCCESS", sql_command="\n".join(res["statements_run"]),
+                  to_state=opt.layout_state_json(res["post_layout"], "live", verified=res["verified"]))
+    facts = opt.finalize_facts([intent, result], {"c.s.t": proof})["c.s.t"]
+    rv = dict(facts, full_name="c.s.t", layout_live=live_after_run)
     ops, _, _ = opt.plan_reverse_auto_liquid([rv], reconcile=True)
-    restored = {"cluster_by_auto": False, "clustering_columns": pre["clustering_columns"]}
-    return res, ops, opt.auto_liquid_reversal_verified_layout(ops[0], restored)
+    return res, ops, opt.auto_liquid_reversal_verified_layout(ops[0], pre)
 
 
 def test_round_trip_zorder_hints_then_rollback_returns_to_no_clustering():
@@ -797,23 +759,11 @@ def test_round_trip_manual_keys_switch_then_rollback_restores_the_keys():
 # M2/M3 review fixes
 # --------------------------------------------------------------------------- #
 
-def test_reverse_old_rows_keep_skipping_when_auto_is_already_off():
-    # No recorded pre-state (pre-M1 row): live AUTO off -> today's SKIP, even with live keys someone set.
-    row = _rv(None, live_cba=False, live_ccs=["k"])
-    assert opt.reverse_auto_liquid_decision(row) == (opt.RV_SKIP, "already_off")
-
-
 def test_reverse_unread_live_keys_fail_closed():
-    none_prior = _rv(_PRE_CLEAN, live_cba=False, finalized=False, residue=True)
-    none_prior["clustering_columns_live"] = None
-    assert opt.reverse_auto_liquid_decision(none_prior) == (opt.RV_MANUAL, "layout_unknown")
-    keys_prior = _rv(_PRE_KEYS, live_cba=False)
-    keys_prior["clustering_columns_live"] = None
-    assert opt.reverse_auto_liquid_decision(keys_prior) == (opt.RV_MANUAL, "layout_unknown")
-    # live AUTO on is enough to act even when the keys could not be read
-    on = _rv(_PRE_CLEAN, live_cba=True)
-    on["clustering_columns_live"] = None
-    assert opt.reverse_auto_liquid_decision(on) == (opt.REVERT, "revert_to_prior_none")
+    for prior in (_PRE_CLEAN, _PRE_KEYS):
+        for auto in (False, True):
+            row = _al_rev_row(prior, cluster_by_auto=auto, clustering_columns=None)
+            assert opt.reverse_auto_liquid_decision(row) == (opt.RV_MANUAL, "layout_unknown")
 
 
 def test_manual_keys_with_an_unread_auto_flag_stay_manual():
@@ -821,14 +771,6 @@ def test_manual_keys_with_an_unread_auto_flag_stay_manual():
     assert opt.auto_liquid_eligibility(row) == ("MANUAL", "manual_keys_auto_unknown")
     _, manual, _ = opt.plan_enable_auto_liquid([row], policy="enable_eligible")
     assert manual[0]["statement"] == "ALTER TABLE c.s.t CLUSTER BY AUTO;"
-
-
-def test_rollback_facts_ignore_rows_before_the_latest_convert():
-    rows = [_arow("SUCCESS", _PRE_KEYS, at="2026-10-01T00:00:00Z"),   # an earlier convert cycle
-            _arow("SUCCESS", _PRE_CLEAN, at="2026-10-16T01:00:00Z")]
-    facts = opt.auto_liquid_rollback_facts(rows, since={"c.s.t": "2026-10-10T00:00:00Z"})["c.s.t"]
-    assert facts["recorded_pre"] == _PRE_CLEAN
-    assert opt.auto_liquid_rollback_facts(rows[:1], since={"c.s.t": "2026-10-10T00:00:00Z"}) == {}
 
 
 def test_clustering_hints_accept_the_as_json_timestamp_name():

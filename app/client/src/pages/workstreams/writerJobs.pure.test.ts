@@ -17,6 +17,11 @@ describe('writerClassBadge', () => {
 });
 
 describe('verdictBadge (always advisory)', () => {
+  it('labels the prediction at scan time, not permission to convert', () => {
+    expect(verdictBadge('SAFE_NOW').label).toMatch(/no conflict predicted at scan time/i);
+    expect(verdictBadge('MUST_STOP').label).toMatch(/advisory/i);
+  });
+
   it('maps each verdict to its tone and treats UNKNOWN/null as honest muted', () => {
     expect(verdictBadge('SAFE_NOW')).toMatchObject({ tone: 'success', advisory: true });
     expect(verdictBadge('WARN_WINDOW').tone).toBe('warn');

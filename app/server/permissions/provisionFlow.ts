@@ -58,10 +58,10 @@ import {
   applyIdentityDrift,
   canGrantCatalog,
   canGrantSchema,
+  completeRows,
   estateRowsFrom,
   excludedCatalogs,
   grantPlan,
-  handbackActionKey,
   handbackPlan,
   handbackPlanId,
   heldCovers,
@@ -85,12 +85,11 @@ import {
   verify,
 } from '../../client/src/lib/provision.pure.js';
 import { type JobsEvidence, EVIDENCE_LIVE, deployerHeld, jobsAuditSql, jobsLineHeld, recordedJobsHeld } from './jobsEvidence.pure.js';
-import type { OboSql } from './oboSql.js';
+import { IncompleteSqlResult, type OboSql } from './oboSql.js';
 import {
   LEDGER_BOOLEAN_COLUMNS,
   type AuditRow,
   auditInsertSql,
-  handbackDoneSql,
   installAuditRow,
   installAuditSql,
   installerLedgerSql,
@@ -148,13 +147,18 @@ async function attempt(sql: OboSql, statement: string): Promise<[Rows | null, st
   try {
     return [await sql(statement), null];
   } catch (err) {
+    if (err instanceof IncompleteSqlResult) throw err;
     return [null, err instanceof Error ? err.message.slice(0, 300) : String(err).slice(0, 300)];
   }
 }
 
 const text = (v: unknown): string =>
   typeof v === 'string' ? v : v === null || v === undefined ? '' : typeof v === 'number' || typeof v === 'boolean' || typeof v === 'bigint' ? String(v) : JSON.stringify(v);
-const truthy = (v: unknown): boolean => v === true || (typeof v === 'string' && v.toLowerCase() === 'true');
+function ledgerBoolean(value: unknown): boolean | null {
+  if (typeof value === 'boolean') return value;
+  if (typeof value !== 'string') return null;
+  return value.toLowerCase() === 'true' ? true : value.toLowerCase() === 'false' ? false : null;
+}
 
 export interface Context {
   user: string | null;
@@ -258,25 +262,42 @@ export interface Records {
   errors: string[];
 }
 
+/** The hand-back route already refuses record errors with a conflict response.
+ * Discard the entire partial read, including any previously loaded grants. */
+async function handbackRecords(deps: FlowDeps): Promise<Records> {
+  try {
+    return await readRecords(deps);
+  } catch (err) {
+    if (!(err instanceof IncompleteSqlResult)) throw err;
+    return { scopes: [], ledger: [], audit: [], states: {}, window_ends: {}, errors: [err.message] };
+  }
+}
+
 export async function readRecords(deps: FlowDeps): Promise<Records> {
   const { catalog: c, schema: s } = deps;
   const [scopes, e1] = await attempt(deps.sql, storedScopesSql(c, s));
   const [ledger, e2] = await attempt(deps.sql, installerLedgerSql(c, s));
-  const [states, e3] = await attempt(deps.sql, manifestStatesSql(c, s));
   const [ends] = await attempt(deps.sql, windowEndsSql(c, s));
-  const [audit] = await attempt(deps.sql, installAuditSql(c, s));
+  const [audit, e4] = await attempt(deps.sql, installAuditSql(c, s));
+  const [states, e3] = await attempt(deps.sql, manifestStatesSql(c, s));
+  const errors = [e1, e2, e3, e4].filter((e): e is string => !!e);
+  // Missing tables are expected before setup. A partial successful read is
+  // different: using it could omit a grant or widen the stored scope.
+  if ([scopes, ledger, audit, states].some((rows) => rows !== null && !completeRows(rows))) {
+    throw new IncompleteSqlResult();
+  }
   const coerced = (ledger ?? []).map((r) => {
     const row: Record<string, unknown> = { ...r };
-    for (const col of LEDGER_BOOLEAN_COLUMNS) if (col in row && row[col] !== null) row[col] = truthy(row[col]);
+    for (const col of LEDGER_BOOLEAN_COLUMNS) row[col] = ledgerBoolean(row[col]);
     return row as LedgerRow;
   });
   return {
     scopes: scopes ?? [],
     ledger: coerced,
     audit: audit ?? [],
-    states: schemaStates(states ?? []),
+    states: errors.length ? {} : schemaStates(states ?? [], (scopes ?? []).map((r) => r.scope)),
     window_ends: Object.fromEntries((ends ?? []).map((r) => [text(r.scope), text(r.ends)])),
-    errors: [e1, e2, e3].filter((e): e is string => !!e),
+    errors,
   };
 }
 
@@ -336,7 +357,12 @@ export async function readHeld(deps: FlowDeps, lines: PlanLine[], ctx: Context):
   const showGrants = (stmt: string) => {
     let p = shows.get(stmt);
     if (!p) {
-      p = attempt(deps.sql, stmt).then(([rows]) => rows);
+      p = attempt(deps.sql, stmt).then(([rows]) => {
+        if (rows?.some((r) => !text(r.Principal ?? r.principal).trim() || !text(r.ActionType ?? r.action_type).trim())) {
+          throw new IncompleteSqlResult();
+        }
+        return rows;
+      });
       shows.set(stmt, p);
     }
     return p;
@@ -390,7 +416,7 @@ export async function waveSchemas(deps: FlowDeps, waveId: string, pinned: string
 /** Everything the panel shows before anything changes (`provision_io.prepare` + `replan`). */
 export async function prepare(deps: FlowDeps, opts: ParsedOptions): Promise<Prep> {
   const [probes, context] = await probe(deps);
-  const records = await readRecords(deps);
+  const records = opts.action === ACTION_REVOKE_CONVERT ? await handbackRecords(deps) : await readRecords(deps);
   const drift = identityDrift(context.jobs_identity, recordedIdentities(records.audit), opts.identity);
   const rights = applyIdentityDrift(rightsReport(probes, DOOR_APP), drift);
   const stored = records.scopes.map((r) => text(r.scope)).filter(Boolean);
@@ -538,7 +564,8 @@ export async function applyPlan(deps: FlowDeps, prep: Prep): Promise<ApplyOutcom
   }
   const ledger = results
     .filter((r) => r.set === SET_CHANGE && (r.outcome === 'granted' || r.outcome === 'skipped'))
-    .map((r) => ledgerRow(r, { installer: operator, door: DOOR_APP, pid, now: deps.now(), added: Boolean(r.added), prior_held: Boolean(r.prior_held) }));
+    .map((r) => ledgerRow(r, { installer: operator, door: DOOR_APP, pid, now: deps.now(),
+      added: r.added === true && r.prior_held === false, prior_held: r.prior_held ?? null }));
   if (ledger.length) {
     const [, err] = await attempt(deps.sql, ledgerMergeSql(c, s, ledger));
     if (err) recordErrors.push(err);
@@ -553,8 +580,9 @@ export interface HandbackPlan {
   plan_id: string;
 }
 
-export function handbackFor(prep: Prep, scopes: string[]): HandbackPlan {
-  const plan = handbackPlan(prep.records.ledger, prep.records.states, scopes, prep.records.window_ends);
+export function handbackFor({ records }: Pick<Prep, 'records'>, scopes: string[]): HandbackPlan {
+  const plan = handbackPlan(records.ledger, records.errors.length ? {} : records.states, scopes,
+    records.window_ends, records.audit);
   return { ...plan, plan_id: handbackPlanId(plan.revokes) };
 }
 
@@ -563,8 +591,9 @@ export interface RevokeResult extends RevokeItem {
   error?: string | null;
 }
 
-/** `provision_io.revoke_items`: audit first, REVOKE, then flip the ledger row and close the hand-back action. */
-export async function revokeItems(deps: FlowDeps, items: RevokeItem[], pid: string, operator: string | null): Promise<RevokeResult[]> {
+/** The installer records REVOKED; only 07 projects the ledger onto migration_actions. */
+export async function revokeItems(deps: FlowDeps, items: RevokeItem[], pid: string, operator: string | null,
+  scopes: string[] = []): Promise<RevokeResult[]> {
   const { catalog: c, schema: s } = deps;
   const out: RevokeResult[] = [];
   for (const it of items) {
@@ -579,13 +608,23 @@ export async function revokeItems(deps: FlowDeps, items: RevokeItem[], pid: stri
       out.push({ ...it, outcome: 'not_run', error: `audit row could not be written first (${aerr})` });
       continue;
     }
-    const [, rerr] = await attempt(deps.sql, it.statement);
-    await attempt(deps.sql, auditInsertSql(c, s, [mk(rerr ? 'FAILED' : 'SUCCESS', rerr)]));
+    // Recheck after the audit write, including for the second and later grants of one request.
+    const records = await handbackRecords(deps);
+    const fresh = handbackFor({ records }, scopes).revokes.find((r) =>
+      r.ledger_key === it.ledger_key && r.statement === it.statement);
+    if (!fresh) {
+      const error = 'Grant or scope evidence changed or is incomplete. Review the current plan.';
+      await attempt(deps.sql, auditInsertSql(c, s, [mk('FAILED', error)]));
+      out.push({ ...it, outcome: 'not_run', error });
+      continue;
+    }
+    const [, revokeError] = await attempt(deps.sql, fresh.statement);
+    const [, auditError] = await attempt(deps.sql, auditInsertSql(c, s, [mk(revokeError ? 'FAILED' : 'SUCCESS', revokeError)]));
+    let rerr = revokeError || auditError;
     if (!rerr && it.ledger_key) {
-      await attempt(deps.sql, ledgerStatusSql(c, s, [it.ledger_key], {
+      [, rerr] = await attempt(deps.sql, ledgerStatusSql(c, s, [it.ledger_key], {
         status: LEDGER_STATUS_REVOKED, now: deps.now(), by: operator, from_status: [LEDGER_STATUS_GRANTED, LEDGER_STATUS_HANDBACK_READY],
       }));
-      await attempt(deps.sql, handbackDoneSql(c, s, [handbackActionKey(it)], { now: deps.now(), by: operator }));
     }
     out.push({ ...it, outcome: rerr ? 'failed' : 'revoked', error: rerr });
   }

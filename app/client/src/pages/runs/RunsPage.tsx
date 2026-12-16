@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
+import { Link } from 'react-router';
 import { sql } from '@databricks/appkit-ui/js';
 import {
   Badge,
@@ -11,14 +12,16 @@ import { Loader2, ExternalLink } from 'lucide-react';
 import { useMigrationQuery } from '../../hooks/useMigrationQuery';
 import { DataSurface } from '../../components/DataSurface';
 import { SectionHeader } from '../../components/SectionHeader';
-import { SECTION_COPY } from '../../lib/sectionCopy';
 import { PagedTable, type Column } from '../../components/PagedTable';
 import { useActiveRuns } from '../../context/ActiveRunsProvider';
-import { runningLabel, type RecentRun } from '../../context/activeRuns.pure';
+import { parseRecentRuns, runHistory, runKey, type RecentRun } from '../../context/activeRuns.pure';
 import { useNowEveryMinute } from '../../hooks/useNowEveryMinute';
 import { formatAgo, parseTimestampMs } from '../../lib/relativeTime';
 import { jobRunUrl } from '../../lib/readiness.pure';
 import { useCatalog } from '../../context/CatalogProvider';
+import { count } from '../overview/remainingWork.pure';
+import { RunInspection } from './RunInspection';
+import { RUN_COPY as copy, RUN_SECTIONS } from './runCopy';
 import { auditStateLabel } from './auditState.pure';
 import {
   filterAuditRows,
@@ -134,15 +137,16 @@ export function RunsPage() {
     <div className="flex flex-col gap-6">
       <ActiveRunsPanel />
       <AllJobRunsPanel />
+      <CurrentTableState />
       <StageRunsPanel />
 
       <Card>
-        <SectionHeader copy={SECTION_COPY.runs.history} />
+        <SectionHeader copy={RUN_SECTIONS.history} />
         <CardContent>
           <DataSurface
             result={q}
-            emptyTitle="Nothing has happened yet"
-            emptyDescription="Runs appear here as the profiler, planner, and executors do their work."
+            emptyTitle={copy.auditEmpty}
+            emptyDescription={copy.auditGap}
           >
             {(rows) => <AuditFeed rows={rows} columns={columns} filter={filter} setFilter={setFilter} />}
           </DataSurface>
@@ -248,70 +252,69 @@ function AuditFeed<Row extends { audit_id: string; full_name: string; wave_id: s
   );
 }
 
-/**
- * Active runs — the live panel (control_plane §3.7). Reads the ONE shared active-run state
- * (`ActiveRunsProvider`, polled every 7s), so it agrees with the header pill and every
- * trigger's duplicate guard without polling of its own. Per run: the plain-language stage,
- * lifecycle state, run id, how long it has been running, and the `run_page_url` deep link.
- *
- * Progress is deliberately coarse: the `/api/jobs/active` wire shape carries the lifecycle
- * state (RUNNING/PENDING/TERMINATING), not a table-level count — see delta O1. The panel
- * reports what is real rather than fabricating "128/412".
- */
+/** The estate inventory is never attributed to a specific job or attempt. */
+function CurrentTableState() {
+  const q = useMigrationQuery('estate_discovery', {});
+  const row = !q.loading && !q.error && q.data?.length === 1 ? q.data[0] : null;
+  const tables = count(row?.tables_discovered);
+  const schemas = count(row?.schemas_discovered);
+  return (
+    <Card>
+      <SectionHeader copy={RUN_SECTIONS.current} />
+      <CardContent className="flex flex-col gap-2 text-sm">
+        <p className="font-medium">
+          {tables !== null && schemas !== null && tables >= schemas && (tables === 0 || schemas > 0)
+            ? `${tables} ${tables === 1 ? 'table' : 'tables'} · ${schemas} ${schemas === 1 ? 'schema' : 'schemas'}`
+            : q.loading ? '…' : copy.inventoryUnknown}
+        </p>
+        <p>{copy.checks} {copy.evidence}</p>
+        <p>{copy.restore} {copy.pending}</p>
+        <div className="flex flex-wrap gap-3">
+          <Link className="underline" to="/freeze">{copy.workloads}</Link>
+          <Link className="underline" to="/overview">{copy.remaining}</Link>
+        </div>
+      </CardContent>
+    </Card>
+  );
+}
+
 function ActiveRunsPanel() {
-  const { runs } = useActiveRuns();
+  const { runs, pollStatus, uncertainSubmissions, dismissUncertain } = useActiveRuns();
   const now = useNowEveryMinute();
 
   return (
     <Card>
-      <SectionHeader
-        copy={SECTION_COPY.runs.active}
-        title={
-          <span className="flex items-center gap-2">
-            {SECTION_COPY.runs.active.title}
-            {runs.length > 0 ? (
-              <Badge
-                variant="outline"
-                className="gap-1.5 border-[var(--info-border)] bg-[var(--info-bg)] font-normal text-[var(--info-foreground)]"
-              >
-                <Loader2 className="size-3 animate-spin" aria-hidden />
-                {runs.length} running
-              </Badge>
-            ) : null}
-          </span>
-        }
-      />
-      <CardContent>
-        {runs.length === 0 ? (
-          <p className="text-sm text-muted-foreground">
-            Nothing is running right now. A job you start appears here within a few seconds.
-          </p>
+      <SectionHeader copy={RUN_SECTIONS.active} />
+      <CardContent className="flex flex-col gap-2">
+        {uncertainSubmissions.length > 0 ? (
+          <div className="space-y-2 text-sm">
+            <p role="status"><strong>{copy.uncertain}</strong> · {copy.uncertainHelp} {copy.inspectOnly}</p>
+            <ul className="space-y-2">
+              {uncertainSubmissions.map(({ alias, requestId }) => (
+                <li key={requestId} className="flex flex-wrap items-baseline justify-between gap-2">
+                  <code className="min-w-0 text-xs [overflow-wrap:anywhere]">Job: {alias} · Request ID: {requestId}</code>
+                  <button type="button" className="text-xs underline" aria-label={`Dismiss ${alias} request ${requestId}`}
+                    onClick={() => dismissUncertain(requestId)}>Dismiss</button>
+                </li>
+              ))}
+            </ul>
+          </div>
         ) : (
+          <p className="text-sm text-muted-foreground">
+            <strong>{copy.uncertain}?</strong> {copy.uncertainHelp}
+          </p>
+        )}
+        {pollStatus === 'unavailable' && <p role="status">{copy.stale}</p>}
+        {pollStatus === 'loading' && <p role="status">{copy.checking}</p>}
+        {!runs.length && pollStatus === 'ready' && <p className="text-sm">{copy.empty}</p>}
+        {runs.length > 0 && (
           <ul className="flex flex-col divide-y divide-border">
             {runs.map((r) => (
-              <li key={`${r.alias}-${r.run_id}`} className="flex flex-wrap items-center gap-3 py-2.5">
-                <Loader2 className="size-4 shrink-0 animate-spin text-[var(--info-foreground)]" aria-hidden />
-                <div className="flex min-w-0 flex-1 flex-col">
-                  <span className="text-sm font-medium text-foreground">{runningLabel(r.alias, r.scan_only, r.redirect_optin)}</span>
-                  <span className="font-mono text-[11px] text-muted-foreground">
-                    {r.alias} · run {r.run_id}
-                  </span>
-                </div>
-                {r.state ? <Badge variant="secondary">{r.state}</Badge> : null}
-                <span className="hidden text-xs text-muted-foreground sm:inline">
+              <li key={runKey(r)} className="flex flex-wrap items-start justify-between gap-3 py-2.5">
+                <RunInspection run={r} stale={pollStatus === 'unavailable'} />
+                {!!r.start_time && <span className="text-xs text-muted-foreground">
                   started {formatAgo(r.start_time, now)}
-                </span>
-                {r.run_page_url ? (
-                  <a
-                    href={r.run_page_url}
-                    target="_blank"
-                    rel="noreferrer"
-                    className="inline-flex items-center gap-0.5 text-xs font-medium underline underline-offset-2"
-                  >
-                    view run
-                    <ExternalLink className="size-3" aria-hidden />
-                  </a>
-                ) : null}
+                </span>}
               </li>
             ))}
           </ul>
@@ -328,54 +331,15 @@ const STAGE_LABELS: Record<string, string> = {
   CAMPAIGN: 'Campaign (prep)',
 };
 
-/**
- * Friendly, noun-form labels for the job aliases in the unified history feed (`/api/jobs/history`).
- * Noun form (not the present-tense `RUNNING_LABELS`) reads correctly in a "what ran" column;
- * an unmapped alias falls back to the raw alias.
- */
-const JOB_LABELS: Record<string, string> = {
-  profiler: 'Profiler',
-  source_scan: 'Source scan',
-  wave_planner: 'Wave planner',
-  conductor: 'Next-step refresh',
-  dry_run: 'Dry run',
-  compaction_scan: 'Compaction scan',
-  freeze: 'Freeze',
-  lease_ownership: 'Authorize',
-  convert: 'Convert',
-  validate: 'Validate',
-  unfreeze_verify: 'Unfreeze & verify',
-  rollback: 'Rollback',
-  cleanup: 'Cleanup',
-  reshare: 'Re-share',
-  enable_compat: 'Enable compat',
-  campaign: 'Campaign',
-  bulk_freeze: 'Bulk freeze',
-  bulk_convert: 'Bulk convert',
-  bulk_validate: 'Bulk validate',
-  bulk_unfreeze: 'Bulk unfreeze',
-};
-
-function jobLabel(alias: string): string {
-  return JOB_LABELS[alias] ?? alias;
-}
-
-/**
- * All job runs — a UNIFIED, cross-alias feed (`GET /api/jobs/history`, Jobs-API-backed) of the
- * latest COMPLETED runs across every migration job, newest first. It surfaces the read-only
- * stages (profiler, planner, dry-run, freeze, lease, validate) that the two control-table
- * ledgers intentionally omit — `stage_run_ledger` records only convert/campaign launches and
- * `audit_log` only per-table transitions. Read-only; deep-links each run to Databricks.
- */
+/** History is capped. Retain this tab's parents even while loading or when the read fails. */
 function AllJobRunsPanel() {
-  const [runs, setRuns] = useState<RecentRun[] | null>(null);
-  const [err, setErr] = useState<string | null>(null);
-  const { runs: activeRuns } = useActiveRuns();
+  const [history, setHistory] = useState<{ key: string; rows: RecentRun[] | null } | null>(null);
+  const { refreshToken } = useCatalog();
+  const { runs: activeRuns, tracked } = useActiveRuns();
   const now = useNowEveryMinute();
-
-  // Re-fetch when the set of active runs changes (a run just started/finished), so the feed
-  // stays current without polling of its own — the same completion signal the header pill uses.
-  const activeKey = activeRuns.map((r) => `${r.alias}:${r.run_id}`).join(',');
+  const key = JSON.stringify([refreshToken, activeRuns.map(runKey).sort()]);
+  const loaded = history?.key === key ? history.rows : undefined;
+  const runs = runHistory(tracked, activeRuns, loaded ?? []);
 
   useEffect(() => {
     let cancelled = false;
@@ -384,18 +348,16 @@ function AllJobRunsPanel() {
         const res = await fetch('/api/jobs/history?per_alias=10&limit=100', {
           headers: { accept: 'application/json' },
         });
-        const data = (await res.json()) as { runs?: RecentRun[]; error?: string };
-        if (cancelled) return;
-        if (data.error) setErr(data.error);
-        else setRuns(data.runs ?? []);
-      } catch (e) {
-        if (!cancelled) setErr(e instanceof Error ? e.message : String(e));
+        const rows = res.ok ? parseRecentRuns(await res.json()) : null;
+        if (!cancelled) setHistory({ key, rows });
+      } catch {
+        if (!cancelled) setHistory({ key, rows: null });
       }
     })();
     return () => {
       cancelled = true;
     };
-  }, [activeKey]);
+  }, [key]);
 
   const columns: Column<RecentRun>[] = [
     {
@@ -407,73 +369,42 @@ function AllJobRunsPanel() {
       ),
     },
     {
-      key: 'alias',
-      header: 'Job',
-      render: (r) => <span className="text-sm">{jobLabel(r.alias)}</span>,
-    },
-    {
       key: 'scope',
       header: 'Scope',
       className: 'font-mono text-[11px] text-muted-foreground',
       render: (r) => r.scope || <span className="text-muted-foreground/60">—</span>,
     },
     {
-      key: 'result',
-      header: 'Result',
-      render: (r) => (
-        <span className="flex flex-wrap items-center gap-1.5 text-xs">
-          <Badge variant={r.result_state === 'FAILED' ? 'destructive' : 'secondary'}>
-            {r.result_state ?? 'UNKNOWN'}
-          </Badge>
-          {r.state_message ? (
-            <span className="text-muted-foreground">{r.state_message}</span>
-          ) : null}
-        </span>
-      ),
-    },
-    {
       key: 'run',
       header: 'Run',
-      className: 'whitespace-nowrap',
-      render: (r) =>
-        r.run_page_url ? (
-          <a
-            href={r.run_page_url}
-            target="_blank"
-            rel="noreferrer"
-            className="inline-flex items-center gap-0.5 text-xs font-medium underline underline-offset-2"
-          >
-            view run
-            <ExternalLink className="size-3" aria-hidden />
-          </a>
-        ) : (
-          <span className="text-muted-foreground/60">—</span>
-        ),
+      render: (r) => (
+        <>
+          <RunInspection run={r} />
+          {r.state_message && r.result_state !== 'SUCCESS' && (
+            <span className="text-xs whitespace-normal text-muted-foreground">{r.state_message}</span>
+          )}
+        </>
+      ),
     },
   ];
 
   return (
     <Card>
-      <SectionHeader copy={SECTION_COPY.runs.allJobs} />
+      <SectionHeader copy={RUN_SECTIONS.allJobs} />
       <CardContent>
-        {err ? (
-          <p className="text-sm text-muted-foreground">
-            Couldn&rsquo;t load job history: {err}
-          </p>
-        ) : runs === null ? (
+        {loaded === null && <p className="text-sm" role="status">{copy.historyUnavailable}</p>}
+        {loaded === undefined && (
           <p className="flex items-center gap-2 text-sm text-muted-foreground">
-            <Loader2 className="size-4 animate-spin" aria-hidden /> Loading job history…
+            <Loader2 className="size-4 motion-safe:animate-spin" aria-hidden /> Loading job history…
           </p>
-        ) : runs.length === 0 ? (
-          <p className="text-sm text-muted-foreground">
-            No completed job runs yet. Runs appear here as jobs finish.
-          </p>
-        ) : (
+        )}
+        {loaded && !runs.length && <p className="text-sm text-muted-foreground">{copy.historyEmpty}</p>}
+        {runs.length > 0 && (
           <PagedTable
             rows={runs}
             columns={columns}
             pageSize={15}
-            getRowKey={(r) => `${r.alias}-${r.run_id}`}
+            getRowKey={runKey}
             caption={`${runs.length} job run${runs.length === 1 ? '' : 's'}`}
           />
         )}
@@ -482,13 +413,7 @@ function AllJobRunsPanel() {
   );
 }
 
-/**
- * Campaign & convert runs — the run-level ledger (`stage_run_ledger`), one row per stage job
- * run. Unlike the audit feed below (action-scoped: only per-table state transitions), this
- * records that a campaign/convert LAUNCHED even when it did no work — a `no-op` badge marks an
- * idempotent re-run over an already-converted (or prep-only) scope. Each row deep-links to its
- * Databricks run. Read-only; degrades to an empty state until the first stage run lands.
- */
+/** Historical stage tallies lack task/repair identity. They never certify a parent or a no-op. */
 function StageRunsPanel() {
   const q = useMigrationQuery('stage_run_ledger', { row_limit: sql.int(100) });
   type Row = NonNullable<typeof q.data>[number];
@@ -517,15 +442,11 @@ function StageRunsPanel() {
     },
     {
       key: 'result',
-      header: 'Result',
+      header: copy.stageCounts,
       render: (r) => (
         <span className="flex flex-wrap items-center gap-1.5 text-xs">
-          <Badge variant={r.status === 'FAILED' ? 'destructive' : 'secondary'}>{r.status}</Badge>
-          {r.no_op ? (
-            <Badge variant="outline" className="text-muted-foreground">no-op</Badge>
-          ) : (
-            <span className="text-muted-foreground">{stageOutcomeSummary(r)}</span>
-          )}
+          {r.status === 'FAILED' && <Badge variant="destructive">{copy.failed}</Badge>}
+          <span className="text-muted-foreground">{stageOutcomeSummary(r)}</span>
         </span>
       ),
     },
@@ -554,12 +475,12 @@ function StageRunsPanel() {
 
   return (
     <Card>
-      <SectionHeader copy={SECTION_COPY.runs.stageRuns} />
+      <SectionHeader copy={RUN_SECTIONS.stageRuns} />
       <CardContent>
         <DataSurface
           result={q}
-          emptyTitle="No stage runs recorded yet"
-          emptyDescription="Convert and campaign runs appear here as they execute — even the ones with nothing to do."
+          emptyTitle={copy.stageEmpty}
+          emptyDescription={copy.stageGap}
         >
           {(rows) => (
             <PagedTable
@@ -567,7 +488,7 @@ function StageRunsPanel() {
               columns={columns}
               pageSize={15}
               getRowKey={(r) => r.ledger_id}
-              caption={`${rows.length} stage run${rows.length === 1 ? '' : 's'}`}
+              caption={`${rows.length} stage record${rows.length === 1 ? '' : 's'}`}
             />
           )}
         </DataSurface>
@@ -576,7 +497,7 @@ function StageRunsPanel() {
   );
 }
 
-/** One-line outcome tally for a non-no-op stage run — omits zero counts to stay compact. */
+/** Do not interpret zero, missing or malformed counts as a certified no-op. */
 function stageOutcomeSummary(r: {
   tables_converted: number;
   tables_failed: number;
@@ -584,12 +505,9 @@ function stageOutcomeSummary(r: {
   tables_reconciled: number;
 }): string {
   const parts: string[] = [];
-  if (r.tables_converted > 0) parts.push(`${r.tables_converted} converted`);
-  if (r.tables_failed > 0) parts.push(`${r.tables_failed} failed`);
-  if (r.tables_reconciled > 0) parts.push(`${r.tables_reconciled} reconciled`);
-  if (r.tables_skipped > 0) parts.push(`${r.tables_skipped} skipped`);
-  return parts.length > 0 ? parts.join(' · ') : 'prep only';
+  if (count(r.tables_converted)) parts.push(`${r.tables_converted} converted`);
+  if (count(r.tables_failed)) parts.push(`${r.tables_failed} failed`);
+  if (count(r.tables_reconciled)) parts.push(`${r.tables_reconciled} reconciled`);
+  if (count(r.tables_skipped)) parts.push(`${r.tables_skipped} skipped`);
+  return parts.length > 0 ? parts.join(' · ') : copy.stageUnknown;
 }
-
-/** The maintenance triggers (post-convert cleanup, rollback) moved to Convert (expert) — see
- *  `../convert/postConvertActions.tsx` and design-delta M1. Runs & history stays read-only. */

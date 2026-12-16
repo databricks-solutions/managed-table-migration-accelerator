@@ -88,8 +88,10 @@ from datetime import datetime, timezone
 from pyspark.sql import functions as F
 
 from migration import actions as ax
+from migration import audit
 from migration import authority as authz
 from migration import eligibility as elig
+from migration import lifecycle as lc
 from migration import lineage as lin
 from migration import locations as loc
 from migration import manifest as mf
@@ -142,28 +144,24 @@ def _now():
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## Fail-closed guard: refuse to replan while a conversion is active
+# MAGIC ## Fail-closed guard: snapshot the entire plan scope
 # MAGIC
 # MAGIC Re-planning stamps a fresh `plan_run_id` and fully rewrites `wave_plan`, which
-# MAGIC invalidates the `(plan_run_id, wave_id)` pins `04_convert` depends on. If any table
-# MAGIC is mid-conversion (`state = CONVERTING`), a replan would strand that in-flight wave.
-# MAGIC This guard is the authoritative barrier — the UI confirmation is only a courtesy.
+# MAGIC invalidates the `(plan_run_id, wave_id)` pins `04_convert` depends on. Claim the
+# MAGIC original snapshot before publishing, including non-candidates: even an empty
+# MAGIC plan would strand an in-flight wave. Never take over an interrupted operation.
 
 # COMMAND ----------
 
-_converting = spark.table(manifest_fqn).where(
-    F.col("state") == elig.STATE_CONVERTING
-).select("full_name").collect()
-if _converting:
-    _names = sorted(r["full_name"] for r in _converting)
-    _shown = ", ".join(_names[:25]) + (f", … (+{len(_names) - 25} more)" if len(_names) > 25 else "")
-    raise RuntimeError(
-        f"Refusing to re-plan: {len(_names)} table(s) are in CONVERTING state. "
-        f"Re-planning rewrites wave_plan and invalidates the plan pins that 04_convert "
-        f"is actively using, which would strand the in-flight wave. Let the active "
-        f"conversion finish (or roll it back to DRY_RUN_OK) before replanning. "
-        f"Tables: {_shown}"
-    )
+mf.reconcile_manifest_columns(spark, MANIFEST_CATALOG, MANIFEST_SCHEMA)
+audit.ensure_audit_table(spark, MANIFEST_CATALOG, MANIFEST_SCHEMA)
+OPERATOR = spark.sql("SELECT current_user() AS u").collect()[0]["u"]
+plan_scope = spark.table(manifest_fqn).select(
+    "full_name", "state", "state_revision", "operation_id", "eligibility",
+    "catalog", "schema", "size_band", "table_size_bytes", "est_data_copy_minutes",
+    "est_downtime_minutes", "has_streaming_writer", "needs_compatibility_mode",
+    "has_external_non_databricks_writer", "is_delta_shared", "has_adhoc_writer", "table_owner",
+).collect()
 
 # COMMAND ----------
 
@@ -175,9 +173,7 @@ if _converting:
 # Include EVERY still-ELIGIBLE table regardless of lifecycle state so that re-planning
 # does not drop DRY_RUN_OK / CONVERTING / CONVERTED / VALIDATED / BLOCKED / CLEANED
 # progress from the current plan generation.
-candidates = spark.table(manifest_fqn).where(
-    F.col("eligibility") == elig.ELIGIBLE
-).collect()
+candidates = [r for r in plan_scope if r["eligibility"] == elig.ELIGIBLE]
 cand_names = {r["full_name"] for r in candidates}
 print(f"Wave-plan candidates (eligibility=ELIGIBLE, any state): {len(candidates)}")
 
@@ -336,10 +332,28 @@ wave_rows, comms_rows = lin.build_plan_rows(
     sp_client_id=SP_CLIENT_ID,
 )
 
+plan_claim = lc.claim(spark, MANIFEST_CATALOG, MANIFEST_SCHEMA, plan_scope, stage="plan", operator=OPERATOR)
+# verify() covers only original keys. A newly discovered table could itself
+# be claimed by now, and a global overwrite would invalidate its plan too.
+_new_names = ({r["full_name"] for r in spark.table(manifest_fqn).select("full_name").collect()}
+              - {r["full_name"] for r in plan_scope})
+if _new_names:
+    plan_claim.release()  # no plan output published
+    audit.append_audit_rows(spark, MANIFEST_CATALOG, MANIFEST_SCHEMA, [
+        audit.build_audit_row(full_name=fn, action=audit.ACTION_LIFECYCLE_CLAIM, phase=audit.PHASE_SKIPPED,
+                              operation_id=plan_claim.operation_id, operator=OPERATOR, created_at=_now(),
+                              detail="plan_scope_expanded") for fn in sorted(_new_names)
+    ])
+    raise lc.ClaimConflict("New manifest tables appeared during planning; refresh before replanning")
+if plan_scope:
+    plan_claim.verify()
+
 # Always overwrite (even with zero rows) so a zero-candidate re-plan clears stale
 # current-plan rows. createDataFrame needs an explicit schema for the empty case.
 (spark.createDataFrame(wave_rows, schema=lin.wave_plan_struct_type())
     .write.mode("overwrite").option("overwriteSchema", "true").saveAsTable(wave_plan_fqn))
+if plan_scope:
+    plan_claim.verify()
 (spark.createDataFrame(comms_rows, schema=lin.comms_feed_struct_type())
     .write.mode("overwrite").option("overwriteSchema", "true").saveAsTable(comms_feed_fqn))
 print(f"Wrote {len(wave_rows)} rows (plan_run_id={PLAN_RUN_ID}) to {wave_plan_fqn} and {comms_feed_fqn}")
@@ -347,21 +361,12 @@ print(f"Wrote {len(wave_rows)} rows (plan_run_id={PLAN_RUN_ID}) to {wave_plan_fq
 # (Re)create the progress views over the CURRENT plan — always, including empty plans.
 # Producers first: wave_status reads new table_manifest / wave_action_status columns, and a
 # deploy widens their DDL without reconciling the deployed objects (UNRESOLVED_COLUMN otherwise).
-mf.reconcile_manifest_columns(spark, MANIFEST_CATALOG, MANIFEST_SCHEMA)
 authz.ensure_convert_authority_table(spark, MANIFEST_CATALOG, MANIFEST_SCHEMA)  # wave_status reads it
 ax.ensure_action_views(spark, MANIFEST_CATALOG, MANIFEST_SCHEMA)
 spark.sql(pg.create_migration_progress_view_sql(MANIFEST_CATALOG, MANIFEST_SCHEMA))
 spark.sql(pg.create_wave_status_view_sql(MANIFEST_CATALOG, MANIFEST_SCHEMA))
 print(f"Refreshed views: {pg.migration_progress_view_fqn(MANIFEST_CATALOG, MANIFEST_SCHEMA)}, "
       f"{pg.wave_status_view_fqn(MANIFEST_CATALOG, MANIFEST_SCHEMA)}")
-
-# Populate the manifest's downstream_consumer_count for convenience.
-if scored:
-    mf.merge_manifest_columns(
-        spark, MANIFEST_CATALOG, MANIFEST_SCHEMA,
-        [{"full_name": t["full_name"], "downstream_consumer_count": int(t["downstream_consumer_count"])} for t in scored],
-        ["downstream_consumer_count"],
-    )
 
 # COMMAND ----------
 
@@ -408,6 +413,8 @@ def _export_dir():
 
 export_dir = _export_dir()
 if export_dir:
+    if plan_scope:
+        plan_claim.verify()
     try:
         for name, fqn in (("wave_plan", wave_plan_fqn), ("comms_feed", comms_feed_fqn)):
             path = f"{export_dir}/{name}"
@@ -435,33 +442,26 @@ display(spark.table(comms_feed_fqn).orderBy("wave_order", F.desc("blast_radius")
 
 # MAGIC %md
 # MAGIC ## Parallel-safe batch grouping (derived; rewritten per plan_run_id)
-# MAGIC Pure batching over the plan just written + current compaction/stream signals. Streaming
-# MAGIC is serial (singletons); batches are within-tier so pilot precedes large. Re-verified at
+# MAGIC Batch the plan just written using current maintenance, stream and writer evidence.
+# MAGIC Streaming and unverified waves stay serial; batches are within-tier. Re-verified at
 # MAGIC campaign launch by 11_select_batch (this is the planning-time recommendation).
 
 # COMMAND ----------
 
 from datetime import datetime, timezone
 
-from migration import compaction as cp
 from migration import parallelism as par
-from migration import streaming as st
 
 _wpg_fqn = par.wave_parallel_groups_fqn(MANIFEST_CATALOG, MANIFEST_SCHEMA)
 spark.sql(par.create_wave_parallel_groups_table_sql(MANIFEST_CATALOG, MANIFEST_SCHEMA))
 _plan_wave_rows = [r.asDict() for r in spark.table(wave_plan_fqn).where(
     F.col("plan_run_id") == PLAN_RUN_ID).collect()]
 
-def _rows_or_empty(fqn):
-    try:
-        return [r.asDict() for r in spark.table(fqn).collect()]
-    except Exception:  # noqa: BLE001 — table absent (older control plane) -> no attribution
-        return []
-
-_comp_rows = _rows_or_empty(cp.compaction_sources_fqn(MANIFEST_CATALOG, MANIFEST_SCHEMA))
-_stream_rows = _rows_or_empty(st.streaming_plan_fqn(MANIFEST_CATALOG, MANIFEST_SCHEMA))
-
-_fps = par.wave_fingerprints(_plan_wave_rows, _comp_rows, _stream_rows)
+_fps = par.read_wave_fingerprints(spark, MANIFEST_CATALOG, MANIFEST_SCHEMA, _plan_wave_rows)
+_unverified = sum(f["attribution_unavailable"] for f in _fps)
+if _unverified:
+    print(f"Attribution unavailable for {_unverified} wave(s); kept serial. "
+          "Refresh discovery with the profiler and replan before parallel execution.")
 _edges = par.wave_conflict_edges(_fps)
 _reasons = par.conflict_reasons(_fps, _edges)
 _batches = par.safe_batches(_fps, _edges, max_parallel=int(BULK_MAX_PARALLEL))
@@ -470,10 +470,20 @@ _wpg_rows = par.build_parallel_group_rows(
 
 # Full rewrite for THIS plan generation: delete the plan's prior rows, then append (no stale
 # partial survives — same discipline as wave_plan). overwriteSchema stays off (stable schema).
+if plan_scope:
+    plan_claim.verify()
 spark.sql(f"DELETE FROM {_wpg_fqn} WHERE plan_run_id = '{PLAN_RUN_ID}'")
 if _wpg_rows:
+    plan_claim.verify()
     spark.createDataFrame(_wpg_rows, schema=par.wave_parallel_groups_struct_type()) \
         .write.mode("append").saveAsTable(_wpg_fqn)
+
+# Keep the fence through all plan outputs, including the parallel groups.
+plan_claim.finish(
+    [{"full_name": t["full_name"], "downstream_consumer_count": int(t["downstream_consumer_count"])} for t in scored],
+    ["downstream_consumer_count"],
+)
+plan_claim.release()  # remaining non-candidates
 print(f"wave_parallel_groups: {len(_batches)} batch(es) over {len(_fps)} wave(s) "
       f"(max_parallel={BULK_MAX_PARALLEL}).")
 

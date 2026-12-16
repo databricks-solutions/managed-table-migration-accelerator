@@ -6,13 +6,17 @@ import {
   cn,
 } from '@databricks/appkit-ui/react';
 import { PenLine, Snowflake, TriangleAlert } from 'lucide-react';
+import { Link } from 'react-router';
 import { useMigrationQuery } from '../../hooks/useMigrationQuery';
 import { DataSurface } from '../../components/DataSurface';
 import { SectionHeader } from '../../components/SectionHeader';
 import { DIALOG_COPY, SECTION_COPY, dialogProps } from '../../lib/sectionCopy';
 import { JobTriggerDialog } from '../../components/JobTriggerDialog';
-import { WriterCoveragePanel, type GateRows } from '../../components/WriterCoveragePanel';
-import { distinctScope } from '../../lib/scope';
+import { exactSchemaScope } from '../overview/guidedConvertScope.pure';
+import { useIssueOrigin } from '../../hooks/useIssueOrigin';
+import { issueHref } from '../../lib/issueOrigin.pure';
+import { IssueName, WorkloadInspectionLinks } from './IssueEvidence';
+import { distinctTableCount, evidenceKeys, linkedFirst } from './workstreamActions.pure';
 import {
   isAdhocWriter,
   verdictBadge,
@@ -41,28 +45,24 @@ const VERDICT_TONE: Record<VerdictTone, string> = {
   muted: 'border-border text-muted-foreground',
 };
 
-/**
- * WriterJobsCockpit — the single home for the concurrent-writer-jobs CUJ (Milestone D). Lists
- * every writer-flagged table with its attributed writer jobs (class-badged), the advisory
- * writer-schedule verdict, and — for ad-hoc writers that CANNOT be paused — the honest off-peak
- * advisory. Milestone D is REFLECT-ONLY: everything shown is DERIVED from control tables; the app
- * stores nothing, runs no SQL, pauses no writer, and never runs SET MANAGED. The one action is the
- * gated freeze job (job_03c_freeze, dry-run default) — the deployed job re-verifies every gate.
- *
- * Writer stop-coverage (the WRITER_STOP_COVERAGE gate the convert/freeze jobs write per wave) is
- * surfaced from wave_gate_latest via coverageForWave. Coverage is point-in-time and per-wave, so
- * it is shown as its own honest panel rather than fabricated per table — folding it into the
- * convert gate decision is Task 4.2.
- */
+/** A historical stop check and a schedule prediction are neither live state nor a run receipt. */
 export function WriterJobsCockpit() {
+  const origin = useIssueOrigin();
   const writersQ = useMigrationQuery('writer_sources', {});
   const flaggedQ = useMigrationQuery('table_manifest_flagged', { workstream: 'writer_jobs' });
   const gateQ = useMigrationQuery('wave_gate_latest', {});
-  const gateRows = (gateQ.data ?? []) as GateRows;
+  if (writersQ.loading || gateQ.loading || flaggedQ.loading) {
+    return <p role="status">Checking writer records…</p>;
+  }
+  if (writersQ.error !== null || gateQ.error !== null || flaggedQ.error !== null ||
+      !writersQ.data || !gateQ.data || !flaggedQ.data) {
+    return <WorkloadInspectionLinks message="Cannot verify workload status. Check the original run." />;
+  }
+  const checks = gateQ.data.filter((row) => row.gate_kind === 'WRITER_STOP_COVERAGE');
 
   // Attributed writer jobs, grouped by the table they write (detail table is scoped by full_name).
   const bySource = new Map<string, WriterSourceRow[]>();
-  for (const r of writersQ.data ?? []) {
+  for (const r of writersQ.data) {
     const list = bySource.get(r.full_name) ?? [];
     list.push(r);
     bySource.set(r.full_name, list);
@@ -70,7 +70,25 @@ export function WriterJobsCockpit() {
 
   return (
     <div className="flex flex-col gap-4">
-      <WriterCoveragePanel gateRows={gateRows} />
+      <div className="space-y-2 rounded-lg border p-3 text-sm">
+        <p>Schedules are advisory. A restored schedule does not prove a run started. Check each shared writer and stream in its
+          owning workspace. Keep previously paused schedules paused.</p>
+        <WorkloadInspectionLinks />
+        {checks.length ? (
+          <details>
+            <summary className="cursor-pointer">Past writer stop checks by wave</summary>
+            <ul className="space-y-1 pt-2 text-xs">
+              {checks.map((r) => (
+                <li key={r.evaluation_id}>
+                  Plan <code>{r.plan_run_id || 'unknown'}</code> · Wave <code>{r.wave_id || 'unknown'}</code>
+                  {' · '}{r.source === '04_convert' ? 'Execution' : 'Advisory check'}: {r.verdict || 'Unknown'}
+                  {' · '}{r.evaluated_at || 'Time unknown'}{r.reason ? ` · ${r.reason}` : ''}
+                </li>
+              ))}
+            </ul>
+          </details>
+        ) : <p>No past writer stop checks listed. Verify triggers and active runs before conversion.</p>}
+      </div>
 
       <Card>
         <SectionHeader
@@ -86,14 +104,15 @@ export function WriterJobsCockpit() {
           <DataSurface
             result={flaggedQ}
             skeletonRows={3}
-            emptyTitle="No writer-flagged tables"
-            emptyDescription="No table in scope has a classified writer — or the estate hasn’t been profiled with the writer-schedule pass yet."
+            emptyTitle="No writer signals listed"
+            emptyDescription="The assessment may be incomplete. Check schedules and active writers with the workload owners."
           >
             {(rows) => (
               <div className="flex flex-col gap-4">
                 <WriterFreezeAction rows={rows} />
-                {rows.map((row) => (
-                  <WriterTableCard key={row.full_name} row={row} sources={bySource.get(row.full_name) ?? []} />
+                <p className="text-sm">Distinct tables: {distinctTableCount(rows)}. A shared job can appear under multiple tables.</p>
+                {linkedFirst(rows, origin.table).map((row, i) => (
+                  <WriterTableCard key={JSON.stringify([row.full_name, i])} row={row} sources={bySource.get(row.full_name) ?? []} />
                 ))}
               </div>
             )}
@@ -104,31 +123,27 @@ export function WriterJobsCockpit() {
   );
 }
 
-/**
- * The one action: the gated freeze job (job_03c_freeze) in DRY-RUN by default (confirm_execute
- * false → plan + capture prior state, no API calls). Schema-scoped: 03c takes one target_schema,
- * so a writer set spanning more than one schema disables the trigger (open a single schema to
- * freeze it), mirroring OwnershipEvidenceCard. Reflect-only: this only TRIGGERS the gated job.
- */
+/** 03c previews the entire schema, not just the writer-flagged tables in this list. */
 function WriterFreezeAction({ rows }: { rows: readonly FlaggedRow[] }) {
-  const scope = distinctScope(rows);
-  const targetSchema = scope.catalog && scope.schema ? `${scope.catalog}.${scope.schema}` : '';
+  const origin = useIssueOrigin();
+  const [first] = rows;
+  const scope = first?.catalog && first.schema && exactSchemaScope(`${first.catalog}.${first.schema}`);
+  if (!scope || !rows.every((r) => r.catalog === first.catalog && r.schema === first.schema &&
+      r.table_name && r.full_name === `${scope.label}.${r.table_name}`)) {
+    return <p className="text-sm">Preview requires one identifiable schema. <Link className="underline" to={issueHref('/freeze', origin)}>Inspect workloads</Link></p>;
+  }
   return (
     <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border bg-card p-3">
-      <SectionHeader copy={SECTION_COPY.workstreams.writerFreeze} variant="inline" />
+      <p className="text-sm">Preview only for the whole schema <code>{scope.label}</code>, including streams,
+        maintenance and schema-wide Predictive Optimization. This records a plan without pausing workloads.
+        A separate pause can cancel active runs of writer jobs.</p>
       <JobTriggerDialog
         alias="freeze"
-        {...dialogProps(DIALOG_COPY.writerFreezePlan, { scope: targetSchema || 'this schema' })}
+        {...dialogProps(DIALOG_COPY.writerFreezePlan, { scope: scope.label })}
         icon={<Snowflake className="size-4" aria-hidden />}
         triggerVariant="outline"
         triggerSize="sm"
-        triggerDisabled={!targetSchema}
-        disabledReason={
-          rows.length === 0
-            ? 'No writer-flagged tables to pause.'
-            : 'The flagged tables span more than one schema. Open one schema to pause it.'
-        }
-        params={{ target_schema: targetSchema, confirm_execute: false }}
+        params={{ target_schema: scope.label, confirm_execute: false }}
       />
     </div>
   );
@@ -137,7 +152,9 @@ function WriterFreezeAction({ rows }: { rows: readonly FlaggedRow[] }) {
 /** One writer-flagged table: its schedule verdict, class chips, attributed jobs, and — when it has
  *  an ad-hoc writer — the honest off-peak advisory. */
 function WriterTableCard({ row, sources }: { row: FlaggedRow; sources: WriterSourceRow[] }) {
-  const verdict = verdictBadge(row.writer_schedule_verdict);
+  const verdict = row.writer_schedule_verdict === 'SAFE_NOW'
+    ? { label: 'No conflict predicted at scan time', tone: 'muted' as const }
+    : verdictBadge(row.writer_schedule_verdict);
   // The class set from the manifest CSV drives the table-level chips; the writer_sources rows carry
   // the attributed entities. Split writers into pausable (job) vs ad-hoc for the advisory.
   const classes = (row.writer_classes ?? '')
@@ -155,7 +172,7 @@ function WriterTableCard({ row, sources }: { row: FlaggedRow; sources: WriterSou
     <div className="flex flex-col gap-3 rounded-lg border border-border p-4">
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div className="flex flex-col gap-1">
-          <span className="font-mono text-sm font-semibold text-foreground">{row.full_name}</span>
+          <span className="break-all font-mono text-sm font-semibold text-foreground"><IssueName name={row.full_name} /></span>
           <div className="flex flex-wrap items-center gap-1.5">
             <Badge variant="outline" className={cn('text-[10px]', VERDICT_TONE[verdict.tone])}>
               {verdict.label}
@@ -187,13 +204,13 @@ function WriterTableCard({ row, sources }: { row: FlaggedRow; sources: WriterSou
       {jobSources.length ? (
         <div className="flex flex-col gap-1">
           <span className="text-[10px] font-semibold uppercase tracking-[0.1em] text-muted-foreground">
-            Attributed writer jobs ({jobSources.length})
+            Writer source records ({jobSources.length})
           </span>
           <ul className="flex flex-col gap-1 text-[11px]">
-            {jobSources.map((s) => {
+            {evidenceKeys(jobSources).map(({ key, value: s }) => {
               const b = writerClassBadge(s.writer_class);
               return (
-                <li key={`${s.entity_type}:${s.entity_id}`} className="flex items-center gap-2">
+                <li key={key} className="flex items-center gap-2">
                   <Badge variant="outline" className={cn('text-[9px]', WRITER_CLASS_TONE[b.tone])}>
                     {b.label}
                   </Badge>
@@ -211,7 +228,7 @@ function WriterTableCard({ row, sources }: { row: FlaggedRow; sources: WriterSou
             })}
           </ul>
         </div>
-      ) : null}
+      ) : <p className="text-sm">No job source listed. Check writer identity and activity with the owner.</p>}
 
       {hasAdhoc ? (
         <div className="rounded-md border border-[var(--warning-border)] bg-[var(--warning-bg)] p-3 text-[var(--warning-foreground)]">
@@ -220,10 +237,14 @@ function WriterTableCard({ row, sources }: { row: FlaggedRow; sources: WriterSou
             Ad-hoc writers — can’t be paused
           </div>
           <p className="mt-1.5 text-xs">{ADHOC_ADVISORY}</p>
+          <p className="mt-1.5 text-xs">
+            This advice applies to the failed write only. Do not repeat an interrupted conversion.
+            Inspect the original run.
+          </p>
           {adhocSources.length ? (
             <ul className="mt-2 flex max-h-32 flex-col gap-0.5 overflow-y-auto font-mono text-[11px]">
-              {adhocSources.map((s) => (
-                <li key={`${s.entity_type}:${s.entity_id}`}>
+              {evidenceKeys(adhocSources).map(({ key, value: s }) => (
+                <li key={key}>
                   {writerClassBadge(s.writer_class).label}
                   {s.entity_id ? ` · ${s.entity_id}` : ''}
                 </li>

@@ -11,9 +11,8 @@ dependency on the app or the Genie space.
 
 The profiler enumerates EXTERNAL tables (honoring the optional `catalog_filter` /
 `schema_filter` globs) and MERGEs one row per table into `table_manifest`, keyed by
-`full_name` (`catalog.schema.table`). The merge is insert-or-update on discovery-owned columns
-only and **preserves `state` on match**, so re-running the profiler never resets a table that
-has already advanced through its lifecycle. On insert the row starts at `state='DISCOVERED'`.
+`full_name` (`catalog.schema.table`). Discovery inserts unseen rows at `state='DISCOVERED'`.
+The profiler reassesses existing rows under a separate claim without resetting their state.
 
 ## Discovery-time eligibility (hard signals only)
 
@@ -61,17 +60,62 @@ In brief, the profiler records:
   [External access and buckets](./05-external-access-and-buckets.md)).
 - **Below-floor consumers**: `min_consumer_dbr`, `has_below_floor_consumer`, and rows in
   `consumer_runtime_plan`.
-- **Compaction**: who runs OPTIMIZE, in `compaction_sources` plus
-  `has_recurring_compaction` / `last_compaction_at` (see
+- **Maintenance**: who runs OPTIMIZE or VACUUM, in `compaction_sources` plus
+  `has_recurring_compaction` / `last_compaction_at` / `last_vacuum_at` (see
   [The freeze bracket](./07-freeze-bracket.md)).
 - **Managed location**: resolved into `location_map` for the fail-closed gate
   (see [Conversion and validation](./08-conversion-and-validation.md)).
 - **Access recency**: last read/write timestamps and counts for prioritization.
 
-Every system-table read degrades honestly: a failed read stamps an accurate note (for example
-`history_unavailable`, `attribution_unavailable`, `lineage_unavailable`,
-`resolver_unavailable_grants`) and leaves prior values untouched rather than recording a false
-"clean" signal.
+## Checking discovery before conversion
+
+**After upgrading, re-profile the affected scope with `job_00_profiler`.** Adding columns
+does not certify old data. Check the five `table_manifest` receipts, not just the Jobs
+result, scan dates or number of detail rows:
+
+- `producer_access`: a storage location and successful general and native path-lineage reads.
+- `producer_stream`: history and streaming lineage both succeeded. The `stream:v2`
+  receipt covers each relationship, including role, entity type and workspace.
+- `producer_compaction`: history supplied usable maintenance attribution.
+- `producer_writer`: the `writer:v2` receipt covers each writer's class, entity type,
+  ID and workspace. WRITE lineage was classified using the same set of excluded maintenance
+  jobs as the current compaction scan. If `03b_compaction_scan` changes that set, run `00`
+  again. `03b` does not reread WRITE lineage.
+- `producer_actions`: the queue was regenerated from complete inputs, even if nothing was owed.
+
+An `OK` receipt identifies a completed publication, not an inactive workload. Failed reads
+can leave old detail visible. `NULL`, `MISSING`, `FAILED`, `DISABLED` and `PENDING` are
+not positive evidence. Inspect any [interrupted claim](./08-conversion-and-validation.md#inspect-an-interrupted-operation)
+before running another scan.
+
+Keep the deployment settings `scan_history`, `scan_compaction` and `refresh_actions` enabled
+for the default convert gates. Disabling history invalidates both stream and maintenance
+evidence; disabling compaction also prevents writer certification. Either prevents a complete
+queue refresh. Disabling `refresh_actions` leaves existing actions in place without certifying them.
+
+The profiler retries legacy `history_scanned_at` markers without valid stream and enabled
+compaction receipts. If `max_history_tables` caps a run, repeat with `force_rescan=false`
+to continue. Late lineage can add stream relationships without repeating a proven history
+scan; it cannot turn missing history into proof.
+
+## Which workspace owns a workload?
+
+The workspace that discovered a table may not run its jobs. The profiler keeps
+`system.access.table_lineage.workspace_id` as `actor_workspace_id` on both
+`streaming_plan` and `writer_sources`, plus `entity_type` on `streaming_plan`.
+These are additive, nullable strings. Never fill a missing origin from
+`discovered_in_workspace_id` or match by ID alone. Old receipts, **including
+empty sets**, need a fresh `00` publication. See the [receipt formats](../backend/docs/contracts/control-tables.md#discovery-receipts).
+
+- A job number identifies a job **within one workspace** ([AWS](https://docs.databricks.com/aws/en/admin/system-tables/jobs),
+  [Azure](https://learn.microsoft.com/en-us/azure/databricks/admin/system-tables/jobs)).
+  A foreign writer is not dropped because a local maintenance job has the same
+  number or a local lookup reports it deleted. A known ID with unresolved origin
+  is not a manual no-ID exemption. Stop and coordinate with the owning workspace.
+- Delta history identifies a maintenance job but does not establish its workspace.
+  With positive evidence of just the current workspace, no extra consent is needed.
+  Otherwise a human must verify the maintenance owner from a scoped Jobs preview
+  before execution. See [the freeze decision](./07-freeze-bracket.md#verify-the-workspace-before-freezing).
 
 ## Size and effort estimates
 
@@ -124,9 +168,8 @@ missing `system.lakeflow` / `system.compute` grants. Results land in `last_write
 
 The dashboard's **Coverage & Estate** page buckets tables into staleness bands (`active <30d`,
 `warm 30-90d`, `cold 90-180d`, `stale 180-365d`, `dormant >=365d / none`), computed at query
-time so they stay fresh, and lists migrate-first candidates (most stale first). Dormant or
-never-accessed tables are usually the safest to convert first; frequently read or written tables
-warrant more coordination.
+time so they stay fresh, and lists migrate-first candidates (most stale first). Use this
+ordering for planning only; confirm activity with the owners.
 
 A `NULL` last access is **not** "never": it means no read or write was seen in the lookback
 window, and lineage is a sampled, retention-bounded subset that under-represents path-based and
@@ -137,8 +180,7 @@ logic (`days_since`, `staleness_band`) lives in `src/migration/recency.py`.
 
 ## Writer attribution and the schedule verdict
 
-Two related, **advisory** passes profile who writes each table and whether it is safe to
-convert *now*:
+Writer attribution feeds a required coverage check by default. The schedule verdict is advisory:
 
 - **Writer attribution.** The profiler reads `system.access.table_lineage` WRITE edges for
   **all** entity types (not the JOB-only consumer join), so notebook/user/external writers are
@@ -150,6 +192,14 @@ convert *now*:
   off-peak window" (advisory only; ad-hoc writers are never paused here). The `SCHEDULED_JOB` /
   `EVENT_JOB` classes are what the writer-stop bracket ([The freeze bracket](./07-freeze-bracket.md))
   later pauses.
+  A direct SQL statement can have no associated Databricks entity
+  ([AWS](https://docs.databricks.com/aws/en/admin/system-tables/lineage#entity-metadata-reference),
+  [Azure](https://learn.microsoft.com/azure/databricks/admin/system-tables/lineage#entity-metadata-reference)).
+  With a statement ID, a valid workspace, no entity or run identifiers and present,
+  fully empty entity metadata, the profiler records `SQL_STATEMENT` as an ad-hoc
+  `USER` write. It may come from an automated client. Coordinate that client separately.
+  Another unclassified write still prevents publication, and a scheduled job on the
+  same table still needs its own verified pause. Reprofile after updating the jobs.
 - **Writer-schedule verdict.** The optional schedule pass (`scan_writer_schedule`, default on)
   resolves each table's writer jobs' **real** schedules (best-effort Jobs-API read with lineage
   fallback) and stamps a per-table `writer_schedule_verdict` - `SAFE_NOW` / `WARN_WINDOW` /
@@ -162,9 +212,12 @@ convert *now*:
   Check 14 (INFO/WARN, never FAIL) and a per-wave print in `04_convert`. An unreadable schedule
   is an honest `UNKNOWN`, never a green light.
 
-Both degrade honestly: an empty/failed lineage read stamps `writer_attribution_unavailable` and
-leaves prior values untouched - sampled ~90-day lineage means NULL is never proof of "no
-writers". Pure logic lives in `src/migration/writers.py` and `src/migration/job_schedule.py`.
+A failed read or partial classification preserves earlier writer detail and fails the receipt.
+A successful empty result replaces prior detail and can earn `OK` even though `writer_notes`
+says `writer_attribution_unavailable`: no writer was **observed**. The profiler excludes a
+deleted writer job only after matching its lineage workspace to the workload client and
+receiving typed Jobs API not-found evidence, never message text, denied
+access or a timeout. Pure logic lives in `src/migration/writers.py` and `src/migration/job_schedule.py`.
 
 ## Seeding the action queue
 
@@ -173,8 +226,9 @@ papercut into a tracked row in `migration_actions`. It generates rows with the p
 `actions.actions_from_manifest_row(...)`, dedupes schema-scoped rows, and MERGEs them with
 `actions.merge_action_rows(...)` (which refreshes only generator-owned columns and preserves
 operator/executor-owned ones), then marks cleared signals `OBSOLETE` with
-`actions.mark_obsolete(...)`. Nothing here mutates a table: the profiler is a read-only
-producer of the backlog. See [The freeze bracket](./07-freeze-bracket.md) and
+`actions.mark_obsolete(...)`. Missing inputs cannot retire prior obligations. A shared
+schema action needs complete evidence across the schema; a real freeze still needs its
+restore. The profiler writes control data only. See [The freeze bracket](./07-freeze-bracket.md) and
 [`backend/docs/reference/action-queue.md`](../backend/docs/reference/action-queue.md) for the
 action-queue invariants.
 

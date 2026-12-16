@@ -1,5 +1,4 @@
-# Stage 07 — Post-conversion cleanup (VACUUM after day 14). DAILY schedule.
-# Picks up VALIDATED tables as they age past the 14-day rollback window.
+# Stage 07 — Post-conversion cleanup. Run-now requires one exact table.
 resources:
   jobs:
     job_07_post_convert_cleanup:
@@ -8,24 +7,26 @@ resources:
       tags:
         project: managed-migration
         stage: "07-cleanup"
+        mtm_recovery: cycle-v1
       schedule:
         quartz_cron_expression: "0 0 9 * * ?"   # daily 09:00
         timezone_id: "America/Chicago"
         pause_status: PAUSED                      # operator unpauses deliberately
       # Serverless compute — runtime is managed by serverless (no DBR pin needed).
-      # Run-now params: full_name targets a single VALIDATED table for cleanup on demand;
-      # max_tables is the per-run VACUUM safety cap (default 50, matching the notebook
-      # widget so the daily schedule is unchanged). force_vacuum_po_tables stays
-      # deploy-fixed (never blanket-VACUUM PO-managed tables from a run-now click) and
-      # manifest_catalog/schema stay deploy-fixed so a run-now caller cannot redirect
-      # writes to another control plane.
+      # max_tables is one shared budget for VACUUM and all handback work.
+      # Estate scope needs both deliberate opt-in and an actual scheduled run.
+      # Neither the schedule nor confirm_execute ever authorizes VACUUM.
       parameters:
         - name: full_name
           default: ""
         - name: max_tables
           default: "50"
-        # Revoke the convert privileges Authorize (03d) added, for CLEANED / ROLLED_BACK tables,
-        # and restore any legacy ownership lease (false = dry-run: print the statements only).
+        - name: allow_estate_cleanup
+          default: "false"
+        - name: confirm_vacuum
+          default: "false"
+        # Approve only revocation of Authorize (03d) grants for CLEANED / ROLLED_BACK tables.
+        # Legacy leases lack immutable UC table IDs and always require manual review.
         - name: confirm_execute
           default: "false"
         # Deprecated and ignored (kept so existing run-now callers stay valid).
@@ -51,7 +52,8 @@ resources:
               manifest_schema: ${var.manifest_schema}
               full_name: "{{job.parameters.full_name}}"
               max_tables: "{{job.parameters.max_tables}}"
+              allow_estate_cleanup: "{{job.parameters.allow_estate_cleanup}}"
+              confirm_vacuum: "{{job.parameters.confirm_vacuum}}"
               confirm_execute: "{{job.parameters.confirm_execute}}"
               table_owner_group: "{{job.parameters.table_owner_group}}"
               operator: "{{job.parameters.operator}}"
-              force_vacuum_po_tables: "false"

@@ -75,8 +75,8 @@ describe('selectorDisplay (the focused card names the wave it runs)', () => {
 
 describe('focusDoneCopy (a finished schema never reads as the whole migration)', () => {
   it('speaks for the schema in focus mode only', () => {
-    expect(focusDoneCopy('cat.gold', 'done')?.title).toBe('Schema complete');
-    expect(focusDoneCopy('cat.gold', 'done')?.description).not.toMatch(/all planned tables/i);
+    expect(focusDoneCopy('cat.gold', 'done')).toBeNull();
+    expect(focusDoneCopy('cat.gold', 'done', 'DONE')?.description).not.toMatch(/all planned tables/i);
     expect(focusDoneCopy(null, 'done')).toBeNull();
     expect(focusDoneCopy('cat.gold', 'convert')).toBeNull();
   });
@@ -122,6 +122,7 @@ describe('pickScopedRow', () => {
   it('picks the focused scope or nothing', () => {
     const rows = [row(), row({ scope_key: 'cat.b' })];
     expect(pickScopedRow(rows, 'cat.b')?.scope_key).toBe('cat.b');
+    expect(pickScopedRow([...rows, row({ scope_key: 'cat.b' })], 'cat.b')).toBeNull();
     expect(pickScopedRow(rows, 'cat.zz')).toBeNull();
     expect(pickScopedRow(rows, null)).toBeNull();
   });

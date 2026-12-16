@@ -64,14 +64,14 @@ describe('computeConvertImpact', () => {
 });
 
 describe('convertImpactSentence', () => {
-  it('headlines runnable-of-total and discloses skips', () => {
-    const s = convertImpactSentence('cat.Acme', {
-      willAct: 18,
-      alreadyDone: 0,
-      skipped: { blocked: 4, notReady: 2 },
-    });
-    expect(s.headline).toBe('Convert 18 of 24 ready tables in cat.Acme to managed tables. Reversible for 14 days.');
-    expect(s.disclosure).toBe('4 blocked and 2 not yet dry-run will be skipped; 0 already migrated.');
+  it('describes mixed counts without treating interrupted work as ready or promising rollback', () => {
+    const impact = computeConvertImpact(
+      [wc({ total_tables: 25, dry_run_ok: 16, converting: 2, blocked: 4, validated: 1 })], false,
+    );
+    const s = convertImpactSentence('cat.Acme', impact);
+    expect(s.headline).toMatch(/18 of 25.*cat\.Acme.*inspect.*interrupted/i);
+    expect(s.headline).not.toMatch(/ready tables|reversible for|resume/i);
+    expect(s.disclosure).toMatch(/4 blocked.*2 other.*1 already migrated/i);
   });
 });
 

@@ -2,17 +2,13 @@
 # MAGIC %md
 # MAGIC # 05b — UNFREEZE + VERIFY: restore compaction/streaming/writer jobs after a convert
 # MAGIC
-# MAGIC The post-convert partner of `03c_freeze`. It reads the `FROZEN` `freeze_ledger` rows
-# MAGIC for a selected scope (a wave or a `catalog.schema`) and restores **exactly** what the
-# MAGIC freeze changed — resume the paused compaction job (only if it was unpaused before),
-# MAGIC re-enable Predictive Optimization (only if it was on), restart the stopped stream
-# MAGIC from its checkpoint (pipelines always `full_refresh=False`), and resume the paused
-# MAGIC writer job (only if it was UNPAUSED before). It then VERIFIES each
-# MAGIC restore against platform truth and auto-closes the paired `POST_CONVERT` actions
-# MAGIC (`RESTART_STREAM` / `UNFREEZE_COMPACTION` / `RESTART_WRITER_JOB`), flipping the ledger `FROZEN -> UNFROZEN`.
+# MAGIC Reverse a real freeze, including after an aborted conversion. Recover pending work by
+# MAGIC verification, never by replay. A shared resource restores once for its original obligations.
+# MAGIC Leave redundant maintenance paused only when all dependent tables are converted and
+# MAGIC maintained by PO. Only verified restores close the paired actions and reach `UNFROZEN`.
 # MAGIC
-# MAGIC Safety: `confirm_execute=false` (default) is a **dry-run** (plan only, no API calls,
-# MAGIC nothing flipped). It NEVER deletes data, moves/deletes a checkpoint, full-refreshes a
+# MAGIC Safety: `confirm_execute=false` (default) is a **dry-run** (reads, preview audit and Jobs receipts only).
+# MAGIC It NEVER deletes data, moves/deletes a checkpoint, full-refreshes a
 # MAGIC pipeline, or VACUUMs. Fails loud on any error.
 
 # COMMAND ----------
@@ -25,6 +21,7 @@
 dbutils.widgets.text("manifest_catalog", "main", "Manifest catalog")
 dbutils.widgets.text("job_id", "", "Databricks job id (provenance; set by the job)")
 dbutils.widgets.text("job_run_id", "", "Databricks job run id (provenance; set by the job)")
+dbutils.widgets.text("receipt_stage", "", "Operation receipt stage (set by the job)")
 dbutils.widgets.text("manifest_schema", "migration", "Manifest schema")
 dbutils.widgets.text("operator", "", "Operator (server-injected attribution; blank = current_user)")
 dbutils.widgets.text("plan_run_id", "", "Plan generation id (with wave_id, the precise selector)")
@@ -81,14 +78,14 @@ _bootstrap_src()
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 
-from pyspark.sql import functions as F
-
 from migration import actions as ax
 from migration import audit
 from migration import compaction as cp
 from migration import executor as ex
+from migration import operation_receipts as receipts
+from migration import restore_scope as rs
 from migration import scoping as sc
-from migration import verifier as vf
+from migration import workload_recovery as wr
 import uc_ext2managed  # noqa: F401,E402  product marker (opt-out: telemetry_enabled=false)
 from migration import telemetry as tm  # noqa: E402
 TM = tm.start("05b_unfreeze_verify", dbutils)  # usage telemetry: closed vocabulary only, never raises
@@ -125,12 +122,27 @@ def _q(v: str) -> str:
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## Select FROZEN ledger rows for the scope
+# MAGIC ## Select real freeze and pending obligations for the scope
 
 # COMMAND ----------
 
+try:
+    _execution = receipts.execution(dbutils)
+    _stage = dbutils.widgets.get("receipt_stage") or ""
+    if _execution is None:
+        if _stage:
+            raise ValueError("Missing Jobs identity for receipt stage")
+    elif _stage != "unfreeze" or _execution["task_key"] not in ("unfreeze_verify", "unfreeze_one_wave"):
+        raise ValueError("Unexpected unfreeze task or stage")
+except ValueError as exc:
+    TM.finish(tm.OUTCOME_FAILED)
+    raise RuntimeError(f"Invalid unfreeze Jobs identity: {exc}") from exc
+
+_member_names = []
+if bool(PLAN_RUN_ID) != bool(WAVE_ID):
+    raise ValueError("Provide both plan_run_id and wave_id; refusing a partial wave selector.")
 if PLAN_RUN_ID and WAVE_ID:
-    # Scope the FROZEN-ledger restore by wave MEMBERSHIP, not by the ledger's plan/wave.
+    # Scope by wave MEMBERSHIP, not by the ledger's plan/wave.
     # The freeze bracket keys ledger rows by op_kind|scope_ref|target (a schema-scoped PO
     # freeze is shared across every wave in the schema), so restoring by member identity
     # (full_name for stops, catalog/schema for PO) is the correct, plan/wave-independent scope.
@@ -147,40 +159,10 @@ elif TARGET_SCHEMA:
 else:
     raise ValueError("Provide plan_run_id + wave_id (precise) or target_schema — no implicit unfreeze-all.")
 
-frozen_rows = ex.read_frozen_ledger_rows(
-    spark, MANIFEST_CATALOG, MANIFEST_SCHEMA, where_predicate=PRED
-)
-
-# Reconcile PO with the ledger: a schema whose PO we disabled for the window and will re-enable
-# (prior ON) is PO-on for the retire decision even if the live read still shows the transient off.
-_schema_po_prior_on = {
-    (lr.get("catalog"), lr.get("schema")): bool(lr.get("prior_po_enabled"))
-    for lr in frozen_rows
-    if (lr.get("op_kind") or "").upper() == ex.OP_DISABLE_PO and lr.get("prior_po_enabled") is True
-}
-
-
-def _effective_po_for(lr: dict):
-    """Effective PO for an OP_PAUSE_JOB row's converted table (None for other op kinds)."""
-    if (lr.get("op_kind") or "").upper() != ex.OP_PAUSE_JOB:
-        return None
-    prior_on = _schema_po_prior_on.get((lr.get("catalog"), lr.get("schema")), False)
-    live = ex.read_po_enabled_for_table(spark, lr.get("full_name")) if lr.get("full_name") else None
-    return ex.effective_po_after_convert(live, schema_disable_po_prior_on=prior_on)
-
-
-print(f"Scope {scope_desc}: {len(frozen_rows)} FROZEN ledger row(s) to restore. "
+_control = spark, MANIFEST_CATALOG, MANIFEST_SCHEMA
+_selected = rs.obligations(*_control, PRED)
+print(f"Scope {scope_desc}: {len(_selected)} selected obligation(s). "
       f"confirm_execute={CONFIRM_EXECUTE} operator={OPERATOR}")
-if not CONFIRM_EXECUTE:
-    print("\n-- DRY-RUN restore plan (no API calls) --")
-    for lr in frozen_rows:
-        ro = ex.restore_op_from_ledger(lr, policy=POLICY, effective_po_enabled=_effective_po_for(lr))
-        act = "act" if ro["should_act"] else ("retire" if ro.get("retire_job") else "skip")
-        stmt = ex.statement_text(ex.restore_statement(ro))
-        stmt_txt = f"  ->  {stmt}" if (stmt and ro["should_act"]) else ""
-        print(f" [DRY-RUN] {ro['restore_kind']} ({act}) on "
-              f"{lr.get('full_name') or lr.get('catalog') + '.' + lr.get('schema')} :: "
-              f"{ro['reason']}{stmt_txt}")
 
 # COMMAND ----------
 
@@ -189,141 +171,193 @@ if not CONFIRM_EXECUTE:
 
 # COMMAND ----------
 
-W = ex.workspace_client()
+def _unresolved(rows, exc, *, refused=False):
+    """A refusal is not a completed restore. Preserve the original claim and evidence."""
+    message = f"{type(exc).__name__}: {exc}"
+    audit.append_audit_rows(*_control, [
+        audit.build_audit_row(
+            full_name=r["full_name"] or f"{r['catalog']}.{r['schema']}",
+            action=(audit.ACTION_RESTART_STREAM if r["op_kind"] in (ex.OP_STOP_STREAM_JOB, ex.OP_STOP_PIPELINE)
+                    else audit.ACTION_UNFREEZE),
+            phase=audit.PHASE_FAILED if CONFIRM_EXECUTE else audit.PHASE_SKIPPED,
+            operator=OPERATOR, plan_run_id=r["plan_run_id"], wave_id=r["wave_id"],
+            detail=f"Inspect restore obligation {r['ledger_key']} ({r['status']})",
+            error_message=message, created_at=_now(), end_time=_now())
+        for r in rows
+    ])
+    return [dict(status="FAILED", verified=False, ledger_row=r, restore=None, error=message,
+                 refused=refused) for r in rows]
 
 
-def _po_enabled_for_schema(catalog: str, schema: str):
+def _unfreeze_group(group):
+    entered_worker = False
     try:
-        rows = spark.sql(f"DESCRIBE SCHEMA EXTENDED {catalog}.{schema}").collect()
-    except Exception:  # noqa: BLE001
-        return None
-    return ex.po_enabled_from_describe([r.asDict() for r in rows])
+        snapshot = rs.table_snapshot(*_control, group, members=_member_names)
+        proofs = rs.forward_proofs(*_control, W, group, snapshot)
+        retire = None
+
+        def effective_po(_row):
+            nonlocal retire
+            if retire is None:
+                retire = (all(state in ax.MIGRATED_STATES for state, _ in snapshot.values())
+                          and all(ex.read_effective_po_for_table(W, n) is True for n in snapshot)
+                          and rs.retirement_isolated(*_control, group, _workspace_id))
+            return retire
+
+        def check_tables(selected):
+            if rs.table_snapshot(*_control, selected, members=_member_names) != snapshot:
+                raise RuntimeError("Dependent table changed after restore intent")
+            if rs.forward_proofs(*_control, W, selected, snapshot) != proofs:
+                raise RuntimeError("Conversion changed after restore intent")
+
+        verify_pending = None
+
+        def guard(selected):
+            nonlocal verify_pending
+            check_tables(selected)
+            verify_pending = rs.pending_guard(worker, selected)
+
+        def before_write():
+            if verify_pending is None:
+                raise RuntimeError("Missing restore intent")
+            verify_pending()
+            check_tables(group)
+
+        def before_complete(selected):
+            if retire and (not rs.retirement_isolated(*_control, selected, _workspace_id)
+                           or not all(ex.read_effective_po_for_table(W, n) is True for n in snapshot)):
+                raise RuntimeError("Maintenance duties or effective PO changed after retirement intent")
+            if verify_pending is None:
+                # Verification-only reentry never invokes before_effect.
+                worker._check_selection(worker.store.read(selected[0]["resource_key"]), selected)
+            else:
+                verify_pending()
+            check_tables(selected)
+
+        if CONFIRM_EXECUTE and group[0]["op_kind"] != ex.OP_DISABLE_PO and getattr(W, "api_client", None) is None:
+            raise RuntimeError("Cannot guard workload writes without the SDK transport")
+        worker = wr.Workloads(rs.RollbackSpark(spark, before_write), rs.RollbackWorkspace(W, before_write),
+                              MANIFEST_CATALOG, MANIFEST_SCHEMA,
+                              workspace_id=_workspace_id, operator=OPERATOR, job_run_id=_job_run_id)
+        entered_worker = True
+        outcomes = worker.restore(group, policy=POLICY, effective_po=effective_po,
+                                  execute=CONFIRM_EXECUTE, proofs=proofs,
+                                  before_effect=guard, before_complete=before_complete)
+        if sorted(r["ledger_row"]["ledger_key"] for r in outcomes) != sorted(r["ledger_key"] for r in group):
+            raise RuntimeError("Restore worker did not return the exact selected obligations")
+        return outcomes
+    except Exception as exc:  # ambiguous ownership or control-plane interruption
+        return _unresolved(group, exc, refused=not entered_worker)
 
 
-def _unfreeze_one(lr: dict) -> dict:
-    """Runs in a worker thread. Restore per the ledger's recorded prior state, then verify."""
-    ro = ex.restore_op_from_ledger(lr, policy=POLICY, effective_po_enabled=_effective_po_for(lr))
-    res = {"ledger_row": lr, "restore": ro, "error": None, "verified": False,
-           "acted": False, "evidence": None, "latest_run_id": None}
+_groups = []
+_selection_error = None
+if _execution or _selected:
     try:
-        if not CONFIRM_EXECUTE:
-            # Trust contract: surface the EXACT restore statement we WOULD run (no API call).
-            res["status"] = "DRY_RUN"
-            if ro["should_act"]:
-                res["evidence"] = ex.statement_text(ex.restore_statement(ro))
-            return res
+        W = ex.workspace_client()
+        _workspace_id = W.get_workspace_id()
+        if _execution and _execution["workspace_id"] != str(_workspace_id):
+            raise RuntimeError("Receipt workspace differs from the workload workspace")
+    except Exception as exc:
+        TM.finish(tm.OUTCOME_FAILED)
+        raise RuntimeError("Cannot confirm unfreeze workspace identity; inspect this run.") from exc
 
-        if not ro["should_act"]:
-            # Nothing to restore (job was already paused / PO was off). Obligation satisfied.
-            res["verified"] = True
-            res["evidence"] = ro["reason"]
-            res["status"] = "RESTORED"
-            return res
+if _selected:
+    try:
+        _job_run_id = _execution["job_run_id"] if _execution else None
+        rs.check_identity(_workspace_id, _execution["job_id"] if _execution else None,
+                          _job_run_id, execute=CONFIRM_EXECUTE)
+        _groups = rs.groups(*_control, _selected, _workspace_id, exact=False)
+    except Exception as exc:
+        _selection_error = exc
 
-        rk = ro["restore_kind"]
-        if rk == ex.RESTORE_RESUME_JOB:
-            ex.set_job_pause_status(W, lr["target_id"], False)
-            res["verified"] = vf.resume_verified(
-                ex.OP_PAUSE_JOB, {"pause_status": ex.read_job_pause_status(W, lr["target_id"])})
-        elif rk == ex.RESTORE_RESUME_WRITER_JOB:
-            ex.set_writer_job_paused(W, lr["target_id"], False)
-            res["verified"] = vf.resume_verified(
-                ex.OP_PAUSE_WRITER_JOB,
-                {"pause_status": ex.read_writer_job_pause_state(W, lr["target_id"])})
-        elif rk == ex.RESTORE_ENABLE_PO:
-            ex.enable_po(spark, lr["catalog"], lr["schema"])
-            res["verified"] = vf.resume_verified(
-                ex.OP_DISABLE_PO, {"po_enabled": _po_enabled_for_schema(lr["catalog"], lr["schema"])})
-        elif rk == ex.RESTORE_START_STREAM_JOB:
-            # Resume the schedule we paused during freeze (exact-restore: only when we paused it),
-            # THEN restart the stream from its checkpoint. Verify BOTH landed.
-            sched_ok = True
-            if ro.get("resume_schedule"):
-                ex.set_job_pause_status(W, lr["target_id"], False)
-                ps = ex.read_job_pause_status(W, lr["target_id"])
-                sched_ok = ps is None or str(ps).upper() == ex.PAUSE_UNPAUSED
-            rid = ex.start_job(W, lr["target_id"])
-            res["latest_run_id"] = str(rid)
-            res["verified"] = (
-                vf.restart_verified(lr.get("prior_run_id"), rid, None, None) and sched_ok)
-        elif rk == ex.RESTORE_START_PIPELINE:
-            uid = ex.start_pipeline(W, lr["target_id"], full_refresh=False)
-            res["latest_run_id"] = str(uid)
-            res["verified"] = True  # a fresh incremental update started
-        res["acted"] = True
-        res["evidence"] = f"{rk} run={res['latest_run_id']}"
-        res["status"] = "RESTORED"
-    except Exception as e:  # noqa: BLE001
-        res["error"] = str(e)[:800]
-        res["status"] = "FAILED"
-    return res
-
+# A replan can leave the same physical job responsible for more than one member.
+# Seal all original keys before the first restore, including verification-only reentry.
+_handle = None
+if _execution:
+    _single = _execution["task_key"] == "unfreeze_verify"
+    _child = "single" if _single else receipts.wave(PLAN_RUN_ID, WAVE_ID)
+    _targets = _selected if _selection_error else [row for group in _groups for row in group]
+    _handle = receipts.begin(*_control, _execution, "unfreeze", _child,
+                             [r["ledger_key"] for r in _targets], single=_single)
 
 results = []
-if frozen_rows:
+if _selection_error:
+    results = _unresolved(_selected, _selection_error, refused=True)
+elif _groups:
     with ThreadPoolExecutor(max_workers=PARALLELISM) as pool:
-        futures = [pool.submit(_unfreeze_one, lr) for lr in frozen_rows]
-        for f in as_completed(futures):
-            results.append(f.result())
+        for schema_first in (True, False):
+            futures = [pool.submit(_unfreeze_group, group) for group in _groups
+                       if (group[0]["op_kind"] == ex.OP_DISABLE_PO) == schema_first]
+            for future in as_completed(futures):
+                results.extend(future.result())
+
+
+def _receipt_item(result):
+    import json
+
+    row = result["ledger_row"]
+    item = dict(key=row["ledger_key"], full_name=row["full_name"], target_id=row["target_id"])
+    if not CONFIRM_EXECUTE and result["status"] == "DRY_RUN" and not result["error"]:
+        return dict(item, outcome="NO_OP", reason="dry_run")
+    if result.get("refused"):
+        return dict(item, outcome="REFUSED", reason="restore_refused")
+    # The owner may be an earlier Jobs run. Never substitute this attempt, the
+    # freeze owner, or a current manifest cycle for the original restore evidence.
+    if CONFIRM_EXECUTE and result["restore"] and row["restore_operation_id"]:
+        bindings = json.loads(row["evidence"])["conversion_cycles"]
+        item["operation_id"] = row["restore_operation_id"]
+        item["conversion_cycle_id"] = bindings.get(row["full_name"], {}).get("conversion_cycle_id")
+        if (result["status"] == "RESTORED" and result["verified"] is True and not result["error"]
+                and row["status"] == ex.LEDGER_UNFROZEN):
+            return dict(item, outcome="SUCCEEDED", conversion_cycles=bindings, restart_id=row["restart_id"])
+    return dict(item, outcome="FAILED", reason="restore_unverified")
+
+
+_items = [_receipt_item(result) for result in results]
+if _handle is not None:
+    _outcome = _handle.complete(_items)  # re-read stored ledger proof before granting credit
+    if _outcome != receipts.combine(item["outcome"] for item in _items):
+        TM.finish(tm.OUTCOME_FAILED)
+        raise RuntimeError("Inconsistent unfreeze receipts; inspect this run. Do not replay work.")
+failed = [r for r, item in zip(results, _items) if item["outcome"] in ("FAILED", "REFUSED")]
+restored = [r for r, item in zip(results, _items) if item["outcome"] == "SUCCEEDED"]
+pending = rs.pending_keys(*_control, [r["ledger_row"] for r in failed])
+for res in results:
+    lr, ro = res["ledger_row"], res["restore"]
+    if res["error"]:
+        state = "pending verification" if lr["ledger_key"] in pending else f"selected {lr['status']}"
+        print(f"[INSPECT] {lr['ledger_key']} ({state}): {res['error']}")
+    elif not CONFIRM_EXECUTE:
+        if lr["status"] in (ex.LEDGER_RESTORE_PENDING, ex.LEDGER_UNFROZEN):
+            pending.add(lr["ledger_key"])
+            print(f"[DRY-RUN] {lr['ledger_key']}: verification only; inspect original restore "
+                  f"{lr['restore_operation_id']}. No repeat dispatch.")
+            continue
+        if lr["status"] == ex.LEDGER_FREEZE_PENDING:
+            pending.add(lr["ledger_key"])
+            print(f"[DRY-RUN] Verify the original freeze {lr['operation_id']} before restoring.")
+        stmt = ex.statement_text(ex.restore_statement(ro)) if ro["should_act"] else ""
+        print(f"[DRY-RUN] {lr['ledger_key']} ({lr['status']}): {ro['reason']} {stmt or ''}")
 
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## Persist audit -> close paired actions -> flip ledger FROZEN->UNFROZEN
+# MAGIC ## Recommend retirement only after a verified forward restore
 
 # COMMAND ----------
-
-_RESTORE_AUDIT = {ex.RESTORE_RESUME_JOB: audit.ACTION_UNFREEZE,
-                  ex.RESTORE_ENABLE_PO: audit.ACTION_UNFREEZE,
-                  ex.RESTORE_START_STREAM_JOB: audit.ACTION_RESTART_STREAM,
-                  ex.RESTORE_START_PIPELINE: audit.ACTION_RESTART_STREAM,
-                  ex.RESTORE_RESUME_WRITER_JOB: audit.ACTION_UNFREEZE}
-
-audit_rows = []
-done_keys, inprogress_keys = [], []
-unfrozen_keys = []
-now = _now()
-
-for res in results:
-    lr = res["ledger_row"]
-    ro = res["restore"]
-    fn = lr.get("full_name") or f"{lr.get('catalog')}.{lr.get('schema')}"
-    audit_action = _RESTORE_AUDIT.get(ro["restore_kind"], audit.ACTION_UNFREEZE)
-    paired_key = ro["paired_action_key"]
-
-    if not CONFIRM_EXECUTE:
-        audit_rows.append(audit.build_audit_row(
-            full_name=fn, action=audit_action, phase=audit.PHASE_SKIPPED, operator=OPERATOR,
-            detail=f"dry-run: planned {ro['restore_kind']} (no API call)", created_at=now,
-            plan_run_id=lr.get("plan_run_id"), wave_id=lr.get("wave_id")))
-        continue
-
-    if res["status"] == "FAILED":
-        audit_rows.append(audit.build_audit_row(
-            full_name=fn, action=audit_action, phase=audit.PHASE_FAILED, operator=OPERATOR,
-            error_message=res["error"], detail=f"{ro['restore_kind']} failed", end_time=now,
-            created_at=now, plan_run_id=lr.get("plan_run_id"), wave_id=lr.get("wave_id")))
-        continue  # leave ledger FROZEN + action open; re-run resumes
-
-    audit_rows.append(audit.build_audit_row(
-        full_name=fn, action=audit_action, phase=audit.PHASE_SUCCESS, operator=OPERATOR,
-        detail=f"{ro['restore_kind']} acted={res['acted']} verified={res['verified']} :: {res['evidence']}",
-        end_time=now, created_at=now, plan_run_id=lr.get("plan_run_id"), wave_id=lr.get("wave_id")))
-    unfrozen_keys.append(lr["ledger_key"])
-    if paired_key:
-        (done_keys if res["verified"] else inprogress_keys).append(paired_key)
 
 # Emit the POST_CONVERT retire recommendation for any maintenance (OPTIMIZE/VACUUM) job we
 # deliberately left paused (prefer_po + PO-managed table). Idempotent MERGE on action_key; the job
 # stays PAUSED (never deleted). Dry-run emits nothing (plan only), matching every other executor.
 retire_rows = []
 if CONFIRM_EXECUTE:
-    _retire_lrs = [res["ledger_row"] for res in results
-                   if res["restore"].get("retire_job") and res["status"] != "FAILED"]
+    _retire_lrs = [res["ledger_row"] for res in restored if res["restore"]["retire_job"]]
     _classes = ax.maintenance_classes_by_job(sc.read_detail_by_full_name(
         spark, cp.compaction_sources_fqn(MANIFEST_CATALOG, MANIFEST_SCHEMA),
         ["actor_kind", "actor_id", "operation_class"],
         [lr.get("full_name") for lr in _retire_lrs])) if _retire_lrs else {}
+    now = _now()
     for lr in _retire_lrs:
         retire_rows.append(ax.build_retire_maintenance_job_action(
             full_name=lr.get("full_name"), catalog=lr.get("catalog"), schema=lr.get("schema"),
@@ -335,27 +369,8 @@ if retire_rows:
     ax.merge_action_rows(spark, MANIFEST_CATALOG, MANIFEST_SCHEMA, ax.dedupe_by_key(retire_rows))
     print(f"prefer_po: raised {len(retire_rows)} RETIRE_MAINTENANCE_JOB recommendation(s)")
 
-# Audit first, then close actions, then flip the ledger.
-audit.append_audit_rows(spark, MANIFEST_CATALOG, MANIFEST_SCHEMA, audit_rows)
-
-if done_keys:
-    status, resolution, _ = vf.resolve_action("", True)
-    ax.set_action_progress(spark, MANIFEST_CATALOG, MANIFEST_SCHEMA, done_keys,
-                           status=status, resolution=resolution, completed_by=OPERATOR,
-                           completed_at=now, updated_at=now)
-if inprogress_keys:
-    status, resolution, _ = vf.resolve_action("", False)
-    ax.set_action_progress(spark, MANIFEST_CATALOG, MANIFEST_SCHEMA, inprogress_keys,
-                           status=status, resolution=resolution, updated_at=now)
-if unfrozen_keys:
-    ex.mark_unfrozen(spark, MANIFEST_CATALOG, MANIFEST_SCHEMA, unfrozen_keys,
-                     unfrozen_by=OPERATOR, unfrozen_at=now)
-
-failed = [r for r in results if r["status"] == "FAILED"]
-restored = [r for r in results if r["status"] == "RESTORED"]
-print(f"unfreeze: RESTORED={len(restored)} (actions closed {len(done_keys)}, "
-      f"pending-verify {len(inprogress_keys)}) FAILED={len(failed)} "
-      f"dry-run={0 if CONFIRM_EXECUTE else len(results)}")
+print(f"unfreeze: verified={len(restored)} failed={len(failed)} "
+      f"known pending={len(pending)} previewed={len(results) - len(restored) - len(failed)}")
 
 # COMMAND ----------
 
@@ -374,13 +389,13 @@ TM.finish(  # usage telemetry (opt-out: telemetry_enabled=false) — before the 
     mode=tm.MODE_EXECUTE if CONFIRM_EXECUTE else tm.MODE_DRY_RUN,
     selector="wave" if (PLAN_RUN_ID and WAVE_ID) else ("schema" if TARGET_SCHEMA else "none"),
     counts={"ops": tm.size(results), "restored": tm.size(restored), "failed": tm.size(failed),
-            "verified": tm.size(done_keys), "pending": tm.size(inprogress_keys)},
-    tokens={"op": tm.tally(failed, fn=lambda r: r["restore"]["restore_kind"])},
+            "verified": tm.size(restored), "pending": tm.size(pending)},
+    tokens={"op": tm.tally(failed, fn=lambda r: r["ledger_row"]["op_kind"])},
 )
 
 if failed:
     raise RuntimeError(
-        f"{len(failed)} restore op(s) FAILED (see freeze_ledger.notes + audit_log). State is "
-        "persisted; fix the cause and re-run — the ledger rows stay FROZEN until restored, and "
-        "restarting an already-running stream / resuming an already-running job is a no-op."
+        f"{len(failed)} restore obligation(s) unresolved; inspect freeze_ledger, migration_resource_claims "
+        "and audit_log. Check the original Jobs run and live workload before rechecking pending work "
+        "with 05b. Do not replay an uncertain effect or clear a claim manually."
     )

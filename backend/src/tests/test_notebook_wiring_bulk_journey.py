@@ -158,11 +158,11 @@ def test_cockpit_ends_by_exiting_with_the_json_summary():
     # The e2e harness and jobs.md §22 read this exit value; an earlier exit would skip it.
     src = _read("11_bulk_cockpit.py")
     assert src.count("dbutils.notebook.exit(") == 1
-    tail = src[src.index("dbutils.notebook.exit("):]
-    assert tail.startswith("dbutils.notebook.exit(json.dumps(\n    pl.cockpit_summary(PLAN_RUN_ID, ROLLUPS, ")
+    tail = src[src.index("summary = pl.cockpit_summary(PLAN_RUN_ID, ROLLUPS, "):]
     for kw in ("batch_id=BATCH_ID", "lease_note=LEASE_NOTE", "action=ACTION", "default=str"):
         assert kw in tail, kw
-    assert tail.rstrip().endswith("default=str))")
+    assert tail.index('summary["conversion_review"]') < tail.index("dbutils.notebook.exit(")
+    assert tail.rstrip().endswith("dbutils.notebook.exit(json.dumps(summary, default=str, ensure_ascii=False))")
 
 
 def test_cockpit_compat_refuses_without_a_location_before_launching():

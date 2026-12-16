@@ -12,12 +12,12 @@ Conversion is a real operation on production data, so the system is built around
 
 - **A human runs every conversion.** The tooling discovers, assesses, plans and reports; a person triggers the conversion from the deployed Workflow jobs (or the app, which asks those jobs to run).
 - **Nothing is hard-deleted.** Old storage is never purged while a conversion can still be rolled back (see [Rollback and cleanup](rollback_and_cleanup.md)).
-- **Every step is idempotent and re-runnable.** An interrupted conversion resumes where it left off; re-running a stage never clobbers work already done.
+- **Re-runnable does not mean automatic retry.** An interrupted operation requires inspection of the original run, owner, audit and live state before any recovery.
 - **No secrets in code and no hardcoded table lists.** Credentials come from secret scopes, and the scope is data in a control table, not code.
 
 ## The Agent is read-only
 
-This Agent answers questions about status, risk, eligibility, waves and history. It **explains what to do and surfaces the exact statements to run**, but it never converts, pauses, restarts, re-shares, grants or changes anything. Treat every command it shows as read-only guidance a human runs from the deployed jobs.
+This Agent answers questions about status, risk, eligibility, waves and history. It explains the current conductor disposition, but never converts, pauses, restarts, re-shares, grants or changes anything. Missing or stale evidence means `UNKNOWN`, not permission to infer a command. See [Next step and operations](next_step_and_operations.md).
 
 ## The estate → wave → table hierarchy
 
@@ -72,14 +72,14 @@ A table only moves along declared paths:
 - **DROPPED** → DISCOVERED or ASSESSED
 - **CLEANED** → nothing (terminal)
 
-Two allowances keep re-runs safe: a table may "move" to the state it is already in (repeating a stage never trips a guard), and a table whose prior state is unknown may move anywhere (an older row is never wedged).
+A lifecycle label alone does not authorize an operation. Missing state, an existing claim or an ambiguous effect requires investigation.
 
 ## Which stage sets each state
 
 - **Profiling** inserts a new row as DISCOVERED and writes the separate eligibility verdict and blockers. Re-running it never resets a table that has advanced. Its reconcile pass writes CONVERTED_EXTERNAL, DROPPED, or ASSESSED (out-of-band rollback) on live evidence.
 - **Wave planning** never changes state; it sequences tables into waves and refreshes the progress views.
 - **The dry run** advances a passing table to DRY_RUN_OK, or to BLOCKED if a gating check fails.
-- **Convert** moves a table through CONVERTING to CONVERTED, or to BLOCKED on failure. It resumes tables already mid-conversion and reconciles a table already found MANAGED straight to CONVERTED.
+- **Convert** moves a table through CONVERTING to CONVERTED on proven success. An interruption or a table already found MANAGED does not by itself prove a successful conversion by the tool. Check the original operation before considering another review.
 - **Validate** advances a fully passing table to VALIDATED; a FAIL leaves it at CONVERTED and flags `validation_failed`.
 - **Rollback** (manual) moves a table through ROLLING_BACK to ROLLED_BACK, or to BLOCKED on failure.
 - **Day-14 cleanup** moves a validated table to CLEANED once the rollback window has passed.

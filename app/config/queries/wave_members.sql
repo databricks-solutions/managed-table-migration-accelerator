@@ -7,10 +7,12 @@
 -- so wave_id is unique within it. The assertion fails closed with a diagnostic if the
 -- snapshot is invalid — never silently spanning plans.
 SELECT
+  p.plan_run_id,
   p.wave_id,
+  COUNT(*) OVER () AS wave_member_count,
   p.wave_order,
   p.wave_label,
-  m.full_name,
+  p.full_name,
   m.`catalog`,
   m.`schema`,
   m.table_name,
@@ -22,6 +24,8 @@ SELECT
   p.recommended_warehouse,
   m.eligibility,
   m.state,
+  CAST(m.state_revision AS STRING) AS state_revision,
+  m.operation_id,
   m.has_streaming_writer,
   m.has_external_non_databricks_writer,
   m.has_path_based_access,
@@ -52,13 +56,13 @@ SELECT
     ) THEN CASE WHEN m.assessed_at > p.planned_at THEN 'STALE' ELSE 'PLAN_INTEGRITY' END
     ELSE NULL
   END AS drift_kind
-FROM IDENTIFIER(:catalog || '.' || :schema || '.table_manifest') m
-JOIN IDENTIFIER(:catalog || '.' || :schema || '.wave_plan') p
+FROM IDENTIFIER(:catalog || '.' || :schema || '.wave_plan') p
+LEFT JOIN IDENTIFIER(:catalog || '.' || :schema || '.table_manifest') m
   ON m.full_name = p.full_name
 WHERE p.wave_id = :wave_id
   AND p.plan_run_id = (
     SELECT CASE
-             WHEN COUNT(DISTINCT plan_run_id) = 1 THEN MAX(plan_run_id)
+             WHEN COUNT(DISTINCT plan_run_id) = 1 AND COUNT(NULLIF(TRIM(plan_run_id), '')) = COUNT(*) THEN MIN(plan_run_id)
              ELSE raise_error('Invalid plan snapshot: ' || CAST(COUNT(DISTINCT plan_run_id) AS STRING) || ' plans found in wave_plan')
            END
     FROM IDENTIFIER(:catalog || '.' || :schema || '.wave_plan')

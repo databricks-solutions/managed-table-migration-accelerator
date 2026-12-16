@@ -12,64 +12,71 @@ Every page, section, button, and dialog heading in the app. Edit the wording in
 
 | Field | Text |
 | --- | --- |
-| Title | Overview |
-| Subtitle | What is done, what to do next, and what needs attention. |
+| Title | Migration |
+| Subtitle | Review the current recommendation, paused workloads and remaining work in scope. |
+
+### `/tables`
+
+| Field | Text |
+| --- | --- |
+| Title | Tables |
+| Subtitle | Look up one exact table name or browse planned groups. Neither action starts a job. |
+
+### `/blocked`
+
+| Field | Text |
+| --- | --- |
+| Title | Needs attention |
+| Subtitle | Review assessment holds, problems in the plan, required follow-up and advisories. |
+
+### `/runs`
+
+| Field | Text |
+| --- | --- |
+| Title | Activity |
+| Subtitle | Inspect the original job and parent run. Jobs status alone cannot verify what changed. |
 
 ### `/workstreams`
 
 | Field | Text |
 | --- | --- |
 | Title | Workstreams |
-| Subtitle | Problems to fix before some tables can convert. |
+| Subtitle | Review dependencies and decisions before and after conversion. |
 
 ### `/workstreams/:workstream`
 
 | Field | Text |
 | --- | --- |
 | Title | Workstream |
-| Subtitle | One problem, the tables it affects, and how to fix it. |
-
-### `/blocked`
-
-| Field | Text |
-| --- | --- |
-| Title | Blocked & review |
-| Subtitle | Tables held back from converting, and why. |
+| Subtitle | Review the affected scope, available evidence and how to verify the result. |
 
 ### `/waves`
 
 | Field | Text |
 | --- | --- |
 | Title | Waves |
-| Subtitle | Groups of tables that convert together, in order. |
+| Subtitle | Inspect available groups in the plan. A wave is one conversion review, not a scheduled run. |
 
 ### `/convert`
 
 | Field | Text |
 | --- | --- |
 | Title | Convert (expert) |
-| Subtitle | Convert a scope you choose. Use Overview for the guided path. |
+| Subtitle | Check a schema or review one current wave. Use Migration for the guided path. |
 
 ### `/bulk`
 
 | Field | Text |
 | --- | --- |
 | Title | Bulk convert |
-| Subtitle | Convert several waves at the same time when it is safe. |
-
-### `/runs`
-
-| Field | Text |
-| --- | --- |
-| Title | Runs & history |
-| Subtitle | Jobs running now, past runs, and every recorded action. |
+| Subtitle | Review waves grouped for parallel conversion. Check shared workloads before launching a batch. |
 
 ### `/freeze`
 
 | Field | Text |
 | --- | --- |
-| Title | Paused & stopped |
-| Subtitle | Jobs and streams paused for a convert, and whether they restarted. |
+| Title | Workload inspection |
+| Subtitle | Check recorded changes across all plans. Table validation does not verify a restart. |
 
 ### `/coverage`
 
@@ -90,7 +97,7 @@ Every page, section, button, and dialog heading in the app. Edit the wording in
 | Field | Text |
 | --- | --- |
 | Title | Do by hand |
-| Subtitle | Steps the app cannot run for you, with the exact commands. |
+| Subtitle | Review manual work, available instructions and any missing details with the people responsible. |
 
 ### `/how-it-works`
 
@@ -104,7 +111,808 @@ Every page, section, button, and dialog heading in the app. Edit the wording in
 | Field | Text |
 | --- | --- |
 | Title | Connection & policy |
-| Subtitle | Where the app reads and writes, and the rules it follows. |
+| Subtitle | Convert external tables to Unity Catalog managed tables. Check setup, identities and permissions first. |
+## Tables
+
+### `groups`
+
+| Field | Text |
+| --- | --- |
+| Title | Planned groups |
+| Subtitle | Expand a group to see its tables and recorded states. Browsing changes nothing. |
+
+### `labels`
+
+| Field | Text |
+| --- | --- |
+| find | Find table |
+| held | Review held tables |
+| attention | Needs attention |
+| runbook | Inspect the runbook |
+| activity | Inspect Activity |
+| overview | Review migration status |
+| settings | Check query health |
+| review | View group |
+| plan | Review plan |
+| rollback | Inspect rollback options |
+| state | Recorded state |
+| assessment | Assessment |
+| issues | Recorded issues |
+| unknown | Unknown |
+| group | Group |
+| expand | Show tables |
+| collapse | Hide tables |
+
+### `hints`
+
+| Field | Text |
+| --- | --- |
+| name | Find a table by full name |
+| format | catalog.schema.table |
+| help | Enter the exact name from the migration records. No wildcards. |
+| invalid | Enter one catalog.schema.table name without wildcards. |
+| loading | Reading migration records… |
+| warehouse | The SQL warehouse is starting… |
+| empty | No planned groups returned. |
+| stale | Cannot verify this group against the current plan. |
+| unplanned | Not in the plan. |
+| held | Held for review. |
+| outside | Converted outside this migration. |
+| dropped | Dropped. This record is no longer active. |
+| countDropped | {n} dropped |
+| sibling | Group review includes 1 other table. |
+| siblings | Group review includes {n} other tables. |
+| incomplete | Some checks for this group could not be verified. |
+| noIssues | No blocker codes returned. This does not establish readiness. |
+
+### `messages`
+
+| Field | Text |
+| --- | --- |
+| unavailable | Table lookup is unavailable. Check query health or try browsing the planned groups below. |
+| missing | Table not found in the migration records. Check the full name and assessment scope. |
+| ambiguous | Ambiguous result. The lookup did not identify one table. |
+| groupsFailed | Cannot verify planned groups. You can still look up a table by full name. |
+| membersFailed | Cannot verify the full list of tables. The group may have changed. |
+| scope | This lookup shows one table. Conversion may affect other tables in the group. |
+| pending | An operation may still be in progress. Inspect Activity before taking further action. |
+| historical | The link highlights the name only. Review historical impact separately to check rollback eligibility. |
+| validated | Validation does not verify that workloads restarted. |
+## Setup handoff
+
+### `labels`
+
+| Field | Text |
+| --- | --- |
+| Title | Finish setup |
+| preparedTitle | Current migration |
+| continue | Continue migration |
+| assessment | Review assessment |
+| access | Review app access |
+| version | Review upgrade procedure |
+| status | Review migration status |
+| install | First installation and scope |
+| jobIdentity | Reported job identity |
+
+### `status`
+
+| Field | Text |
+| --- | --- |
+| prepared | A current plan is available. Review the next step and any outstanding work. |
+| unplanned | The recommendation has no plan. Review the assessment and any held tables. |
+| empty | The assessment found no active tables. Check the assessed scope. |
+| first | No assessment recorded. Review the scope before deciding whether to assess. |
+| readOnly | These checks and links don’t start jobs or change permissions. |
+| jobCoverage | The app skips unreadable jobs. It cannot confirm that every deployed job uses this identity. |
+| diagnostic | The app service principal runs these selected reads. A successful query does not verify conversion rights or job compatibility. |
+| skipped | These checks require a specific group. Setup skips them. |
+
+### `diagnostics`
+
+| Field | Text |
+| --- | --- |
+| checking | Checking migration records and app access… |
+| starting | SQL warehouse starting. Startup time varies. |
+| warehouse | The SQL warehouse could not serve a read. Check its configuration and availability with the deployment owner. |
+| denied | A read as the app was denied. Check the reported access with the installer. |
+| missing-access | The app’s access check reports a missing permission. Review the exact request with the installer. |
+| column | A missing column suggests the app and migration records are on different versions. |
+| object | A required table or view was not found. Check the installation and selected catalog and schema. |
+| namespace | The control catalog or schema is missing or does not match the deployment. |
+| mixed-jobs | The deployed jobs report different identities. Resolve the mismatch with the deployment owner before granting access. |
+| incomplete | Some checks are incomplete or disagree. Inspect Query health and the original run. |
+| unresolved | The current plan and recommendation could not be confirmed together. Inspect Activity before taking action. |
+
+### `guidance`
+
+| Field | Text |
+| --- | --- |
+| versions | These reads cannot verify job versions. Older jobs can ignore review parameters. If a review is unavailable, stop. Check the app, jobs and control schema together with the deployment owner. |
+| setup | The app cannot install itself. From a workspace Git folder, deploy the bundle and open backend/notebooks/install.py. Use action=check to preview the grant plan. The installer confirms the exact plan_id with their own rights. |
+| timing | The default data_mode=real already profiles, plans and recommends a next step. Allow 30–45 minutes for infrastructure and processing, not hands-on work. |
+| scopes | Permissions: review a small named schema. Leaving scopes blank keeps the stored scopes. With none saved, it expands to all grantable scopes with visible external tables. This does not filter discovery or planning. |
+| filters | Assessment: for a narrower first scan, use data_mode=none at install. Review catalog_filter and schema_filter separately in the profiler. The shared inventory and plan can still include other schemas. |
+| pilot | Pilot: start with one small planned group. Only the separately reviewed wave or complete batch identifies the conversion target. |
+| compatibility | The server checks job bindings and task wiring, not just tags. Conversion jobs require mtm_review: scope-v1 and rollback and cleanup jobs require mtm_recovery: cycle-v1. Cleanup checks compatibility only on submission. Never submit a job to test compatibility. |
+## Installer permissions
+
+### `labels`
+
+| Field | Text |
+| --- | --- |
+| noChecks | Plan · no checks listed |
+| request | Preview the exact request |
+| copySql | Copy all SQL |
+
+### `messages`
+
+| Field | Text |
+| --- | --- |
+| firstInstall | The app cannot perform the first install. Use the workspace notebook or the CLI. |
+| planReview | Review the identity, scopes and statements before confirming. Ownership stays unchanged. |
+| planBlocked | Do not request or confirm grants until the installer resolves the blocked checks. |
+
+### `handback`
+
+| Field | Text |
+| --- | --- |
+| Title | Installer hand-back |
+| Subtitle | Cleanup does not revoke installer grants. Hand back uses a separate plan and approval. |
+## Needs attention
+
+### `held`
+
+| Field | Text |
+| --- | --- |
+| Title | Held before planning |
+| Subtitle | Assessment holds count each table once. A table can appear under several reasons. |
+
+### `plan`
+
+| Field | Text |
+| --- | --- |
+| Title | Problems in the plan |
+| Subtitle | A group can need attention even when its tables passed assessment. |
+
+### `required`
+
+| Field | Text |
+| --- | --- |
+| Title | Required follow-up |
+| Subtitle | Published work, open actions and workload records can overlap. They are not separate table counts. |
+
+### `advisory`
+
+| Field | Text |
+| --- | --- |
+| Title | Advisories and deferred decisions |
+| Subtitle | Review warnings, previews and recorded decisions separately from required work. |
+
+### `links`
+
+| Field | Text |
+| --- | --- |
+| /coverage | Review assessment scope |
+| /overview | Review migration status |
+| /runs | Inspect Activity |
+| /convert | Inspect historical recovery |
+| /freeze | Inspect workloads |
+| /waves | Review plan |
+| /runbook | Inspect the runbook |
+| /settings | Check query health |
+| /workstreams | Browse all workstreams |
+
+### `labels`
+
+| Field | Text |
+| --- | --- |
+| jump | Go to an issue list |
+| refresh | Refresh evidence |
+| more | Show more |
+| highlight | Highlighted |
+| scope | Across the estate |
+| owner | Owner |
+| assignee | Assignee |
+| operation | Operation owner |
+| unknown | Not reported |
+| affected | Affected |
+| target | Target |
+| manual | Manual review |
+| missing | Evidence unavailable |
+| evidence | Evidence |
+| verify | How to verify |
+| why | Why |
+| details | Evidence and verification |
+| instructions | Recorded instructions |
+| previous | Previous evidence |
+| schema | Entire schema |
+| group | Group |
+| plan | Plan |
+| revision | Revision |
+| expand | Show affected tables |
+| collapse | Hide affected tables |
+| held | Assessment |
+| published | Published work |
+| wave | Group status |
+| member | Current table state |
+| queue | Open action |
+| deferred | Deferred decision |
+| workload | Workload record |
+| gate | Historical check |
+| authority | Convert permission |
+| actor | Convert identity |
+| path | Source scan |
+| scan | Scan status |
+| pathDecision | Redirect decision |
+| loading | Reading migration records… |
+| warehouse | The SQL warehouse is starting… |
+| advice | Advisories for these members |
+| historicalRun | Recorded run |
+| worker | Worker run |
+| workspace | Workspace |
+| recordedBy | Recorded by |
+
+### `messages`
+
+| Field | Text |
+| --- | --- |
+| scope | A highlight does not narrow a scan or grant. Review the full scope before confirming elsewhere. |
+| stale | Previous evidence may remain after a failed scan. Check the source run before relying on details. |
+| failed | Cannot verify this source. Check the installation and query health, then refresh evidence. |
+| heldEmpty | No blockers or reviews listed. Check the assessment scope and coverage before judging readiness. |
+| planEmpty | No group issues listed. Review the plan and its coverage if you expected more. |
+| requiredEmpty | No follow-up listed in these reads. Missing rows cannot prove a restart. |
+| advisoryEmpty | No advisories or deferred decisions listed in these reads. |
+| membersFailed | Cannot verify this group. Refresh the evidence and compare the full membership. |
+| noPlan | No groups returned. Review migration status to check the plan. |
+| missingName | Some records lack a table name. They are shown but not counted. |
+| manual | Identify the workload and its owner in the runbook before taking any action. |
+| inspected | No member issue listed in these reads. Group checks still apply. |
+| partial | Discovery evidence is incomplete for this group. The read does not identify which member lacks evidence. |
+| ask | Use only the recorded request. A schema grant can affect other tables. |
+| scopeReview | Review the catalog and schema filters before requesting an assessment. It can include sibling tables. |
+
+### `guides.unknown`
+
+| Field | Text |
+| --- | --- |
+| Title | Cannot verify a check |
+| remedy | Inspect the source run and repair missing evidence with its owner. |
+| verify | Refresh evidence and confirm a current result for this scope. Missing evidence is not a pass. |
+
+### `guides.negative`
+
+| Field | Text |
+| --- | --- |
+| Title | Previous check failed |
+| remedy | Inspect the recorded reason and source run. A group check does not identify a failed table. |
+| verify | Compare a fresh result for this group and source. A preview cannot verify execution. |
+
+### `guides.discovery`
+
+| Field | Text |
+| --- | --- |
+| Title | Cannot verify a check |
+| remedy | Repair the discovery read. Review an assessment for the exact catalog and schema. |
+| verify | Confirm the new assessment covers this group. Refresh evidence and review remaining reasons. |
+
+### `guides.historical`
+
+| Field | Text |
+| --- | --- |
+| Title | Cannot verify a check |
+| remedy | Ask the owners of migrated or dropped tables for the original records. |
+| verify | Confirm the table identity and evidence for this cycle. A new scan may omit this table. |
+
+### `guides.changed`
+
+| Field | Text |
+| --- | --- |
+| Title | Plan changed |
+| remedy | Discard earlier approvals. Open a fresh review of the current plan. |
+| verify | Compare the plan, group and full table list. The same group name can be reused. |
+
+### `guides.recovery`
+
+| Field | Text |
+| --- | --- |
+| Title | Inspect original operation |
+| remedy | Find the original run in Activity and inspect the operation owner. Do not repeat the operation. |
+| verify | Confirm the original worker ended. Check the table identity and history before reviewing recovery. |
+
+### `guides.interrupted`
+
+| Field | Text |
+| --- | --- |
+| Title | Conversion interrupted |
+| remedy | Inspect the original run and operation owner. The worker may still be active. |
+| verify | Confirm the worker ended and inspect the original table and cycle. Do not repeat conversion. |
+
+### `guides.rollback`
+
+| Field | Text |
+| --- | --- |
+| Title | Rollback needs recovery |
+| remedy | Inspect the original rollback and historical table identity. Do not repeat rollback. |
+| verify | Confirm worker termination and verify restoration. An external table alone does not prove success. |
+
+### `guides.rolledBack`
+
+| Field | Text |
+| --- | --- |
+| Title | Rolled back |
+| remedy | Review the rollback and any outstanding workload changes with the owner. |
+| verify | Check the original layout and fresh stream runs before reassessment. |
+
+### `guides.validation`
+
+| Field | Text |
+| --- | --- |
+| Title | Validation not confirmed |
+| remedy | Validation unsuccessful? Open the original validation run from Activity. |
+| verify | Match accepted checks to this table, operation and cycle. Verify each restart separately. |
+
+### `guides.pausePending`
+
+| Field | Text |
+| --- | --- |
+| Title | Pause not verified |
+| remedy | Inspect the original worker. Do not repeat the pause or start conversion. |
+| verify | After worker termination, verify suspension of triggers and all active runs or the schema setting. |
+
+### `guides.restore`
+
+| Field | Text |
+| --- | --- |
+| Title | Restore not verified |
+| remedy | Inspect the original worker before any further changes. Do not repeat a pending restore. |
+| verify | After worker termination, check each workload for this cycle. A restored schedule does not prove a run started. |
+
+### `guides.paused`
+
+| Field | Text |
+| --- | --- |
+| Title | Pause recorded |
+| remedy | Check the current workload, earlier pauses and outstanding shared work with the owner. |
+| verify | Verify live suspension or restoration independently. This record is not live status. |
+
+### `guides.workloadFailure`
+
+| Field | Text |
+| --- | --- |
+| Title | Workload change failed |
+| remedy | Inspect the original worker and any partial changes with the owner. Do not repeat the operation. |
+| verify | Confirm the worker has ended and check the live workload against its original settings. |
+
+### `guides.legacy`
+
+| Field | Text |
+| --- | --- |
+| Title | Legacy pause record |
+| remedy | Inspect the original workspace with the owner. This older record does not verify a pause. |
+| verify | Check the live schedule, active runs and schema settings before deciding what needs restoration. |
+
+### `guides.preview`
+
+| Field | Text |
+| --- | --- |
+| Title | Preview only |
+| remedy | Inspect the proposed workload change and its scope. A preview does not require restoration. |
+| verify | Check the actual worker and workload records before assuming a change took effect. |
+
+### `guides.freeze`
+
+| Field | Text |
+| --- | --- |
+| Title | Review workload pauses |
+| remedy | Identify the affected workloads and shared tables. Check for existing pauses before any change. |
+| verify | Verify triggers, active runs and schema settings in the original workspace. |
+
+### `guides.stream`
+
+| Field | Text |
+| --- | --- |
+| Title | Review streaming tables |
+| remedy | Identify each reader and writer. After conversion, restart from checkpoints without a full refresh. |
+| verify | Check for a new run or pipeline update after the switch for every affected stream. |
+
+### `guides.held`
+
+| Field | Text |
+| --- | --- |
+| Title | Review assessment holds |
+| remedy | Check each recorded reason and review the affected schema with the table owner. |
+| verify | Refresh evidence after reassessment. Check all reasons before reviewing the plan. |
+
+### `guides.blocked`
+
+| Field | Text |
+| --- | --- |
+| Title | Blocked in the plan |
+| remedy | Inspect the group and its recorded reasons. Assessment alone cannot clear a later problem. |
+| verify | Review current evidence and confirm the blocking reason has cleared for this group. |
+
+### `guides.path`
+
+| Field | Text |
+| --- | --- |
+| Title | Access by file path |
+| remedy | Use the table name first. Review redirect or revocation only where supported. |
+| verify | Check the source scan for each located reference. Zero matches alone do not prove a fix. |
+
+### `guides.writer`
+
+| Field | Text |
+| --- | --- |
+| Title | External writer needs review |
+| remedy | Identify the writer with the table owner. Move or retire outside writes before conversion. |
+| verify | Confirm how every writer accesses the table. Missing lineage cannot prove the writer stopped. |
+
+### `guides.schedule`
+
+| Field | Text |
+| --- | --- |
+| Title | Review writer timing |
+| remedy | Coordinate scheduled and ad hoc writes with the owners. A schedule is advisory. |
+| verify | Check actual activity and workload coverage before conversion. |
+
+### `guides.recent`
+
+| Field | Text |
+| --- | --- |
+| Title | Recent VACUUM activity |
+| remedy | Coordinate maintenance and wait for the full lookback after the last activity. |
+| verify | Check the history and confirm no client can run VACUUM through conversion. |
+
+### `guides.history`
+
+| Field | Text |
+| --- | --- |
+| Title | VACUUM history incomplete |
+| remedy | Repair the history read with the owner. Check coverage for the entire lookback. |
+| verify | Review complete history and confirm the window with all clients. Do not change logging. |
+
+### `guides.window`
+
+| Field | Text |
+| --- | --- |
+| Title | VACUUM window unconfirmed |
+| remedy | Confirm the lookback with every client. Exclude active and scheduled VACUUM through conversion. |
+| verify | A quiet history cannot prove this. Confirm the window separately during a fresh review. |
+
+### `guides.permission`
+
+| Field | Text |
+| --- | --- |
+| Title | Review convert permission |
+| remedy | Check the recorded identity, missing permissions and who can grant them. Review the entire grant scope. |
+| verify | Confirm the new permission check for that identity. Ownership does not change. |
+
+### `guides.reader`
+
+| Field | Text |
+| --- | --- |
+| Title | Review external readers |
+| remedy | Check UC open APIs first. Read-only Compatibility Mode is a fallback after conversion. |
+| verify | Confirm access with each reader team and inspect the recorded decision. |
+
+### `guides.restrictedReader`
+
+| Field | Text |
+| --- | --- |
+| Title | Protected external reads |
+| remedy | Review cross-engine access controls with the owner. Compatibility Mode cannot enforce filters or masks. |
+| verify | Have each reader test approved access with the required restrictions. |
+
+### `guides.sharing`
+
+| Field | Text |
+| --- | --- |
+| Title | Review re-sharing |
+| remedy | Review affected recipients and the confirmed re-sharing step after conversion. |
+| verify | Check share membership and ask recipients to confirm access to the managed table. |
+
+### `guides.optimize`
+
+| Field | Text |
+| --- | --- |
+| Title | Review optimization |
+| remedy | Review the table layout, current maintenance and the recorded optimization decision. |
+| verify | Check the resulting settings and all users of a shared job before retiring it. |
+
+### `guides.deferred`
+
+| Field | Text |
+| --- | --- |
+| Title | Deferred decision |
+| remedy | Review the recorded reason with the owner. Reopen only through the confirmed finish step. |
+| verify | Match the decision to the action and check its history. A deferral is not execution. |
+
+### `guides.action`
+
+| Field | Text |
+| --- | --- |
+| Title | Review recorded work |
+| remedy | Review the recorded instructions with the owner. Check the full scope before acting. |
+| verify | Check the original evidence, then refresh and review any remaining work. |
+
+### `guides.plan`
+
+| Field | Text |
+| --- | --- |
+| Title | Review the plan |
+| remedy | Compare the published work with current groups and their members. |
+| verify | Verify membership and review the latest checks before approving any operation. |
+## Issue handoffs
+
+### `contacts`
+
+| Field | Text |
+| --- | --- |
+| Title | Open action contacts |
+| Subtitle | Use the action key to coordinate with the owner. Some actions have no runbook statement. |
+
+### `labels`
+
+| Field | Text |
+| --- | --- |
+| refresh | Refresh evidence |
+| reasons | Review remaining reasons |
+
+### `messages`
+
+| Field | Text |
+| --- | --- |
+| scope | A highlight only locates records. It does not limit what a job can change. |
+| evidence | If a scan failed, these records may be previous evidence. Check the original run before acting. |
+| missing | No evidence recorded here. Check with the owner. |
+| unavailable | Cannot verify these records. Inspect the run before acting. |
+| manual | Check the recorded instructions with the owner. Verify the result before reviewing the plan. |
+| preview | Preview only. This does not prove a pause or require a restart. |
+| pause | Pause recorded. Verify current state and restoration separately. |
+| workloads | Check active runs, shared workloads and prior pauses with the owner. |
+| deferred | Set aside, not completed. Review the recorded decision before reopening. |
+| handback | Check the installer’s hand-back plan for the full grant scope. Verify the result with the installer. |
+
+### `verification`
+
+| Field | Text |
+| --- | --- |
+| streaming | Identify unlisted readers and writers with the workload owner. Verify each restart from its checkpoint in the owning workspace. |
+| external_writer | An external writer can block conversion even without a queue item. Identify any unknown writer with the table owner. Move or retire outside writes, then reassess the schema and check the remaining reasons. Read-only Compatibility Mode cannot serve writers. |
+| path_access | Use the table name first. The source scan is workspace-wide. Check the new scan verdict and remaining reasons after the run. Reassessing a schema is a separate job. |
+| compat_mode | Reader advice is separate from conversion blockers. Verify access with every reader team before recording a decision. Check the effective settings after any change. |
+| below_floor | Review the runtime with each consumer owner. Check a recent run after upgrading, then reassess the schema. Runtime advice alone does not authorize conversion. |
+| writer_jobs | Check every schedule, trigger and active run with the workload owner. Verify restoration separately from the table checks. |
+| ownership | Preview Authorize for the schema-wide selection of planned tables still to convert. It also includes tables held only because the convert identity cannot read them. Verify the recorded identity and permissions after the run. Ownership never changes. |
+| maintenance | Review the entire selected schema with its owner after conversion. Verify effective settings and job state separately. An empty list does not prove optimization is complete. |
+
+### `finish`
+
+| Field | Text |
+| --- | --- |
+| RESHARE_D2D | Review the share after conversion and verify that each recipient can read the table. |
+| ENABLE_COMPAT | Check UC open APIs first. Verify reader access. Compatibility Mode is a read-only fallback for eligible managed tables. |
+| RESTORE_OWNERSHIP | Verify the recorded grants and their scope with the owner. Removing Authorize grants requires separate approval in Jobs. Review installer hand-back separately. |
+| RETIRE_MAINTENANCE_JOB | Verify Predictive Optimization covers every table the job serves. Never retire a shared writer or stream. |
+| ENABLE_PREDICTIVE_OPTIMIZATION | Check the effective Predictive Optimization setting after the run. This does not prove file cleanup. |
+| ENABLE_AUTO_LIQUID | Review the clustering plan, then verify the resulting layout on each eligible managed table. |
+## Guided overview
+
+### `purpose`
+
+| Field | Text |
+| --- | --- |
+| statement | Migrate external tables to Unity Catalog managed tables |
+
+### `labels`
+
+| Field | Text |
+| --- | --- |
+| progress | Current migration progress |
+| group | Group |
+| schemaCheck | Schema check |
+| finishDecision | Finish decision |
+| groupStages | Stages for this group |
+| why | Why this group? |
+| Technical detail | Technical details |
+| history | Recent audit records |
+| metrics | Estate trends and workload estimates |
+| assessment | Assess external tables |
+| planning | Group eligible tables |
+| scope | Current focus |
+| scopeDetails | Groups and team priorities |
+| setupLink | See how migration works |
+| planLink | Review plan |
+| activity | Inspect Activity |
+| switchTime | Estimated table switch |
+| copyTime | Copy estimate |
+| workloadLink | Inspect workload status |
+| unresolved | Workloads awaiting verification |
+| inspect | Inspect original operation |
+| reviewActions | Inspect open actions |
+| close | Close review |
+
+### `hints`
+
+| Field | Text |
+| --- | --- |
+| noHistory | Recent audit records unavailable. |
+| approval | You approve each change separately. |
+| checkingAuthority | Checking permission records… |
+
+### `messages`
+
+| Field | Text |
+| --- | --- |
+| afterScan | A scan alone does not publish a recommendation. If a refresh still shows no recommendation, use Recompute recommendation. |
+| missingAdvice | If it’s still missing, records may disagree. Check the plan with the migration owner. |
+| copyCaution | Parallel copy estimates can be too short for one large table. |
+| sizing | Advisory sizing based on the largest table in this step. It does not change the job’s compute. |
+| assessHelp | The scan checks visible catalogs and updates only migration records. It does not change source tables. |
+| planHelp | Planning replaces the shared plan across all schemas. It invalidates earlier reviews without converting tables. |
+| stale | Cannot confirm the remaining work for this group. Check the plan and Activity. |
+| pinned | The team prioritized this scope. A pin does not change any checks. |
+| dependencyNote | Lineage is sampled. Check for other consumers with the table and workload owners. |
+| review | This review won’t change any tables. You’ll see the tables, affected workloads and checks before deciding. |
+| reviewOne | This review won’t change any tables. You’ll see the table, affected workloads and checks before deciding. |
+| paused | Time workloads remain paused: unknown. Restore and verify separately, even after an interruption. |
+| maintenance | Confirm compaction is paused and separately check the VACUUM window across all clients. Logs can be incomplete. |
+| rollback | Rollback requires proof and separate approval. It must start before 14 days elapse from the proven conversion intent start. |
+| schemaUnknown | Choose one exact schema to check. This group cannot identify a single schema. |
+| recipients | Recipients need a share update after conversion. |
+| readers | Review access with external readers. |
+| shareCheck | Check each affected share before approving removal and re-addition. |
+| location | Compatibility Mode needs a separate empty location for each table. |
+| writer | The schedule suggests stopping a writer. Check active runs with its owner. |
+| stream | Restart affected streams from their checkpoints. Validation does not verify restarts. |
+| restore | A restored schedule does not prove a workload ran. Verify each restart separately. |
+| optimization | Enabling requests Predictive Optimization and automatic liquid clustering for eligible tables. |
+| skip | Skipping records the decision without enabling either. Review outstanding recommendations in the runbook. |
+| interrupted | Check the original worker and its results before taking any further action. |
+| authorityUnknown | Cannot confirm the identity and missing permissions for this group. Inspect the permission records. |
+| manual | Check open items with the people responsible. Inspection does not change workloads. |
+
+### `prompts`
+
+| Field | Text |
+| --- | --- |
+| next | Next: {title} in  |
+| grants | Missing permissions for {actor} |
+
+### `reviews`
+
+| Field | Text |
+| --- | --- |
+| freeze | Review workload pauses |
+| lease | Review permissions |
+| unfreeze | Review workload restoration |
+| reshare | Review sharing |
+| compat | Review reader access |
+| optimize | Review optimization |
+
+### `buckets`
+
+| Field | Text |
+| --- | --- |
+| pilot | Pilot group for a first conversion in one schema. |
+| normal | Standard group in the current plan. |
+| streaming | Isolated streaming group with separate restart requirements. |
+| share | Group with sharing dependencies. |
+| compat | Group with external reader considerations. |
+| final_large | Large tables grouped for later conversion. |
+
+### `prep`
+
+| Field | Text |
+| --- | --- |
+| Title | Check readiness |
+| Subtitle | The dry run updates migration records. It does not approve conversion. |
+
+### `freeze`
+
+| Field | Text |
+| --- | --- |
+| Title | Pause affected workloads |
+| Subtitle | A pause can cancel active runs and affect shared jobs, pipelines or a whole schema. |
+
+### `lease`
+
+| Field | Text |
+| --- | --- |
+| Title | Grant missing permissions |
+| Subtitle | Review the job identity and required grants. Table ownership stays with the current owner. |
+
+### `convert`
+
+| Field | Text |
+| --- | --- |
+| Title | Review conversion |
+| Subtitle | Review one group before deciding whether to convert. |
+
+### `validate`
+
+| Field | Text |
+| --- | --- |
+| Title | Verify results |
+| Subtitle | Check converted tables for data issues. Workload restoration is a separate check. |
+
+### `unfreeze`
+
+| Field | Text |
+| --- | --- |
+| Title | Restart and verify |
+| Subtitle | Preserve prior pauses. Restart affected streams from checkpoints without a full refresh. |
+
+### `reshare`
+
+| Field | Text |
+| --- | --- |
+| Title | Review share updates |
+| Subtitle | Re-share converted tables and verify recipient access to the managed location. |
+
+### `compat`
+
+| Field | Text |
+| --- | --- |
+| Title | Review external readers |
+| Subtitle | Check whether readers can use Unity Catalog open APIs before enabling Compatibility Mode. |
+
+### `optimize`
+
+| Field | Text |
+| --- | --- |
+| Title | Decide how to optimize |
+| Subtitle | Data checks and optimization are separate decisions. |
+
+### `tables`
+
+| Field | Text |
+| --- | --- |
+| one | 1 table |
+| many | {n} tables |
+
+### `planned`
+
+| Field | Text |
+| --- | --- |
+| one | {migrated} of 1 planned table migrated |
+| many | {migrated} of {n} planned tables migrated |
+
+### `reviewHeld`
+
+| Field | Text |
+| --- | --- |
+| one | Review 1 held table |
+| many | Review {n} held tables |
+
+### `planFinishedHeld`
+
+| Field | Text |
+| --- | --- |
+| one | Plan finished · 1 table still held |
+| many | Plan finished · {n} tables still held |
+
+### `reviewCount`
+
+| Field | Text |
+| --- | --- |
+| one | Review 1 table |
+| many | Review {n} tables |
+
+### `pauseCount`
+
+| Field | Text |
+| --- | --- |
+| one | Pause recorded · 1 record across plans |
+| many | Pause recorded · {n} records across plans |
+
+### `sharedScope`
+
+| Field | Text |
+| --- | --- |
+| one | 1 other group shares this scope. |
+| many | {n} other groups share this scope. |
 ## Overview
 
 ### `situation`
@@ -119,8 +927,8 @@ Every page, section, button, and dialog heading in the app. Edit the wording in
 
 | Field | Text |
 | --- | --- |
-| Title | Migration journey |
-| Subtitle | The highlighted stage is where your tables are now. |
+| Title | Stages for this group |
+| Subtitle | The highlighted stage applies only to the current group. |
 
 ### `schemaBreakdown`
 
@@ -134,35 +942,35 @@ Every page, section, button, and dialog heading in the app. Edit the wording in
 | Field | Text |
 | --- | --- |
 | Title | Your next step |
-| Subtitle | The step we recommend now. Press the button to continue. |
+| Subtitle | Review the current recommendation first. Press the button to continue. |
 
 ### `nextStepOptional`
 
 | Field | Text |
 | --- | --- |
 | Title | Your next step |
-| Subtitle | An optional step before the convert. Skip it if it does not apply. |
+| Subtitle | Review the requirements before conversion. Resolve any outstanding checks first. |
 
 ### `nextStepDone`
 
 | Field | Text |
 | --- | --- |
 | Title | Your next step |
-| Subtitle | All planned tables are converted and checked. Nothing left to do. |
+| Subtitle | Check the current scope for remaining work. A finished plan alone does not prove every restart. |
 
 ### `nextStepBlocked`
 
 | Field | Text |
 | --- | --- |
 | Title | Your next step |
-| Subtitle | Some tables are blocked. Press the button to see why. |
+| Subtitle | Check the affected tables and the reasons they are blocked. |
 
 ### `nextStepEmpty`
 
 | Field | Text |
 | --- | --- |
 | Title | No recommendation yet |
-| Subtitle | Run the profiler first. The next step appears once the tables are known. |
+| Subtitle | Check assessment coverage and the current plan before starting a job. |
 
 ### `focusPicker`
 
@@ -183,7 +991,7 @@ Every page, section, button, and dialog heading in the app. Edit the wording in
 | Field | Text |
 | --- | --- |
 | Title | Waves in this schema |
-| Subtitle | Each wave finishes every step before the next wave starts. |
+| Subtitle | Check outstanding work in each group. The order does not schedule any jobs. |
 
 ### `focusHeld`
 
@@ -197,37 +1005,72 @@ Every page, section, button, and dialog heading in the app. Edit the wording in
 | Field | Text |
 | --- | --- |
 | Title | Schema not in the plan |
-| Subtitle | This schema has no wave in the current plan. Pick another schema or re-plan. |
+| Subtitle | Check assessment coverage and held tables. Resolve ongoing operations before reviewing a new plan. |
 
 ### `teamPins`
 
 | Field | Text |
 | --- | --- |
 | Title | Team priorities |
-| Subtitle | Schemas the team works on first, after any work already in flight. |
+| Subtitle | Team priorities influence the next recommendation after work already in progress. |
 | Tooltip | A pin changes only the order of the recommendation. It never skips a check. |
 
 ### `firstRun`
 
 | Field | Text |
 | --- | --- |
-| Title | Run the profiler |
-| Subtitle | Finds every external table and reads its details. Changes no tables. |
-| Tooltip | Everything starts here. Nothing can be planned until the tables are known. |
+| Title | Review assessment setup |
+| Subtitle | The scan checks visible catalogs and updates only migration records. It does not change source tables. |
+| Tooltip | Review the assessment filters and visible catalogs. Sampled lineage can miss dependencies. |
 
 ### `planWaves`
 
 | Field | Text |
 | --- | --- |
-| Title | Plan the waves |
-| Subtitle | Groups the {tables} profiled tables into waves that convert safely. Changes no tables. |
+| Title | Review planning |
+| Subtitle | The inventory contains {tables}. Only eligible tables enter the plan. |
 
 ### `zeroDiscovery`
 
 | Field | Text |
 | --- | --- |
-| Title | No external tables found |
-| Subtitle | The last scan found none in {scope}. Scan a wider scope if you expected some. |
+| Title | No active tables found |
+| Subtitle | Check the assessed scope: {scope}. An empty assessment does not mean a completed migration. |
+
+### `unknown`
+
+| Field | Text |
+| --- | --- |
+| Title | Status not confirmed |
+| Subtitle | Refresh status to read the latest results. This does not start a job. |
+
+### `heldReview`
+
+| Field | Text |
+| --- | --- |
+| Title | Review held tables |
+| Subtitle | Check why each table stayed out of the plan before reassessing it. |
+
+### `streamReview`
+
+| Field | Text |
+| --- | --- |
+| Title | Review streaming tables |
+| Subtitle | Review the isolated group and its restart instructions before choosing whether to proceed. |
+
+### `reviewWork`
+
+| Field | Text |
+| --- | --- |
+| Title | Review outstanding work |
+| Subtitle | Inspect the remaining issues before starting another step. |
+
+### `completed`
+
+| Field | Text |
+| --- | --- |
+| Title | Migration finished |
+| Subtitle | The current recommendation lists no remaining work for this scope. Check deferred actions separately. |
 
 ### `previously`
 
@@ -262,21 +1105,21 @@ Every page, section, button, and dialog heading in the app. Edit the wording in
 | Field | Text |
 | --- | --- |
 | Title | Waves in this check |
-| Subtitle | The check covers every table in this schema, wave by wave. |
+| Subtitle | Checking a schema can include tables in several waves. |
 
 ### `convertWaves`
 
 | Field | Text |
 | --- | --- |
-| Title | Waves in this convert |
-| Subtitle | The tables this convert changes, grouped by wave. |
+| Title | Group under review |
+| Subtitle | Check the exact tables and exclusions for this wave before approving conversion. |
 
 ### `upcomingConvert`
 
 | Field | Text |
 | --- | --- |
-| Title | Upcoming convert |
-| Subtitle | Estimates for the convert that follows this step. |
+| Title | Conversion estimates |
+| Subtitle | Use these estimates for planning. They do not predict how long workloads stay paused. |
 
 ### `followUps`
 
@@ -297,7 +1140,7 @@ Every page, section, button, and dialog heading in the app. Edit the wording in
 | Field | Text |
 | --- | --- |
 | Title | After that |
-| Subtitle | The step that comes next. |
+| Subtitle | Possible follow-up work. Check the latest recommendation before acting. |
 
 ### `convertWindow`
 
@@ -312,14 +1155,14 @@ Every page, section, button, and dialog heading in the app. Edit the wording in
 | Field | Text |
 | --- | --- |
 | Title | Where this data moves |
-| Subtitle | The storage each table copies from, and where it lands. |
+| Subtitle | Source and managed storage locations are roots, not final table paths. |
 
 ### `runItYourself`
 
 | Field | Text |
 | --- | --- |
-| Title | Run it yourself |
-| Subtitle | Copy the command to run this step outside the app. |
+| Title | Schema preparation command |
+| Subtitle | Check the target and schema before use. This updates migration records without converting tables. |
 
 ### `burndown`
 
@@ -334,15 +1177,15 @@ Every page, section, button, and dialog heading in the app. Edit the wording in
 | Field | Text |
 | --- | --- |
 | Title | Tables by size |
-| Subtitle | Every external table by size, with copy time and downtime. |
+| Subtitle | External tables by size, with estimated copy and table switch times. |
 | Tooltip | Covers the whole estate in every state, not only the tables left. |
 
 ### `parallelWork`
 
 | Field | Text |
 | --- | --- |
-| Title | Fix in parallel |
-| Subtitle | Problems you can fix at any time, alongside the waves. |
+| Title | Review related work |
+| Subtitle | Check each issue’s scope and timing before acting. Shared jobs can affect several groups. |
 ## Workstreams
 
 ### `grid`
@@ -350,7 +1193,7 @@ Every page, section, button, and dialog heading in the app. Edit the wording in
 | Field | Text |
 | --- | --- |
 | Title | All workstreams |
-| Subtitle | Open a workstream to see its tables and the steps that fix them. |
+| Subtitle | Open a category to inspect its evidence and verification steps. Counts overlap across categories. |
 
 ### `unknown`
 
@@ -364,8 +1207,8 @@ Every page, section, button, and dialog heading in the app. Edit the wording in
 | Field | Text |
 | --- | --- |
 | Title | Step 1 · Scan your code |
-| Subtitle | Finds the file and line where code reads a table by storage path. |
-| Tooltip | Run it after profiling and after each fix. A table clears once the scan found its path before and no longer does. |
+| Subtitle | Look for storage paths in accessible code after assessment and after each fix. |
+| Tooltip | Recheck every source where the scan previously found the path. No matches alone cannot prove the issue is resolved. |
 
 ### `pathLocations`
 
@@ -379,7 +1222,7 @@ Every page, section, button, and dialog heading in the app. Edit the wording in
 | Field | Text |
 | --- | --- |
 | Title | If the code can’t change |
-| Subtitle | Use the table name first. Opt in to redirect only for existing code you cannot change. |
+| Subtitle | Use the table name first. Review redirect only for eligible consumers you cannot change. |
 | Tooltip | Redirect slows every access and keeps the old Delta log live. A new job on the path ends the opt-in. |
 
 ### `maintenance`
@@ -388,15 +1231,15 @@ Every page, section, button, and dialog heading in the app. Edit the wording in
 | --- | --- |
 | Title | Upkeep after converting |
 | Subtitle | Recommended upkeep for tables that are now managed. Nothing here runs on its own. |
-| Tooltip | Predictive Optimization turns on by itself after the convert. These steps turn on liquid clustering and retire old OPTIMIZE and VACUUM jobs. |
+| Tooltip | Check Predictive Optimization before retiring maintenance jobs. An enabled setting does not prove files were removed. |
 
 ### `compatEvidence`
 
 | Field | Text |
 | --- | --- |
 | Title | Find the tables |
-| Subtitle | Tables that tools outside Databricks read. They convert either way. |
-| Tooltip | Expand a row for the exact statement. Confidence is a guess unless the scan saw a path read. |
+| Subtitle | Check which external tools may read these tables. A warning alone does not block conversion. |
+| Tooltip | Confirm access with each reader team. Sampled lineage may miss readers. |
 
 ### `compatOpenApis`
 
@@ -412,7 +1255,7 @@ Every page, section, button, and dialog heading in the app. Edit the wording in
 | --- | --- |
 | Title | Before the convert |
 | Subtitle | Tell each reader team before the window. Path-based reads stop at the convert. |
-| Tooltip | Readers that already use the UC open APIs keep working. Record the decision here after the convert. |
+| Tooltip | Verify reader access and permissions even for tools using Unity Catalog open APIs. Record the decision after conversion. |
 
 ### `compatFgac`
 
@@ -452,52 +1295,52 @@ Every page, section, button, and dialog heading in the app. Edit the wording in
 | Title | Tables not yet authorized |
 | Subtitle | {grant} need someone else’s grant and {unchecked} are not checked yet. Authorize can grant {self}. |
 | Tooltip | Converting needs ownership or MANAGE on the table, its schema or its catalog. It also needs SELECT and MODIFY unless it owns the table. |
-| Technical detail | Read from the stored convert_authority checks (migration/authority.py). Authorize (job_03d) grants only what the convert identity can grant itself; cleanup (job_07) revokes only what it added. |
+| Technical detail | Read from convert_authority. job_03d grants only missing privileges. Revocation by job_07 requires separate confirm_execute approval. |
 
 ### `openActions`
 
 | Field | Text |
 | --- | --- |
 | Title | Open actions |
-| Subtitle | The actions that clear this workstream. You can edit the assignee and notes. |
+| Subtitle | Review each action and its evidence. Editing the assignee or notes does not clear a hold. |
 
 ### `openActionsAdvisory`
 
 | Field | Text |
 | --- | --- |
 | Title | Open actions |
-| Subtitle | This workstream is advice only. Fix the flagged tables by hand. |
+| Subtitle | Check the flagged tables even without a listed action. Confirm any manual work with the owner. |
 
 ### `streamingCockpit`
 
 | Field | Text |
 | --- | --- |
-| Title | Convert streaming waves |
-| Subtitle | Stop the streams, convert, then restart them. One wave at a time. |
-| Tooltip | Streaming waves never run together. A step turns green only when the app sees it happened. |
+| Title | Review streaming waves |
+| Subtitle | Choose one wave at a time. Pause, conversion, validation and restart need separate launches. |
+| Tooltip | Restart streaming readers and writers from their checkpoints after conversion. Verify each new run or pipeline update. |
 
 ### `writerJobs`
 
 | Field | Text |
 | --- | --- |
 | Title | Jobs that write here |
-| Subtitle | A write during the convert fails and must run again. No data is lost. |
-| Tooltip | You can pause scheduled and event jobs first. For notebooks and outside tools, pick a quiet time. |
+| Subtitle | Writes during conversion can fail. Coordinate a quiet period with all writers. |
+| Tooltip | Pausing a writer job can cancel active runs. Resuming its schedule does not resume cancelled runs. |
 
 ### `writerFreeze`
 
 | Field | Text |
 | --- | --- |
-| Title | Pause writer jobs |
-| Subtitle | Pauses scheduled and event writer jobs for one schema. Runs as a dry run first. |
+| Title | Preview workload pauses |
+| Subtitle | Preview the whole schema, including maintenance and streams. This does not pause workloads. |
 ## Blocked
 
 ### `list`
 
 | Field | Text |
 | --- | --- |
-| Title | Held-back tables |
-| Subtitle | Tables that cannot join a wave yet. Fix the reason, then re-profile. |
+| Title | Assessment holds |
+| Subtitle | Check every reason for each table. Verify the result after addressing a hold. |
 
 ### `blockedSection`
 
@@ -511,42 +1354,42 @@ Every page, section, button, and dialog heading in the app. Edit the wording in
 | Field | Text |
 | --- | --- |
 | Title | Needs review |
-| Subtitle | Held out of the plan until someone reviews them. Nothing is broken. |
+| Subtitle | Review the evidence for each hold before reassessing the table. |
 
 ### `noneBlocked`
 
 | Field | Text |
 | --- | --- |
-| Title | Nothing is blocked |
-| Subtitle | No table has a hard blocker right now. |
+| Title | No blockers listed |
+| Subtitle | No hard blockers were reported for this scope. Current checks still apply. |
 
 ### `noneReview`
 
 | Field | Text |
 | --- | --- |
-| Title | Nothing needs review |
-| Subtitle | No table is waiting for a review right now. |
+| Title | No review holds listed |
+| Subtitle | No review holds were reported for this scope. Check coverage if you expected more tables. |
 
 ### `groupNoFix`
 
 | Field | Text |
 | --- | --- |
 | Title | What to do |
-| Subtitle | Each table has its own fix in its row below. |
+| Subtitle | Check the recorded instructions where available. Ask the responsible team about missing evidence. |
 ## Waves
 
 ### `board`
 
 | Field | Text |
 | --- | --- |
-| Title | The current plan |
-| Subtitle | One row per wave. Open a wave to see its tables and convert it. |
+| Title | Available groups |
+| Subtitle | Open one wave to review its tables and remaining work. Plan order does not schedule a conversion. |
 
 ### `convertWindows`
 
 | Field | Text |
 | --- | --- |
-| Title | Safe times to convert |
+| Title | Estimated write windows |
 | Subtitle | How long each wave has before its next expected write. Advice only. |
 ## Convert
 
@@ -554,22 +1397,22 @@ Every page, section, button, and dialog heading in the app. Edit the wording in
 
 | Field | Text |
 | --- | --- |
-| Title | Check and convert |
-| Subtitle | Check a schema, then convert its ready tables. |
+| Title | Schema checks and wave reviews |
+| Subtitle | A schema check updates migration records. Conversion is a separate decision for one wave. |
 
 ### `readiness`
 
 | Field | Text |
 | --- | --- |
 | Title | Check a schema |
-| Subtitle | Start here. Returns go or no-go for one schema, and converts nothing. |
+| Subtitle | Check readiness across one schema. The result does not approve conversion. |
 
 ### `byScope`
 
 | Field | Text |
 | --- | --- |
-| Title | Convert a scope |
-| Subtitle | Pick a schema or a wave, then convert its ready tables. |
+| Title | Review conversion |
+| Subtitle | Select one wave from the current plan. Check its tables, exclusions and affected workloads. |
 
 ### `preview`
 
@@ -582,31 +1425,31 @@ Every page, section, button, and dialog heading in the app. Edit the wording in
 
 | Field | Text |
 | --- | --- |
-| Title | Undo a convert |
-| Subtitle | Undo one table or one wave, within 14 days of the convert. |
+| Title | Review rollback eligibility |
+| Subtitle | Check one converted table or a historical wave against its original deadlines. |
 
 ### `rollback`
 
 | Field | Text |
 | --- | --- |
 | Title | Roll back |
-| Subtitle | Turns a converted table or wave back into an external table. |
-| Tooltip | Only possible within 14 days. Your reason is saved with the record. |
+| Subtitle | Review eligible tables and skipped members before requesting rollback. |
+| Tooltip | Check each deadline, type the displayed target and give a reason. A wave can partially succeed. |
 
 ### `cleanupGroup`
 
 | Field | Text |
 | --- | --- |
 | Title | Clean up old files |
-| Subtitle | Frees storage once the 14 days have passed. This cannot be undone. |
+| Subtitle | Review one eligible table after its cleanup deadline. VACUUM is irreversible. |
 
 ### `cleanup`
 
 | Field | Text |
 | --- | --- |
 | Title | Clean up one table |
-| Subtitle | Removes the old external files for one checked table, after 14 days. |
-| Tooltip | Ends any chance of rollback for that table. Tables with automatic upkeep are cleaned on their own. |
+| Subtitle | Review a validated table before permanently removing old external files. |
+| Tooltip | The request sends the exact table name and approval, with no cycle digest. It cannot lock this conversion cycle. |
 ## Gate
 
 ### `readiness`
@@ -614,22 +1457,22 @@ Every page, section, button, and dialog heading in the app. Edit the wording in
 | Field | Text |
 | --- | --- |
 | Title | Readiness |
-| Subtitle | A check has looked at every table in this scope and saved the result. |
+| Subtitle | Review recorded checks and missing evidence. Only the job can check live conditions. |
 
 ### `ownership`
 
 | Field | Text |
 | --- | --- |
 | Title | Permissions |
-| Subtitle | Converting needs ownership or MANAGE, plus SELECT and MODIFY. Ownership never changes. |
-| Tooltip | Authorize adds only the missing grants, and cleanup removes them. Convert stops before any change if a table is still not authorized. |
+| Subtitle | Check ownership or MANAGE and required read and write grants. Ownership never changes. |
+| Tooltip | Authorize adds only missing grants. Removing them requires separate approval in Jobs, not cleanup approval in the app. |
 
 ### `freeze`
 
 | Field | Text |
 | --- | --- |
 | Title | Pause |
-| Subtitle | Upkeep jobs pause and streams stop, so the convert copies a still table. |
+| Subtitle | Pause maintenance, writers and streams separately. Check that no conflicting work remains active. |
 
 ### `readersUndecided`
 
@@ -675,30 +1518,30 @@ Every page, section, button, and dialog heading in the app. Edit the wording in
 | Field | Text |
 | --- | --- |
 | Title | What changes |
-| Subtitle | The current plan is replaced, and every wave gets a new id. |
-| Tooltip | A convert or rollback aimed at the old plan will no longer find its wave. |
-| Technical detail | Mints a new plan_run_id, so old (plan_run_id, wave_id) pairs stop matching. job_02 refuses while any wave is CONVERTING. |
+| Subtitle | Replanning replaces the current plan. Wave IDs may repeat. |
+| Tooltip | Conversion needs the current plan. For wave rollback, use both original IDs from the conversion run. |
+| Technical detail | job_02 issues a new plan_run_id. Historical rollback uses the original plan_run_id and wave_id. |
 
 ### `writerCoverage`
 
 | Field | Text |
 | --- | --- |
 | Title | Writer pauses by wave |
-| Subtitle | Whether each wave’s writer jobs were confirmed paused. |
+| Subtitle | Recorded writer checks for each wave. These results do not show live job status. |
 
 ### `writerCoverageNone`
 
 | Field | Text |
 | --- | --- |
-| Title | Writer pauses not checked yet |
-| Subtitle | No wave has a result yet. The convert job checks before it changes a table. |
+| Title | No writer checks listed |
+| Subtitle | No results are available here. Confirm writer activity with the owners. |
 
 ### `waveDataMoves`
 
 | Field | Text |
 | --- | --- |
 | Title | Where this wave’s data moves |
-| Subtitle | Each table’s current location and its new managed location. |
+| Subtitle | Source and managed storage locations are roots, not final table paths. |
 
 ### `genieTry`
 
@@ -733,15 +1576,15 @@ Every page, section, button, and dialog heading in the app. Edit the wording in
 | Field | Text |
 | --- | --- |
 | Title | How each reader connects |
-| Subtitle | Pick open APIs unless a reader cannot use them. Those tables need Compatibility Mode. |
+| Subtitle | Check open APIs first. Consider read-only Compatibility Mode only for eligible fallback readers. |
 ## Bulk
 
 ### `batches`
 
 | Field | Text |
 | --- | --- |
-| Title | Batches that run together |
-| Subtitle | Waves that are safe to convert at the same time, up to {max} at once. |
+| Title | Waves grouped into batches |
+| Subtitle | The planner groups up to {max} waves for parallel conversion. Check shared workloads first. |
 | Tooltip | Each batch runs the same steps as one wave, with one launch per step. Streaming waves run one at a time. |
 ## Freeze
 
@@ -749,48 +1592,153 @@ Every page, section, button, and dialog heading in the app. Edit the wording in
 
 | Field | Text |
 | --- | --- |
-| Title | What will pause |
-| Subtitle | What pauses for {scope} before the convert. Items marked Manual are yours to stop. |
-| Tooltip | Everything the app pauses restarts on its own after the convert. |
-| Technical detail | Runs job_03c_freeze. Restored by job_05b_unfreeze_verify. |
+| Title | Possible workload impact |
+| Subtitle | The list covers all of {scope}. A group may affect other tables through shared jobs. |
+| Tooltip | Coordinate manual stops with their owners. Launch restart separately and verify each affected workload. |
+| Technical detail | Reads freeze_plan_for_scope. |
 
 ### `paused`
 
 | Field | Text |
 | --- | --- |
-| Title | Paused right now |
-| Subtitle | Streams and jobs paused for a convert. Each stays here until it restarts. |
+| Title | Pause and restore records |
+| Subtitle | Each row covers one table or schema. Shared jobs can appear several times. |
 ## Runs
 
 ### `active`
 
 | Field | Text |
 | --- | --- |
-| Title | Running now |
-| Subtitle | Jobs running right now. Each one links to Databricks. |
+| Title | Submitted and active jobs |
+| Subtitle | Match the job and parent run ID to the ones you saved. |
 
 ### `allJobs`
 
 | Field | Text |
 | --- | --- |
 | Title | Recent job runs |
-| Subtitle | Every migration job’s recent runs, newest first. Each one links to Databricks. |
-| Tooltip | Includes the jobs that change no tables, like the profiler and the planner. |
+| Subtitle | Recent Jobs records and runs tracked in this tab. A missing run may still have changed tables. |
+
+### `current`
+
+| Field | Text |
+| --- | --- |
+| Title | Current table state |
+| Subtitle | Estate inventory, not the result of a run. |
 
 ### `stageRuns`
 
 | Field | Text |
 | --- | --- |
-| Title | Convert and check runs |
-| Subtitle | The latest 100 runs, including runs that had nothing to do. |
-| Tooltip | The history below lists only per-table changes. |
+| Title | Stage records |
+| Subtitle | Up to 100 summaries from conversion and readiness checks. These counts cannot verify an operation. |
 
 ### `history`
 
 | Field | Text |
 | --- | --- |
-| Title | What changed |
-| Subtitle | Every recorded change, newest first. Filter by schema or wave. |
+| Title | Recorded actions |
+| Subtitle | Up to 200 events. An event cannot confirm the outcome of a whole run. |
+
+### `names`
+
+| Field | Text |
+| --- | --- |
+| profiler | Profiler |
+| source_scan | Source scan |
+| wave_planner | Wave planner |
+| conductor | Recommendations and team pins |
+| dry_run | Readiness check |
+| compaction_scan | Compaction scan |
+| freeze | Workload pause |
+| lease_ownership | Authorize |
+| convert | Conversion |
+| validate | Validation |
+| unfreeze_verify | Restart and verify |
+| rollback | Rollback |
+| cleanup | Cleanup |
+| reshare | Re-share |
+| enable_compat | External readers |
+| enable_optimization | Optimization |
+| campaign | Schema readiness |
+| bulk_freeze | Bulk pause |
+| bulk_convert | Bulk conversion |
+| bulk_validate | Bulk validation |
+| bulk_unfreeze | Bulk restart and verify |
+
+### `labels`
+
+| Field | Text |
+| --- | --- |
+| jobs | Jobs status |
+| submitted | Submitted |
+| While running | Running |
+| terminating | Stopping |
+| finished | Job finished |
+| failed | Failed |
+| cancelled | Cancelled |
+| taskFailures | Job finished with task failures |
+| uncertain | Submission uncertain |
+| unavailable | Status unavailable |
+| operation | Operation outcome |
+| unverified | Operation not verified here |
+| inspect | Inspect run |
+| validation | Data validation |
+| restoration | Workload restoration |
+| restartUnknown | Restart not verified |
+| verify | How to verify a run |
+| workloads | Inspect workloads |
+| remaining | Review remaining work |
+| stageEmpty | No stage records available |
+| auditEmpty | No audit events available |
+| stageUnknown | No positive counts reported |
+| stageCounts | Recorded counts |
+| scan | Path usage scan |
+| redirect | Path redirect decision |
+
+### `hints`
+
+| Field | Text |
+| --- | --- |
+| missingLink | Use this parent run ID in Jobs. |
+| checksUnknown | Checks not verified for this run |
+| changed | A failed or cancelled job may have changed tables. |
+| mcp | Check this exact run with Genie Code (optional) |
+| inventoryUnknown | Inventory unavailable. |
+| checking | Checking active jobs… |
+| empty | No active jobs in the latest response. |
+| historyEmpty | No runs in the latest history response. |
+
+### `messages`
+
+| Field | Text |
+| --- | --- |
+| inspectOnly | Inspect the original run. Do not repeat or repair work to obtain evidence. |
+| convert | Check each selected wave and its table results. |
+| readiness | Match accepted checks to dry_run_operation_id for this attempt. |
+| validate | Match validation_operation_id and the conversion cycle to all eight accepted checks. |
+| bulkValidation | Check each selected schema, not each wave. |
+| statusOnly | Jobs status only. This job has no verified operation result here. |
+| freeze | Check each workload’s recorded pause and live state. |
+| rollback | Check the rollback audit and live table state, then verify stream restarts separately. |
+| cleanup | Cleanup has no operation seal. Inspect its audit and live state. |
+| stale | Cannot check active jobs. Listed runs are previous observations. |
+| historyUnavailable | Cannot load job history. Only previous observations from this tab are available. |
+| uncertainHelp | Compare the request and job details in Jobs. The latest run may belong to someone else. |
+| checks | A failed required check leaves a table CONVERTED. Warnings can leave it VALIDATED with restarts pending. |
+| evidence | Only accepted checks linked to the exact operation identify its results. Current state cannot explain an attempt. |
+| restore | Verify each affected stream’s new run or update for this conversion. A restored schedule does not prove a run started. |
+| pending | After validation, check outstanding restarts, sharing, external readers and optimization. |
+| stageGap | An interrupted or refused job may have no summary. Inspect its parent run in Jobs. |
+| auditGap | Missing events do not rule out changes. Inspect the original run. |
+
+### `guidance`
+
+| Field | Text |
+| --- | --- |
+| mcpHelp | Use both values below. Read jobs.state and jobs.result_state separately from operation.outcome. Do not infer a verdict from samples. |
+| receipt | Require a verified run seal covering every expected child. Match workspace, job, parent run, repair, stage and task attempts. Missing evidence means unknown. |
+| restart | Verify each restore against its operation and affected conversion cycles. For each stream, check the new run or update ID. A preview does not prove a restart. |
 ## Coverage
 
 ### `reconciled`
@@ -828,8 +1776,8 @@ Every page, section, button, and dialog heading in the app. Edit the wording in
 
 | Field | Text |
 | --- | --- |
-| Title | Writer jobs paused |
-| Subtitle | For each wave, whether the app confirmed its writer jobs were paused. |
+| Title | Recorded writer checks |
+| Subtitle | Review the last writer check for each wave. Verify current activity with the owners. |
 | Tooltip | The convert job checks again before it changes a table. Notebooks and user queries cannot be paused. |
 | Technical detail | Read from wave_gate_latest. The same signal the convert step enforces. |
 ## Dashboard
@@ -847,7 +1795,7 @@ Every page, section, button, and dialog heading in the app. Edit the wording in
 | Field | Text |
 | --- | --- |
 | Title | Steps to run by hand |
-| Subtitle | Blocking steps first, then in order. Each shows the exact command. |
+| Subtitle | Review blocking work first. Check available instructions and resolve missing details before acting. |
 ## Settings
 
 ### `connection`
@@ -855,23 +1803,23 @@ Every page, section, button, and dialog heading in the app. Edit the wording in
 | Field | Text |
 | --- | --- |
 | Title | Connection |
-| Subtitle | Where the app reads and writes, and whether Genie is on. Set in server config. |
+| Subtitle | Check the catalog, schema and dashboard. Genie is optional for migration. |
 
 ### `queryHealth`
 
 | Field | Text |
 | --- | --- |
 | Title | Query health |
-| Subtitle | Every read query, run once against the target. |
+| Subtitle | Inspect selected reads as the app. They cannot verify job compatibility or conversion rights. |
 
 ### `grants`
 
 | Field | Text |
 | --- | --- |
 | Title | The app’s own access |
-| Subtitle | What the app’s service principal needs to read the control tables. Setup grants it. |
-| Tooltip | The app checks these grants but never runs them. What the migration jobs need is under Permissions, above. |
-| Technical detail | Checked with SHOW GRANTS as the app service principal. The setup job grants them. The app never runs a GRANT or changes a table owner. |
+| Subtitle | Check the app’s access to migration records separately from the jobs’ permissions. |
+| Tooltip | The app’s own identity cannot grant these rights. Review missing permissions with the installer. |
+| Technical detail | Checked with SHOW GRANTS as the app service principal. Installer-approved grants use the signed-in user’s identity. |
 
 ### `grantsTier1`
 
@@ -886,9 +1834,9 @@ Every page, section, button, and dialog heading in the app. Edit the wording in
 | Field | Text |
 | --- | --- |
 | Title | Permissions |
-| Subtitle | What the migration jobs need. You check and grant it here, with your own rights. |
-| Tooltip | Each grant is recorded first, then run, then checked. The app never changes a table owner. |
-| Technical detail | GET /api/permissions previews the plan. POST /api/permissions/grant and /hand-back run it as the signed-in user, pinned to plan_id. |
+| Subtitle | The signed-in installer reviews grants for the deployed job identity. The app identity never grants or revokes. |
+| Tooltip | Each grant is recorded first, then run, then checked. Stop if the job identity changed. |
+| Technical detail | GET /api/permissions previews separate plans. Grant uses plan_id. Hand back uses handback.plan_id. |
 
 ### `permissionsRights`
 
@@ -902,7 +1850,7 @@ Every page, section, button, and dialog heading in the app. Edit the wording in
 | Field | Text |
 | --- | --- |
 | Title | Who runs the jobs |
-| Subtitle | Every grant goes to this identity. The jobs run as the person who deployed them unless you choose a service principal. |
+| Subtitle | Check the deployed job identity against the grant plan. Jobs run as the deployer by default. |
 | Technical detail | Set with the jobs_run_as bundle variable or the installer jobs_identity option, then redeploy. |
 
 ### `permissionsScope`
@@ -910,16 +1858,16 @@ Every page, section, button, and dialog heading in the app. Edit the wording in
 | Field | Text |
 | --- | --- |
 | Title | Where the jobs have access |
-| Subtitle | The schemas the jobs can read and convert. Access here does not pick what converts. |
-| Tooltip | The profiler finds the tables and the wave plan groups them. Nothing converts until you launch a wave. |
-| Technical detail | With nothing saved yet, it covers everything you can grant on. Remove a row to narrow, or tick more below to add them. |
+| Subtitle | Permission scopes do not choose assessment filters, a pilot group or a conversion target. |
+| Tooltip | Blank scopes keep stored scopes. With none stored, review all grantable scopes with visible external tables. |
+| Technical detail | A catalog.* scope covers the catalog. Removing a proposed scope does not issue REVOKE. |
 
 ### `permissionsPicker`
 
 | Field | Text |
 | --- | --- |
 | Title | Schemas you can see |
-| Subtitle | Schemas with external tables your account can see. Tick the ones to give the jobs access to. |
+| Subtitle | Select visible schemas with external tables for the grant preview. Removing a proposal does not revoke rights. |
 | Technical detail | Listed with your sign-in, so it shows only what you can see. Ticked schemas join the plan below. |
 
 ### `permissionsConvert`
@@ -927,37 +1875,135 @@ Every page, section, button, and dialog heading in the app. Edit the wording in
 | Field | Text |
 | --- | --- |
 | Title | Convert rights |
-| Subtitle | MANAGE on a schema lets the jobs convert it. It is handed back at the end. |
-| Tooltip | Each table is checked before it converts: ownership or MANAGE, plus SELECT and MODIFY. Ownership never changes. |
+| Subtitle | Schema MANAGE alone does not prove convert permission. Installer handback requires separate approval. |
+| Tooltip | Check catalog and schema access, ownership or MANAGE, and required read and write grants. Ownership never changes. |
 
 ### `permissionsPlan`
 
 | Field | Text |
 | --- | --- |
 | Title | Plan |
-| Subtitle | The grants still missing. Grant the ones you can, and send the rest. |
+| Subtitle | Review the exact grant plan and any unchecked permissions. Confirm only the plan you previewed. |
 
 ### `permissionsUnchecked`
 
 | Field | Text |
 | --- | --- |
 | Title | Not checked from the app |
-| Subtitle | The app can’t read these, so they may already be in place. The CLI check reads them as you. |
+| Subtitle | Unverified access is not proof of missing permissions. Check with the installer before acting. |
 
 ### `permissionsFinish`
 
 | Field | Text |
 | --- | --- |
-| Title | Finish install |
-| Subtitle | The control tables do not exist yet. Run the installer from a notebook or the CLI. |
+| Title | Check the installation |
+| Subtitle | Verify the deployment and control schema with the installer. Missing records alone cannot confirm a first install. |
 
 ### `permissionsCannotAct`
 
 | Field | Text |
 | --- | --- |
-| Title | Approve SQL access first |
-| Subtitle | The app checks and grants with your sign-in, which has no SQL access yet. |
+| Title | Check installer access |
+| Subtitle | The app cannot check permissions with this sign-in. Review the reported reason with the installer. |
 ## How
+
+### `safetyRail`
+
+| Field | Text |
+| --- | --- |
+| Title | Six checks before acting |
+| Subtitle | Confirm the evidence with the people responsible for each change. |
+
+### `waveJourney`
+
+| Field | Text |
+| --- | --- |
+| Title | One wave, end to end |
+| Subtitle | Brackets mark steps that depend on the wave. Each action needs your approval. |
+
+### `wavesModule`
+
+| Field | Text |
+| --- | --- |
+| Title | Schemas and waves |
+| Subtitle | Check readiness by schema. Review one wave at a time before converting. |
+
+### `buckets`
+
+| Field | Text |
+| --- | --- |
+| Title | Buckets and size limits |
+| Subtitle | Try different limits on a sample plan. One large table can exceed the size limit. |
+
+### `focusOrder`
+
+| Field | Text |
+| --- | --- |
+| Title | Focus and team priorities |
+| Subtitle | Focus on one schema for yourself. Pin a schema to change the team recommendation order. |
+
+### `workstreamTimeline`
+
+| Field | Text |
+| --- | --- |
+| Title | Where each one fits |
+| Subtitle | Filter these examples, then choose a step to see the work before and after conversion. |
+
+### `workstreamsModule`
+
+| Field | Text |
+| --- | --- |
+| Title | Workstreams |
+| Subtitle | See which issues need an owner, a separate job or evidence that the work finished. |
+
+### `pathAccess`
+
+| Field | Text |
+| --- | --- |
+| Title | Use the table name |
+| Subtitle | Replace storage paths in consumer code. Check the scan results before reviewing the plan. |
+
+### `actionQueue`
+
+| Field | Text |
+| --- | --- |
+| Title | Track work around conversion |
+| Subtitle | One table can have several issues. One job can affect several tables. |
+
+### `directModule`
+
+| Field | Text |
+| --- | --- |
+| Title | Run it directly |
+| Subtitle | Explore preparation commands and previews. Follow the review procedures for changes. |
+
+### `commandBuilder`
+
+| Field | Text |
+| --- | --- |
+| Title | Explore a stage |
+| Subtitle | Build a preparation example or preview. Conversion, rollback and cleanup need fresh reviews. |
+
+### `threeWays`
+
+| Field | Text |
+| --- | --- |
+| Title | Choose a starting point |
+| Subtitle | These examples do not start jobs or check your workspace. |
+
+### `reviews`
+
+| Field | Text |
+| --- | --- |
+| Title | Find the right review |
+| Subtitle | Opening a review changes nothing. Check the scope and impact before deciding. |
+
+### `stepGuides`
+
+| Field | Text |
+| --- | --- |
+| Title | Step-by-step guides |
+| Subtitle | Read a recommendation, prepare one schema or follow a group through the jobs. |
 
 ### `hub`
 
@@ -967,26 +2013,12 @@ Every page, section, button, and dialog heading in the app. Edit the wording in
 | Subtitle | You convert external tables to managed in small groups called waves. You approve each change. |
 | Tooltip | The app shows state and starts jobs. It never changes a table itself. |
 
-### `waveJourney`
-
-| Field | Text |
-| --- | --- |
-| Title | One wave, end to end |
-| Subtitle | Every wave takes the same steps. Optional steps run only when needed. |
-
 ### `atAGlance`
 
 | Field | Text |
 | --- | --- |
 | Title | The migration at a glance |
 | Subtitle | Scroll to follow one table from start to finish. |
-
-### `safetyRail`
-
-| Field | Text |
-| --- | --- |
-| Title | Six rules that never bend |
-| Subtitle | The safety rules every job follows. |
 
 ### `goDeeper`
 
@@ -1013,51 +2045,8 @@ Every page, section, button, and dialog heading in the app. Edit the wording in
 
 | Field | Text |
 | --- | --- |
-| Title | Undo: the safety net |
-| Subtitle | Undo a convert within 14 days if something looks wrong. |
-
-### `workstreamsModule`
-
-| Field | Text |
-| --- | --- |
-| Title | Workstreams |
-| Subtitle | Some tables need extra care before or after they convert. The app runs what it safely can. |
-
-### `workstreamTimeline`
-
-| Field | Text |
-| --- | --- |
-| Title | Where each one fits |
-| Subtitle | Filter the tracks, then pick a step. See what the app runs and what you do. |
-
-### `pathAccess`
-
-| Field | Text |
-| --- | --- |
-| Title | Path-based access, up close |
-| Subtitle | The most common blocker. Change the storage path in your code to the table name. |
-| Tooltip | The table is held for review until its code uses the table name. It clears on its own after that. |
-
-### `actionQueue`
-
-| Field | Text |
-| --- | --- |
-| Title | One list for all work |
-| Subtitle | Each problem the scan finds becomes one item on a single list. |
-
-### `wavesModule`
-
-| Field | Text |
-| --- | --- |
-| Title | Schemas and waves |
-| Subtitle | Tables convert in small, ordered groups called waves. Each run stays safe and easy to review. |
-
-### `buckets`
-
-| Field | Text |
-| --- | --- |
-| Title | Buckets and size limits |
-| Subtitle | Tables sort into six buckets, then split so no wave gets too big. Try a smaller limit. |
+| Title | Rollback eligibility |
+| Subtitle | Review historical evidence before the rollback deadline. Cleanup has a separate deadline. |
 
 ### `schemaVsWave`
 
@@ -1087,20 +2076,12 @@ Every page, section, button, and dialog heading in the app. Edit the wording in
 | Title | One schema at a time |
 | Subtitle | The same path, for one schema you pick, one wave after another. |
 
-### `focusOrder`
-
-| Field | Text |
-| --- | --- |
-| Title | One schema, and team priorities |
-| Subtitle | Walk one schema wave by wave, or put schemas first for the whole team. |
-| Tooltip | Both follow the same order. Work already in flight always goes first. |
-
 ### `freezeBracket`
 
 | Field | Text |
 | --- | --- |
 | Title | Pausing jobs around the convert |
-| Subtitle | Upkeep jobs and streams pause before the convert and restart after it. |
+| Subtitle | Pause workloads before conversion. Launch restart separately and verify each new stream run. |
 
 ### `whoCanConvert`
 
@@ -1114,35 +2095,14 @@ Every page, section, button, and dialog heading in the app. Edit the wording in
 | Field | Text |
 | --- | --- |
 | Title | Authorize the convert |
-| Subtitle | Authorize grants only what the convert is missing. Cleanup removes those grants. |
-
-### `directModule`
-
-| Field | Text |
-| --- | --- |
-| Title | Run it directly |
-| Subtitle | Run the same jobs without the app, from the command line or a notebook. |
-
-### `commandBuilder`
-
-| Field | Text |
-| --- | --- |
-| Title | Build a command |
-| Subtitle | Pick a job and a scope, then copy the exact command. Bad choices are caught here. |
-
-### `threeWays`
-
-| Field | Text |
-| --- | --- |
-| Title | Three ways to run jobs |
-| Subtitle | The app, the command line, or a notebook. The jobs are the same. |
+| Subtitle | Authorize grants only missing permissions. Removing those grants requires separate approval in Jobs. |
 
 ### `adhocVsEstate`
 
 | Field | Text |
 | --- | --- |
-| Title | One table or every table |
-| Subtitle | The same jobs fix one table or convert a whole schema at a time. |
+| Title | Choose the review scope |
+| Subtitle | Review one current wave or a complete batch. Schema checks do not select conversion targets. |
 
 ### `headlessGates`
 
@@ -1151,38 +2111,230 @@ Every page, section, button, and dialog heading in the app. Edit the wording in
 | Title | The checks still apply |
 | Subtitle | Without the app, the jobs run the same safety checks. |
 
-### `stepGuides`
+### `labels`
 
 | Field | Text |
 | --- | --- |
-| Title | Step-by-step guides |
-| Subtitle | Follow one guide end to end. You only need to open a notebook. |
-| Tooltip | Each step names the job and the exact setting. The jobs hold the safety checks, so the guides are safe to follow. |
+| discover | Discover external tables |
+| plan | Plan groups of tables |
+| prepare | Check readiness |
+| freeze | Pause affected workloads |
+| lease | Grant missing permissions |
+| convert | Review conversion |
+| validate | Verify results |
+| unfreeze | Restart and verify |
+| reshare | Re-share |
+| compat | External readers |
+| optimize | Review optimization |
+| next | Review remaining work |
+| rollback | Review historical rollback |
+| recovery | Inspect the original operation |
+| cleanup | Review irreversible cleanup |
+| grants | Review grant removal |
+| bulk | Review a complete batch |
+| app | Guided app |
+| cli | Command line |
+| cockpit | Cockpit notebooks |
+| briefing | Read the briefing |
+| focus | Focus on one schema |
+| pins | Set team priorities |
+| manual | Find manual work |
+| setup | Check the deployment |
+| scan | Locate path access |
+| maintenance | Refresh maintenance evidence |
+| example | Preparation example |
+| preview | Preview only |
+| review | Review required |
+| procedure | Read the procedure |
+| sample | Example, not live status |
+| otherSteps | Other steps |
+| nonBlocking | Not a queue blocker |
+| verifyRollback | Verify after rollback |
+| readers | Streaming readers and writers |
+| sharing | Delta Sharing |
+| approval | Review in Jobs |
+| permissions | Convert permission |
+| retirement | Maintenance jobs |
+| recommendation | Recompute recommendation |
+| previewOptimization | Preview Predictive Optimization |
+| oneStage | One stage |
+| walkthrough | Stage walkthrough |
+| copy | Copy example |
+| defaultOption | Use deployed default |
+| planCheck | Check the plan |
+| inProgress | Inspect work in progress |
+| finishing | Finish a converted wave |
+| planOrder | Check plan order |
+
+### `hints`
+
+| Field | Text |
+| --- | --- |
+| force | Read table history again. |
+| source | Look for storage paths in accessible code. |
+| finish | Preview work, deferral with a reason or reopening. |
+| optimization | Include enabling it where it is off. |
+| clustering | Preview clustering separately from Predictive Optimization. |
+| dryRun | Assess a sample schema without converting. |
+| recommendation | Update migration records without starting the next step. |
+| filters | Check deployed filters. They may cover several waves. |
+| planning | Do not replan during active or unresolved work. |
+| maintenance | Use one exact catalog.schema. This is not a full assessment. |
+| shared | Review shared jobs and verify their workspace before any pause. |
+| pins | Review team priorities separately on Migration. |
+| locations | Choose a distinct empty location for each managed table. |
+
+### `guidance`
+
+| Field | Text |
+| --- | --- |
+| assessment | Assessment updates only migration records, not source tables. |
+| runtime | Serverless or DBR 17.3 LTS+ |
+| maintenance | Confirm the compaction pause and VACUUM window separately. Check every reviewed table across all clients, including other workspaces and external tools. Require no VACUUM during lookback (default 120 minutes), none active or scheduled through conversion. Logs can be incomplete and this does not authorize VACUUM. |
+| review | Review one current wave, including skipped tables and shared workloads. In Bulk convert, review the complete batch, including finished waves. Select an isolated streaming wave explicitly. |
+| outcome | Inspect the exact run. Jobs status, operation outcome, data validation and workload restoration are separate facts. A failed job may have changed tables. |
+| uncertain | If the result is uncertain, stop new launches and inspect the original run. Do not retry, replay or clear an owner. |
+| restart | Restart every affected streaming reader and writer from its checkpoint. Verify a new run or update. Never use a full refresh. |
+| forward | Keep prior pauses in place. A previously enabled maintenance-only job may stay paused only after every dependent table migrates. Predictive Optimization must cover them all. A restored schedule does not prove a new run. |
+| optimize | Check Predictive Optimization first. You can approve enabling it and automatic liquid clustering for eligible tables. “Skip clustering for now” leaves tables unchanged and keeps the statements in the runbook. |
+| history | Review one exact table or the original plan ID and wave ID together. Historical membership comes from successful conversion records, not today’s plan. |
+| recovery | Stop launches and confirm the original worker stopped. The migration owner must use Jobs: preview one full_name with recover_operation_id and no digest. Use the original operation ID, never a wave, run or cycle ID. Separately approve the same table and operation with fresh complete review, digest and reason. |
+| deadlines | UTC: Start rollback strictly before the proven conversion intent start plus 336 hours. Start cleanup strictly after the proven conversion success end plus 336 hours. Neither command can start at either deadline, between them or without proven bounds. Starting a job does not reserve time. |
+| deployment | Before even a preview, verify the deployed jobs, notebooks and control tables with the owner. For rollback and cleanup, check the cycle-v1 deployment. The tag alone is not enough. |
+| cleanup | Separately approve irreversible VACUUM for one eligible, validated table only. Recheck identity and timing because the request has no cycle digest. The job checks that Predictive Optimization is off. A skip does not prove files were removed. |
+| grants | Removing grants added by Authorize needs separate approval in Jobs. Installer permissions have their own handback. |
+| example | Check the target, profile, deployed defaults and scope before using this example. |
+| preview | Preview only. The job can update migration records. |
+| path | The scan can locate accessible code. It never edits it. No matches alone cannot prove the path is gone. |
+| sample | This example only changes the diagram. The planner groups tables but never converts them. Default limits are 300 tables and 25 TB. Streaming waves stay isolated. |
+
+### `links.overview`
+
+| Field | Text |
+| --- | --- |
+| Button | Migration |
+| Description | Check the current recommendation and any unresolved work. |
+
+### `links.tables`
+
+| Field | Text |
+| --- | --- |
+| Button | Tables |
+| Description | Look up an exact name or browse planned groups. |
+
+### `links.held`
+
+| Field | Text |
+| --- | --- |
+| Button | Needs attention |
+| Description | Find held tables and review their reasons. |
+
+### `links.convert`
+
+| Field | Text |
+| --- | --- |
+| Button | Convert (expert) |
+| Description | Find one current wave and review its impact. |
+
+### `links.runs`
+
+| Field | Text |
+| --- | --- |
+| Button | Activity |
+| Description | Inspect the original run and task results. |
+
+### `links.workloads`
+
+| Field | Text |
+| --- | --- |
+| Button | Workload inspection |
+| Description | Check recorded pauses and restart evidence. |
+
+### `links.manual`
+
+| Field | Text |
+| --- | --- |
+| Button | Do by hand |
+| Description | Review unresolved work and manual instructions. |
+
+### `reviews`
+
+| Field | Text |
+| --- | --- |
+| convert | Review conversion |
+| bulk | Review a complete batch |
+| workloads | Inspect workload records |
+| results | Inspect an exact run |
+| rollback | Review historical rollback |
+| recovery | Inspect the original operation |
+| cleanup | Review irreversible cleanup |
+
+### `rule 1`
+
+| Field | Text |
+| --- | --- |
+| Title | Check the exact group |
+| Tooltip | Recheck members and exclusions if the plan changes. A schema is not conversion approval. |
+
+### `rule 2`
+
+| Field | Text |
+| --- | --- |
+| Title | Confirm workload impact |
+| Tooltip | Check shared jobs and manual writers. Conversion does not pause them. |
+
+### `rule 3`
+
+| Field | Text |
+| --- | --- |
+| Title | Check both maintenance risks |
+| Tooltip | Confirm compaction and VACUUM separately. Quiet logs are not proof. |
+
+### `rule 4`
+
+| Field | Text |
+| --- | --- |
+| Title | Verify new stream runs |
+| Tooltip | Restart readers and writers from their checkpoints. Validation alone is not enough. |
+
+### `rule 5`
+
+| Field | Text |
+| --- | --- |
+| Title | Inspect uncertain results |
+| Tooltip | If the result is uncertain, stop new launches and inspect the original run. Do not retry, replay or clear an owner. |
+
+### `rule 6`
+
+| Field | Text |
+| --- | --- |
+| Title | Check both deadlines |
+| Tooltip | Use the original UTC evidence. A job launch does not reserve time for rollback. |
 ## Workstreams
 
 ### `streaming`
 
 | Field | Text |
 | --- | --- |
-| Title | Streaming writers |
-| Subtitle | Tables written by a stream. Stop the stream before the convert. |
-| Tooltip | Restart every stream after the convert. The app can stop and restart attributed streams for you. |
+| Title | Streaming readers and writers |
+| Subtitle | Stop affected streams before conversion. Restart every reader and writer from its checkpoint afterward. |
+| Tooltip | Verify each new run or pipeline update. Never use a full refresh. |
 
 ### `external_writer`
 
 | Field | Text |
 | --- | --- |
 | Title | External writers |
-| Subtitle | Tables written by a tool outside Databricks. Pause the writer first. |
-| Tooltip | Managed tables accept writes only from Databricks. Move or retire the outside writer. |
+| Subtitle | An external writer can block conversion even without a listed action. |
+| Tooltip | Identify unknown writers with the table owner. Move or retire outside writes before reassessing the schema. |
 
 ### `path_access`
 
 | Field | Text |
 | --- | --- |
 | Title | Path-based access |
-| Subtitle | Code that reads a table by its storage path. Switch it to the table name. |
-| Tooltip | Every path consumer holds the table until its code uses the name. For eligible Databricks jobs, you may opt in to path-based redirect. |
+| Subtitle | Switch reads and writes from storage paths to table names. Verify each previously located reference. |
+| Tooltip | Zero matches alone do not prove a fix. Review redirect only for eligible Databricks consumers. |
 
 ### `compat_mode`
 
@@ -1196,9 +2348,9 @@ Every page, section, button, and dialog heading in the app. Edit the wording in
 
 | Field | Text |
 | --- | --- |
-| Title | Below floor |
-| Subtitle | A reader runs a runtime that is too old. Upgrade it first. |
-| Tooltip | Readers and writers should run Databricks Runtime 15.4 LTS or later. |
+| Title | Older runtime |
+| Subtitle | Review the recorded runtime with each consumer team. Verify a recent run after upgrading. |
+| Tooltip | Readers and writers should use Databricks Runtime 15.4 LTS or later. Uninterrupted name-based reads require 16.4 LTS or later. |
 
 ### `writer_jobs`
 
@@ -1206,23 +2358,23 @@ Every page, section, button, and dialog heading in the app. Edit the wording in
 | --- | --- |
 | Title | Concurrent writer jobs |
 | Subtitle | Jobs that write to these tables. Keep them quiet during the convert. |
-| Tooltip | The app can pause scheduled jobs. Other writers need a quiet time you choose. |
+| Tooltip | Preview the entire schema here. A separate pause can cancel active runs of scheduled and event jobs. |
 
 ### `ownership`
 
 | Field | Text |
 | --- | --- |
 | Title | Convert permission |
-| Subtitle | Tables the convert identity cannot convert yet. Authorize them, or send the grant script. |
-| Tooltip | Converting needs ownership or MANAGE, plus SELECT and MODIFY. Ownership never changes. |
+| Subtitle | Review the convert identity and any missing permissions. Use the recorded request where available. |
+| Tooltip | Preview the full grant scope and verify the resulting permissions. Ownership never changes. |
 
 ### `maintenance`
 
 | Field | Text |
 | --- | --- |
 | Title | Maintenance (post-convert) |
-| Subtitle | Upkeep to turn on after tables become managed. |
-| Tooltip | Turn on liquid clustering and retire old OPTIMIZE and VACUUM jobs. Predictive Optimization is already on unless someone turned it off. |
+| Subtitle | Review maintenance recommendations after conversion. Verify the actual settings and job status. |
+| Tooltip | Consider retiring maintenance only if all dependent tables migrated and use Predictive Optimization. Never retire a shared writer or stream as maintenance. |
 ## Clustering step
 
 ### `tableOne`
@@ -1305,14 +2457,21 @@ Every page, section, button, and dialog heading in the app. Edit the wording in
 | Field | Text |
 | --- | --- |
 | Title | A job uses the path |
-| fix | A Databricks job reads or writes these by path. Make it use the table name, or opt in to path redirect. |
+| fix | Switch path access to the table name. Review redirect only for eligible Databricks consumers. |
+
+### `external_writer_blocks_managed`
+
+| Field | Text |
+| --- | --- |
+| Title | External writer needs review |
+| fix | Identify the writer with the table owner. Move or retire outside writes, then reassess the table. |
 
 ### `convert_identity_cannot_read`
 
 | Field | Text |
 | --- | --- |
 | Title | Convert identity can't read |
-| fix | Authorize the schema on the Convert permission page, then re-scan. |
+| fix | Review the schema and missing permissions under Convert permission. Reassess after verifying access. |
 
 ### `corrupted_or_inaccessible`
 
@@ -1388,7 +2547,7 @@ Every page, section, button, and dialog heading in the app. Edit the wording in
 
 | Field | Text |
 | --- | --- |
-| Button | Ready to start |
+| Button | Ready for review |
 
 ### `groupHeld`
 
@@ -1412,7 +2571,7 @@ Every page, section, button, and dialog heading in the app. Edit the wording in
 
 | Field | Text |
 | --- | --- |
-| Button | Every wave of this schema is converted and finished. |
+| Button | No remaining work is listed for this scope. |
 
 ### `doneTitle`
 
@@ -1424,13 +2583,13 @@ Every page, section, button, and dialog heading in the app. Edit the wording in
 
 | Field | Text |
 | --- | --- |
-| Button | Nothing left in this schema. |
+| Button | No remaining work listed here. |
 
 ### `doneDescription`
 
 | Field | Text |
 | --- | --- |
-| Button | Every planned table in this schema is converted and checked. |
+| Button | The recommendation covers only this scope. Review deferred work separately. |
 
 ### `heldTitle`
 
@@ -1460,25 +2619,25 @@ Every page, section, button, and dialog heading in the app. Edit the wording in
 
 | Field | Text |
 | --- | --- |
-| Button | Only streaming work is left. It runs in the Streaming workstream. |
+| Button | Check outstanding work, including streaming groups and any missing restart evidence. |
 
 ### `statusRolledBack`
 
 | Field | Text |
 | --- | --- |
-| Button | A wave was rolled back. Run the readiness check for this schema again. |
+| Button | A wave was rolled back. Inspect the original operation and workload restoration before reassessing. |
 
 ### `statusReplan`
 
 | Field | Text |
 | --- | --- |
-| Button | Some tables are not in a wave yet. Re-plan to include them. |
+| Button | Check tables outside the plan and resolve ongoing work before replanning. |
 
 ### `statusBlocked`
 
 | Field | Text |
 | --- | --- |
-| Button | Only blocked tables are left. See Blocked and review for the reasons. |
+| Button | Check Needs attention for reasons and any missing evidence. |
 
 ### `heldStreaming`
 
@@ -1684,47 +2843,47 @@ Every page, section, button, and dialog heading in the app. Edit the wording in
 | Field | Text |
 | --- | --- |
 | Badge | Convert |
-| Title | Convert the tables |
-| Description | Turns these external tables into managed tables. You can undo it for 14 days. |
+| Title | Review conversion |
+| Description | Review the selected tables. Rollback must start before 14 days elapse from the proven conversion intent start. |
 
 ### `resume`
 
 | Field | Text |
 | --- | --- |
-| Badge | Convert |
-| Title | Finish the convert |
-| Description | Continues a convert that stopped partway. You can undo it for 14 days. |
+| Badge | Inspect |
+| Title | Inspect interrupted conversion |
+| Description | Inspect the original run and do not repeat it. Rollback must start before 14 days elapse from proven intent start. |
 
 ### `prep`
 
 | Field | Text |
 | --- | --- |
 | Badge | Check |
-| Title | Check the wave is ready |
-| Description | Checks every table before the convert. Changes no tables. |
+| Title | Check readiness |
+| Description | The dry run updates migration records. It does not approve conversion. |
 
 ### `validate`
 
 | Field | Text |
 | --- | --- |
 | Badge | Check |
-| Title | Check the converted tables |
-| Description | Checks that each converted table reads correctly. Changes no tables. |
+| Title | Verify results |
+| Description | Check converted tables for data issues. Workload restoration is a separate check. |
 
 ### `freeze`
 
 | Field | Text |
 | --- | --- |
 | Badge | Pause |
-| Title | Pause jobs first (optional) |
-| Description | Pauses maintenance jobs and streams on these tables. They restart after the convert. |
+| Title | Pause affected workloads |
+| Description | Pause affected maintenance, writers and streams before conversion. Restart and verification are separate steps. |
 
 ### `lease`
 
 | Field | Text |
 | --- | --- |
 | Badge | Permission |
-| Title | Authorize (optional) |
+| Title | Grant missing permissions |
 | Description | Grants the convert identity only what it is missing on these tables. Ownership never changes. |
 
 ### `unfreeze`
@@ -1732,8 +2891,8 @@ Every page, section, button, and dialog heading in the app. Edit the wording in
 | Field | Text |
 | --- | --- |
 | Badge | Restart |
-| Title | Restart paused jobs |
-| Description | Restarts the jobs and streams paused before the convert. |
+| Title | Restart and verify |
+| Description | Request restart and verify each affected workload. Redundant maintenance may stay paused. |
 
 ### `reshare`
 
@@ -1756,24 +2915,24 @@ Every page, section, button, and dialog heading in the app. Edit the wording in
 | Field | Text |
 | --- | --- |
 | Badge | Clustering |
-| Title | Turn on liquid clustering |
-| Description | Predictive Optimization is already on after the convert. This turns on automatic liquid clustering. |
+| Title | Review optimization |
+| Description | Review Predictive Optimization and clustering eligibility. Skipping records a decision without enabling either. |
 
 ### `actions`
 
 | Field | Text |
 | --- | --- |
 | Badge | To do |
-| Title | Clear the open items |
-| Description | Some items need a person before the convert. Changes no tables. |
+| Title | Inspect open actions |
+| Description | Check open items with the people responsible. Inspection does not change workloads. |
 
 ### `replan`
 
 | Field | Text |
 | --- | --- |
 | Badge | Plan |
-| Title | Plan the waves again |
-| Description | Groups the tables into waves again from the latest scan. Changes no tables. |
+| Title | Review assessment and planning |
+| Description | Check whether assessment or planning is needed. Replacing the shared plan invalidates prior reviews. |
 
 ### `blocked`
 
@@ -1781,21 +2940,21 @@ Every page, section, button, and dialog heading in the app. Edit the wording in
 | --- | --- |
 | Badge | Blocked |
 | Title | Fix what blocks tables |
-| Description | Some tables cannot convert yet. Blocked & review shows why. |
+| Description | Some tables cannot convert yet. Needs attention shows why. |
 
 ### `done`
 
 | Field | Text |
 | --- | --- |
 | Badge | Done |
-| Title | Migration complete |
-| Description | All planned tables are converted and checked. |
+| Title | Review remaining work |
+| Description | Check the current scope for remaining work. A finished plan alone does not prove every restart. |
 
 ### `verdict.ready`
 
 | Field | Text |
 | --- | --- |
-| Button | Ready. |
+| Button | Dry run recorded. Current checks still apply. |
 
 ### `verdict.passed`
 
@@ -1828,14 +2987,26 @@ Every page, section, button, and dialog heading in the app. Edit the wording in
 | Button | {count} are not checked yet. |
 ## Buttons
 
+### `recompute`
+
+| Field | Text |
+| --- | --- |
+| Button | Recompute recommendation |
+| Helper | Starts a separate job. |
+| Title | Recompute recommendation |
+| Explanation | Writes a new recommendation for the whole estate. It does not scan or change customer tables. |
+| Confirm button | Run recommendation job |
+| While running | Refreshing the recommendation |
+| Technical detail | Runs job_08_conductor |
+
 ### `refreshRecommendation`
 
 | Field | Text |
 | --- | --- |
 | Button | Refresh recommendation |
-| Helper | Picks the next step again. Changes no tables. |
+| Helper | Updates the recommendation without starting the next step. |
 | Title | Refresh the recommendation |
-| Explanation | Checks the latest progress and picks the next step again. Changes no tables. |
+| Explanation | Checks recorded progress and updates the recommendation. It does not start the recommended job. |
 | Confirm button | Refresh |
 | While running | Refreshing the recommendation |
 | Technical detail | Runs job_08_conductor |
@@ -1845,9 +3016,9 @@ Every page, section, button, and dialog heading in the app. Edit the wording in
 | Field | Text |
 | --- | --- |
 | Button | Refresh the next step |
-| Helper | Picks the next step again. Changes no tables. |
+| Helper | Updates the recommendation without starting the next step. |
 | Title | Refresh the recommendation |
-| Explanation | Checks the latest progress and picks the next step again. Changes no tables. |
+| Explanation | Checks recorded progress and updates the recommendation. It does not start the recommended job. |
 | Confirm button | Refresh |
 | While running | Refreshing the recommendation |
 | Technical detail | Runs job_08_conductor |
@@ -1857,9 +3028,9 @@ Every page, section, button, and dialog heading in the app. Edit the wording in
 | Field | Text |
 | --- | --- |
 | Button | Rescan estate |
-| Helper | Finds new tables. Can take up to 40 minutes. |
-| Title | Rescan every catalog |
-| Explanation | Scans every catalog and schema again and updates each table. Changes no tables. |
+| Helper | Check visible catalogs for new tables. |
+| Title | Rescan visible catalogs |
+| Explanation | The scan checks visible catalogs and updates only migration records. It does not change source tables. |
 | Confirm button | Rescan |
 | While running | Rescanning the estate |
 | Technical detail | Runs job_00_profiler |
@@ -1869,9 +3040,9 @@ Every page, section, button, and dialog heading in the app. Edit the wording in
 | Field | Text |
 | --- | --- |
 | Button | Rescan a wider scope |
-| Helper | Leave the filters blank to scan every catalog. |
+| Helper | Review which catalogs and schemas the filters cover. |
 | Title | Rescan the estate |
-| Explanation | Scans again. Leave the catalog and schema filters blank to scan every catalog. |
+| Explanation | Blank filters can include all visible catalogs. The scan updates only migration records, not source tables. |
 | Confirm button | Rescan |
 | While running | Rescanning the estate |
 | Technical detail | Runs job_00_profiler |
@@ -1883,7 +3054,7 @@ Every page, section, button, and dialog heading in the app. Edit the wording in
 | Button | Re-profile a schema |
 | Helper | Checks one schema’s tables again. |
 | Title | Re-profile a schema |
-| Explanation | Checks the tables in the schema you name again. Changes no tables. |
+| Explanation | Rechecks visible tables in the named schema. Assessment updates only migration records, not source tables. |
 | Confirm button | Re-profile |
 | While running | Re-profiling a schema |
 | Technical detail | Runs job_00_profiler with catalog_filter and schema_filter. |
@@ -1895,7 +3066,7 @@ Every page, section, button, and dialog heading in the app. Edit the wording in
 | Button | Re-profile a schema |
 | Helper | Checks one schema’s tables again. |
 | Title | Re-profile a schema |
-| Explanation | Checks the schema you name again after you fix a reason. Changes no tables. |
+| Explanation | Rechecks the schema after a fix. Assessment updates only migration records, not source tables. |
 | Confirm button | Re-profile |
 | While running | Re-profiling a schema |
 | Technical detail | Runs job_00_profiler with catalog_filter and schema_filter. |
@@ -1917,7 +3088,7 @@ Every page, section, button, and dialog heading in the app. Edit the wording in
 | --- | --- |
 | Button | Grant convert rights |
 | Title | Grant convert rights for {wave}? |
-| Description | Gives the jobs MANAGE on the schemas in this wave. It is handed back at the end. |
+| Description | Grants MANAGE on the reviewed schemas, including tables outside this wave. Handback requires separate approval. |
 | Confirm button | Grant |
 | Technical detail | POST /api/permissions/grant with action=grant_convert, wave_id and plan_run_id. |
 
@@ -1927,16 +3098,16 @@ Every page, section, button, and dialog heading in the app. Edit the wording in
 | --- | --- |
 | Button | Hand back |
 | Title | Hand back convert rights? |
-| Description | Revokes the MANAGE the migration added. Rights a table still needs for rollback stay. |
+| Description | Requests removal of eligible installer grants only. Keep rights needed for rollback and review the result. |
 | Confirm button | Hand back |
-| Technical detail | POST /api/permissions/hand-back with plan_id. Audit row first, then REVOKE. |
+| Technical detail | POST /api/permissions/hand-back with handback.plan_id as plan_id. Audit first, then recheck each grant and scope before REVOKE. |
 
 ### `pinAdd`
 
 | Field | Text |
 | --- | --- |
 | Title | Pin for the team |
-| Description | Puts {scope} first for everyone, after any work already in flight. Every check still runs. |
+| Description | Prioritizes {scope} for team recommendations after ongoing work. A pin skips no checks and starts no conversion. |
 | Confirm button | Pin |
 | Technical detail | Runs job_08_conductor with pin_action=add, then recomputes the recommendation. |
 
@@ -1982,8 +3153,8 @@ Every page, section, button, and dialog heading in the app. Edit the wording in
 
 | Field | Text |
 | --- | --- |
-| Title | Run the profiler |
-| Description | Finds every external table and reads its details, in about 40 minutes. Changes no tables. |
+| Title | Review assessment setup |
+| Description | The scan checks visible catalogs and updates only migration records. It does not change source tables. |
 | Confirm button | Run the profiler |
 | Technical detail | Runs job_00_profiler |
 
@@ -1991,8 +3162,8 @@ Every page, section, button, and dialog heading in the app. Edit the wording in
 
 | Field | Text |
 | --- | --- |
-| Title | Plan the waves |
-| Description | Groups the profiled tables into waves and picks the next step. Changes no tables. |
+| Title | Review planning |
+| Description | Replaces the estate plan and groups eligible tables into waves. Earlier reviews become outdated. |
 | Confirm button | Plan the waves |
 | Technical detail | Runs job_02_wave_planner |
 
@@ -2001,7 +3172,7 @@ Every page, section, button, and dialog heading in the app. Edit the wording in
 | Field | Text |
 | --- | --- |
 | Title | Check the converted tables |
-| Description | Checks the converted tables in {scope} and marks them checked. Changes no tables. |
+| Description | Checks converted tables in {scope}. Verify each result and any outstanding restarts separately. |
 | Confirm button | Check |
 | Technical detail | Runs job_05_validate |
 
@@ -2011,7 +3182,7 @@ Every page, section, button, and dialog heading in the app. Edit the wording in
 | --- | --- |
 | Button | Run the check |
 | Title | Check the wave is ready |
-| Description | Checks every table in {scope} and marks the ones ready to convert. Changes no tables. |
+| Description | Records readiness checks for {scope} and updates the recommendation. This does not approve conversion. |
 | Confirm button | Run the check |
 | Technical detail | Runs job_10_campaign (dry run plus go or no-go) |
 
@@ -2021,7 +3192,7 @@ Every page, section, button, and dialog heading in the app. Edit the wording in
 | --- | --- |
 | Button | Check readiness first |
 | Title | Check readiness first |
-| Description | Checks every table in {scope} before the convert. Changes no tables. |
+| Description | Updates migration records for {scope}. A readiness check does not approve conversion. |
 | Confirm button | Run the check |
 | Technical detail | Runs job_10_campaign |
 
@@ -2030,7 +3201,7 @@ Every page, section, button, and dialog heading in the app. Edit the wording in
 | Field | Text |
 | --- | --- |
 | Title | Pause jobs first |
-| Description | Pauses maintenance, streams, and writer jobs for {scope}. Each one restarts as before after the convert. |
+| Description | Pauses maintenance, streams and writers for {scope}, potentially affecting shared jobs. Launch restart separately and verify each change. |
 | Confirm button | Pause jobs |
 | Technical detail | Runs job_03c_freeze with confirm_execute=true |
 
@@ -2038,10 +3209,10 @@ Every page, section, button, and dialog heading in the app. Edit the wording in
 
 | Field | Text |
 | --- | --- |
-| Button | Pause anyway… |
-| Title | Pause jobs anyway |
-| Description | Nothing here needs pausing. Anything you pause restarts after the convert. |
-| Confirm button | Pause anyway |
+| Button | Review pauses |
+| Title | Review workload pauses |
+| Description | Pausing shared jobs can affect other tables. Verify the scope before pausing and launch restart separately. |
+| Confirm button | Pause jobs |
 | Technical detail | Runs job_03c_freeze with confirm_execute=true |
 
 ### `leaseOwnership`
@@ -2059,7 +3230,7 @@ Every page, section, button, and dialog heading in the app. Edit the wording in
 | --- | --- |
 | Button | Scan code for path usage |
 | Title | Scan your code |
-| Description | Finds code that reads a table by storage path instead of by name. Changes no tables. |
+| Description | Looks for storage paths in accessible code. The scan updates migration records without changing source tables or code. |
 | Confirm button | Run scan |
 | Technical detail | Runs job_00_profiler with run_profiler=false and run_source_scan=true. Writes path_access_locations and the per-table scan verdict (table_manifest.path_access_scan_status). |
 
@@ -2069,7 +3240,7 @@ Every page, section, button, and dialog heading in the app. Edit the wording in
 | --- | --- |
 | Button | Scan again |
 | Title | Scan your code again |
-| Description | A table clears once the scan found its path before and no longer does. Changes no tables. |
+| Description | Rechecks previously identified sources and updates migration records. No matches alone cannot prove the path is gone. |
 | Confirm button | Run scan |
 | Technical detail | Runs job_00_profiler with run_profiler=false and run_source_scan=true. Rewrites path_access_locations and the per-table scan verdict. A CLEAN verdict lifts the path hold. |
 
@@ -2109,7 +3280,7 @@ Every page, section, button, and dialog heading in the app. Edit the wording in
 | --- | --- |
 | Button | Plan clustering (dry run) |
 | Title | Plan clustering for {scope} |
-| Description | Shows the exact statement for each table. Runs nothing. |
+| Description | Records proposed clustering changes where available. The preview does not change the converted tables. |
 | Confirm button | Plan |
 | Technical detail | Runs job_08c_enable_optimization with confirm_execute=false. |
 
@@ -2119,7 +3290,7 @@ Every page, section, button, and dialog heading in the app. Edit the wording in
 | --- | --- |
 | Button | Turn on liquid clustering |
 | Title | Turn on clustering for {scope} |
-| Description | Turns on liquid clustering for the converted tables, then checks each table. |
+| Description | Requests clustering for eligible tables using your selected settings. Check Predictive Optimization and verify each result. |
 | Confirm button | Turn on |
 | Technical detail | Runs job_08c_enable_optimization with confirm_execute=true. |
 
@@ -2139,7 +3310,7 @@ Every page, section, button, and dialog heading in the app. Edit the wording in
 | --- | --- |
 | Button | Plan Authorize (dry run) |
 | Title | Plan the convert permissions |
-| Description | Lists the grants Authorize would add in {scope}, and the ones someone else must run. Changes nothing. |
+| Description | Checks missing grants in {scope} and records permission evidence. The preview grants nothing. |
 | Confirm button | Run dry run |
 | Technical detail | Runs job_03d_lease_ownership with confirm_execute=false. |
 
@@ -2148,8 +3319,8 @@ Every page, section, button, and dialog heading in the app. Edit the wording in
 | Field | Text |
 | --- | --- |
 | Button | Plan the pause (dry run) |
-| Title | Plan pausing writer jobs |
-| Description | Lists the writer jobs to pause in {scope} and records how each runs now. Changes nothing. |
+| Title | Preview schema workload pauses |
+| Description | Records a plan for all of {scope}, including writers, maintenance and streams. This does not pause workloads. |
 | Confirm button | Run dry run |
 | Technical detail | Runs job_03c_freeze with confirm_execute=false. Also covers compaction jobs. |
 
@@ -2157,9 +3328,9 @@ Every page, section, button, and dialog heading in the app. Edit the wording in
 
 | Field | Text |
 | --- | --- |
-| Button | Check the wave |
+| Button | Check readiness |
 | Title | Check {scope} |
-| Description | Checks every table in the wave before the convert. Changes no tables. |
+| Description | Checks the schema, which may include other waves. Updates migration records without converting tables. |
 | Confirm button | Run check |
 | Technical detail | Runs job_03_dry_run with catalog_filter and schema_filter. |
 
@@ -2169,25 +3340,25 @@ Every page, section, button, and dialog heading in the app. Edit the wording in
 | --- | --- |
 | Button | Restart streams |
 | Title | Restart the streams |
-| Description | Restarts the streams this wave stopped, as they were before. Converts nothing. |
+| Description | Requests restart from checkpoints for this wave. Verify a new run or pipeline update for each affected reader and writer. |
 | Confirm button | Restart |
-| Technical detail | Runs job_05b_unfreeze_verify with confirm_execute=true. Restores from freeze_ledger. |
+| Technical detail | Runs job_05b_unfreeze_verify with confirm_execute=true. |
 
 ### `streamingConvert`
 
 | Field | Text |
 | --- | --- |
-| Button | Convert this wave |
-| Title | Convert {scope} |
-| Description | Stops the streams, converts the tables, then restarts the streams. |
+| Button | Review conversion |
+| Title | Review conversion for {scope} |
+| Description | Stop streams separately before conversion. Restart readers and writers from checkpoints afterward and verify each new run. |
 
 ### `streamingGate`
 
 | Field | Text |
 | --- | --- |
-| Button | Open the convert step |
-| Title | Convert {scope} |
-| Description | Stops the streams, converts the tables, then restarts the streams. |
+| Button | Review conversion |
+| Title | Review conversion for {scope} |
+| Description | Stop streams separately before conversion. Restart readers and writers from checkpoints afterward and verify each new run. |
 
 ### `checkWaveConverted`
 
@@ -2195,7 +3366,7 @@ Every page, section, button, and dialog heading in the app. Edit the wording in
 | --- | --- |
 | Button | Check {scope} |
 | Title | Check {scope} |
-| Description | Checks the {count} converted tables in {where} and marks them checked. Changes no tables. |
+| Description | Checks the {count} converted tables in {where}. Verify each result and any outstanding restarts separately. |
 | Confirm button | Check |
 | Technical detail | Runs job_05_validate |
 
@@ -2205,7 +3376,7 @@ Every page, section, button, and dialog heading in the app. Edit the wording in
 | --- | --- |
 | Button | Check converted tables |
 | Title | Check all converted tables |
-| Description | Checks the {count} converted tables waiting for a check. Changes no tables. |
+| Description | Records validation results for {count} converted tables. Verify workload restarts separately. |
 | Confirm button | Check |
 | Technical detail | Runs job_05_validate on every CONVERTED table in scope. |
 
@@ -2213,9 +3384,9 @@ Every page, section, button, and dialog heading in the app. Edit the wording in
 
 | Field | Text |
 | --- | --- |
-| Button | Convert {scope} |
-| Title | Convert {scope} |
-| Description | Converts the ready tables in this wave to managed tables. |
+| Button | Review {scope} |
+| Title | Review conversion for {scope} |
+| Description | Review this wave’s targets and exclusions. Only a separate confirmation submits conversion. |
 
 ### `schemaCheck`
 
@@ -2231,18 +3402,18 @@ Every page, section, button, and dialog heading in the app. Edit the wording in
 
 | Field | Text |
 | --- | --- |
-| Button | Convert scope… |
-| Title | Convert the tables in scope |
-| Description | Converts the ready tables in this scope. The job checks every rule again first. |
-| Technical detail | Runs job_04_convert. Refuses on any freeze gap. |
+| Button | Review conversion |
+| Title | Review one wave |
+| Description | Check the exact group, exclusions and workloads. The job rechecks live conditions after approval. |
+| Technical detail | job_04_convert requires a matching plan, wave and reviewed scope digest. |
 
 ### `rollback`
 
 | Field | Text |
 | --- | --- |
-| Button | Roll back… |
+| Button | Review rollback |
 | Title | Roll back |
-| Description | Turns the converted table or wave back into an external table. Only possible within 14 days. |
+| Description | Check every table, including skipped tables. Only eligible tables can change. |
 | Confirm button | Roll back |
 | Technical detail | Runs job_06_rollback (UNSET MANAGED). |
 
@@ -2250,10 +3421,10 @@ Every page, section, button, and dialog heading in the app. Edit the wording in
 
 | Field | Text |
 | --- | --- |
-| Button | Clean up… |
-| Title | Clean up one table |
-| Description | Removes the old external files for this table. Rollback is no longer possible after this. |
-| Confirm button | Clean up |
+| Button | Review cleanup |
+| Title | Review irreversible cleanup |
+| Description | VACUUM can permanently remove old external files for one table. This cannot be undone. |
+| Confirm button | Run VACUUM on 1 table |
 | Technical detail | Runs job_07_post_convert_cleanup (VACUUM). |
 
 ### `bulkRecheck`
@@ -2262,9 +3433,9 @@ Every page, section, button, and dialog heading in the app. Edit the wording in
 | --- | --- |
 | Button | Check {scope} again |
 | Title | Check {scope} again |
-| Description | Checks the rolled-back tables again so this batch can convert them. Changes no tables. |
+| Description | Records a fresh schema check after rollback. It may include other groups and does not approve conversion. |
 | Confirm button | Run check |
-| Technical detail | Runs job_03_dry_run. Moves wave {wave} back to DRY_RUN_OK. |
+| Technical detail | Runs job_03_dry_run for the schema of wave {wave}. Inspect the recorded verdicts. |
 
 ### `bulkPausePlan`
 
@@ -2272,7 +3443,7 @@ Every page, section, button, and dialog heading in the app. Edit the wording in
 | --- | --- |
 | Button | Plan the pause (dry run) |
 | Title | Plan the pause for {scope} |
-| Description | Lists what pauses in every wave of this batch. Changes nothing. |
+| Description | Records a pause plan across this batch. This does not pause workloads. |
 | Confirm button | Run dry run |
 | Technical detail | Runs job_11b_bulk_freeze with confirm_execute=false. |
 
@@ -2282,7 +3453,7 @@ Every page, section, button, and dialog heading in the app. Edit the wording in
 | --- | --- |
 | Button | Pause jobs |
 | Title | Pause jobs for {scope} |
-| Description | Pauses upkeep jobs and stops streams in every wave of this batch. They restart after the convert. |
+| Description | Pauses maintenance, writers and streams across this batch, including shared workloads. Launch restart separately and verify each change. |
 | Confirm button | Pause |
 | Technical detail | Runs job_11b_bulk_freeze with confirm_execute=true. Writes freeze_ledger. |
 
@@ -2292,7 +3463,7 @@ Every page, section, button, and dialog heading in the app. Edit the wording in
 | --- | --- |
 | Button | Plan Authorize (dry run) |
 | Title | Plan Authorize for {scope} |
-| Description | Checks what the convert identity is missing on each table in this batch. Changes nothing. |
+| Description | Checks missing permissions across this batch and records the results. This preview grants nothing. |
 | Confirm button | Run dry run |
 | Technical detail | Runs job_03d_lease_ownership with batch_id and confirm_execute=false. |
 
@@ -2312,19 +3483,18 @@ Every page, section, button, and dialog heading in the app. Edit the wording in
 | --- | --- |
 | Button | Bulk convert |
 | Title | Convert {scope} |
-| Description | Converts every ready wave in this batch at the same time. The job checks every rule again first. |
+| Description | Review the complete batch, including migrated members. Only separately confirmed targets can convert in parallel. |
 | Confirm button | Convert |
-| Technical detail | Runs job_11_bulk_convert. Refuses on any freeze gap. |
+| Technical detail | Runs job_11_bulk_convert after a fresh batch review and independent confirmations. |
 
 ### `bulkResume`
 
 | Field | Text |
 | --- | --- |
-| Button | Bulk convert (resume) |
-| Title | Resume converting {scope} |
-| Description | Converts only the waves with tables left. Waves already converted are skipped. |
-| Confirm button | Convert |
-| Technical detail | Runs job_11_bulk_convert over the waves with DRY_RUN_OK or CONVERTING tables. |
+| Button | Inspect interrupted conversion |
+| Title | Inspect {scope} |
+| Description | Check the original run and every affected wave. Do not repeat an interrupted conversion. |
+| Confirm button | Inspect Activity |
 
 ### `bulkCheck`
 
@@ -2332,7 +3502,7 @@ Every page, section, button, and dialog heading in the app. Edit the wording in
 | --- | --- |
 | Button | Check converted tables |
 | Title | Check converted tables in {scope} |
-| Description | Checks the converted tables in this batch and marks them checked. Changes no tables. |
+| Description | Checks converted tables by schema. Verify each result and any outstanding restarts separately. |
 | Confirm button | Check |
 | Technical detail | Runs job_11c_bulk_validate. |
 
@@ -2342,7 +3512,7 @@ Every page, section, button, and dialog heading in the app. Edit the wording in
 | --- | --- |
 | Button | Plan the restart (dry run) |
 | Title | Plan the restart for {scope} |
-| Description | Lists what restarts in this batch, from what was paused. Changes nothing. |
+| Description | Previews restart options from the recorded pauses in this batch. This does not restart workloads. |
 | Confirm button | Run dry run |
 | Technical detail | Runs job_11d_bulk_unfreeze with confirm_execute=false. |
 
@@ -2352,9 +3522,9 @@ Every page, section, button, and dialog heading in the app. Edit the wording in
 | --- | --- |
 | Button | Restart jobs |
 | Title | Restart jobs for {scope} |
-| Description | Restarts the paused jobs and stopped streams in this batch, as they ran before. |
+| Description | Requests restart across the batch, but redundant maintenance may stay paused. Verify each stream has a new run or pipeline update. |
 | Confirm button | Restart |
-| Technical detail | Runs job_11d_bulk_unfreeze with confirm_execute=true. Restores from freeze_ledger. |
+| Technical detail | Runs job_11d_bulk_unfreeze with confirm_execute=true. |
 
 ### `finishRestart`
 
@@ -2362,9 +3532,9 @@ Every page, section, button, and dialog heading in the app. Edit the wording in
 | --- | --- |
 | Button | Restart paused jobs |
 | Title | Restart paused jobs |
-| Description | Restarts the jobs and streams paused for {scope}, as they ran before. Converts nothing. |
+| Description | Requests restart for {scope}, but redundant maintenance may stay paused. Verify each stream has a new run or pipeline update. |
 | Confirm button | Restart |
-| Technical detail | Runs job_05b_unfreeze_verify with confirm_execute=true. Restores from freeze_ledger. |
+| Technical detail | Runs job_05b_unfreeze_verify with confirm_execute=true. |
 
 ### `finishReshare`
 
@@ -2402,9 +3572,9 @@ Every page, section, button, and dialog heading in the app. Edit the wording in
 | --- | --- |
 | Button | Turn on liquid clustering |
 | Title | Turn on liquid clustering |
-| Description | Turns on automatic liquid clustering for {scope}, then checks each table. A ZORDERed table keeps its ZORDER columns as the starting keys. |
+| Description | Requests Predictive Optimization where off and automatic liquid clustering for eligible tables in {scope}. Verify each result. |
 | Confirm button | Turn on |
-| Technical detail | Runs job_08c_enable_optimization. Predictive Optimization is turned on only where it is off; tables already on automatic clustering are skipped. |
+| Technical detail | Runs job_08c_enable_optimization. Eligible ZORDER hints can supply starting keys but may be rejected. |
 
 ### `finishOptimizePlan`
 
@@ -2412,7 +3582,7 @@ Every page, section, button, and dialog heading in the app. Edit the wording in
 | --- | --- |
 | Button | Review plan |
 | Title | Review the clustering plan |
-| Description | Shows the exact statements for each table in {scope}. Runs nothing. |
+| Description | Records a plan for {scope} without changing converted tables. Check eligibility and proposed statements before approval. |
 | Confirm button | Run dry run |
 | Technical detail | Runs job_08c_enable_optimization with confirm_execute=false. Records ALTER TABLE statements on each action. |
 
@@ -2422,7 +3592,7 @@ Every page, section, button, and dialog heading in the app. Edit the wording in
 | --- | --- |
 | Button | Skip clustering for now |
 | Title | Skip clustering for now |
-| Description | Closes this step without changing any table in {scope}. The clustering statements stay on the runbook to run later. |
+| Description | Records your decision for {scope} without enabling Predictive Optimization or clustering. Review remaining recommendations in the runbook. |
 | Confirm button | Skip |
 | Technical detail | Runs job_08c_enable_optimization with auto_liquid_policy=recommend and enable_po_on_convert=false. |
 
@@ -2452,7 +3622,7 @@ Every page, section, button, and dialog heading in the app. Edit the wording in
 | --- | --- |
 | Button | Re-plan |
 | Title | Plan the waves again |
-| Description | Groups the tables into waves again. Changes no tables. |
+| Description | Planning replaces the shared plan across all schemas. It invalidates earlier reviews without converting tables. |
 | Confirm button | Re-plan |
 | Technical detail | Runs job_02_wave_planner |
 
@@ -2462,10 +3632,154 @@ Every page, section, button, and dialog heading in the app. Edit the wording in
 | --- | --- |
 | Button | Refresh now |
 | Title | Refresh after the update |
-| Description | Updates the app’s tables after an upgrade and works out the next step. Changes no tables. |
+| Description | Updates migration records after an upgrade and refreshes the recommendation. It does not start the recommended job. |
 | Confirm button | Refresh |
 | Technical detail | Runs job_08_conductor, which reconciles the migration_next_actions schema. |
 ## Buttons
+
+### `refreshStatus`
+
+| Field | Text |
+| --- | --- |
+| Button | Refresh status |
+
+### `inspectRuns`
+
+| Field | Text |
+| --- | --- |
+| Button | Inspect activity |
+
+### `reviewCoverage`
+
+| Field | Text |
+| --- | --- |
+| Button | Check assessment coverage |
+
+### `pastChecks`
+
+| Field | Text |
+| --- | --- |
+| Button | Past checks for this wave |
+
+### `reviewRemaining`
+
+| Field | Text |
+| --- | --- |
+| Button | Remaining work |
+
+### `completedScope`
+
+| Field | Text |
+| --- | --- |
+| Button | This scope is finished |
+
+### `viewDeferred`
+
+| Field | Text |
+| --- | --- |
+| Button | Review deferred actions |
+
+### `heldTables`
+
+| Field | Text |
+| --- | --- |
+| Button | Held tables |
+
+### `streamTables`
+
+| Field | Text |
+| --- | --- |
+| Button | Streaming tables |
+
+### `recovery`
+
+| Field | Text |
+| --- | --- |
+| Button | Interrupted operation |
+
+### `pendingRestart`
+
+| Field | Text |
+| --- | --- |
+| Button | Workload restoration |
+
+### `rolledBack`
+
+| Field | Text |
+| --- | --- |
+| Button | Rolled-back tables |
+
+### `discovery`
+
+| Field | Text |
+| --- | --- |
+| Button | Assessment |
+
+### `unplanned`
+
+| Field | Text |
+| --- | --- |
+| Button | Tables outside the plan |
+
+### `blockedTables`
+
+| Field | Text |
+| --- | --- |
+| Button | Blocked tables |
+
+### `validation`
+
+| Field | Text |
+| --- | --- |
+| Button | Table validation |
+
+### `reshare`
+
+| Field | Text |
+| --- | --- |
+| Button | Share updates |
+
+### `externalReaders`
+
+| Field | Text |
+| --- | --- |
+| Button | External readers |
+
+### `optimization`
+
+| Field | Text |
+| --- | --- |
+| Button | Optimization |
+
+### `outstanding`
+
+| Field | Text |
+| --- | --- |
+| Button | Manual actions |
+
+### `authorization`
+
+| Field | Text |
+| --- | --- |
+| Button | Convert permissions |
+
+### `prechecks`
+
+| Field | Text |
+| --- | --- |
+| Button | Pre-conversion checks |
+
+### `pausing`
+
+| Field | Text |
+| --- | --- |
+| Button | Workload pauses |
+
+### `conversion`
+
+| Field | Text |
+| --- | --- |
+| Button | Conversion |
 
 ### `pauseFirst`
 
@@ -2495,7 +3809,7 @@ Every page, section, button, and dialog heading in the app. Edit the wording in
 
 | Field | Text |
 | --- | --- |
-| Button | Convert without pausing |
+| Button | Review workload requirements |
 
 ### `refreshCoverage`
 
@@ -2513,19 +3827,19 @@ Every page, section, button, and dialog heading in the app. Edit the wording in
 
 | Field | Text |
 | --- | --- |
-| Button | Open the convert step |
+| Button | Review conversion |
 
 ### `convertAnyway`
 
 | Field | Text |
 | --- | --- |
-| Button | Convert anyway… |
+| Button | Review conversion requirements |
 
 ### `convertSkipping`
 
 | Field | Text |
 | --- | --- |
-| Button | Convert without clearing these ({count}) |
+| Button | Inspect outstanding checks ({count}) |
 
 ### `copyName`
 
@@ -2610,6 +3924,12 @@ Every page, section, button, and dialog heading in the app. Edit the wording in
 | Field | Text |
 | --- | --- |
 | Button | Check again |
+
+### `askGenie`
+
+| Field | Text |
+| --- | --- |
+| Button | Ask Genie |
 ## Primers
 
 ### `workstreams`
@@ -2618,7 +3938,7 @@ Every page, section, button, and dialog heading in the app. Edit the wording in
 | --- | --- |
 | Title | What are workstreams? |
 | Collapsed prompt | New to workstreams? Read this first. |
-| Body | Each workstream is one kind of problem that can stop a table from converting. Open one to see its tables and the steps that fix them. The last one, Maintenance, is upkeep for after the convert. Nothing here converts a table. |
+| Body | Workstreams group related issues before and after conversion. Some block conversion, while others call for a decision or a separate job. Review the affected tables and check each result. |
 
 ### `workstreamDetail`
 
@@ -2626,7 +3946,7 @@ Every page, section, button, and dialog heading in the app. Edit the wording in
 | --- | --- |
 | Title | What am I looking at? |
 | Collapsed prompt | New to this page? Read this first. |
-| Body | Here are the tables with one kind of problem, and why each was flagged. Below are the steps that fix them. You can edit the assignee and notes, and nothing here converts a table. |
+| Body | Check why each table was flagged and who can resolve it. Review proposed changes before approval. For streaming groups, review conversion separately and verify each restart afterward. |
 
 ### `waves`
 
@@ -2634,7 +3954,7 @@ Every page, section, button, and dialog heading in the app. Edit the wording in
 | --- | --- |
 | Title | What are waves? |
 | Collapsed prompt | New to waves? Read this first. |
-| Body | A wave is a group of tables that convert together, sized to stay safe. Open a wave to see its tables and convert it. Each convert lists the exact tables it changes. You can undo it for 14 days. |
+| Body | A wave groups tables for one conversion review. Check the targets and exclusions before submitting. Rollback requires proof of eligibility before the 14-day deadline. |
 
 ### `convertGate`
 
@@ -2642,4 +3962,658 @@ Every page, section, button, and dialog heading in the app. Edit the wording in
 | --- | --- |
 | Title | This is where tables convert |
 | Collapsed prompt | New to this step? Read this first. |
-| Body | Below are the safety checks, the tables that will change, and what keeps running. Type the scope to confirm. The job checks everything again before it changes a table. You can undo it for 14 days. |
+| Body | Review the selected tables, exclusions and workloads. Type the displayed ID and confirm both maintenance checks separately. The job rechecks live conditions but cannot verify every client. Rollback requires proof of eligibility before the 14-day deadline. |
+## Rollback review
+
+### `labels`
+
+| Field | Text |
+| --- | --- |
+| review | Review rollback |
+| inspect | Inspect original operation |
+
+### `status`
+
+| Field | Text |
+| --- | --- |
+| loading | Reading historical impact… |
+| checking | Checking the same tables and deadlines again… |
+| submitting | Submitting rollback… |
+
+### `messages`
+
+| Field | Text |
+| --- | --- |
+| target | Choose one table or one historical wave. Reviewing changes nothing. |
+| history | Copy both IDs from the original conversion run. The current plan can reuse a wave ID. |
+| discovery | The list is for finding a table. Review the latest evidence before deciding. |
+| tableError | Cannot read table candidates. Check access and refresh, or inspect the original run. |
+| invalid | Nothing was submitted because the review changed, expired or could not be verified. Check the original IDs, deployment and active runs. |
+| unsupported | No rollback offered. Check the evidence and deployed job version with the migration owner. |
+| changed | The cycle or Unity Catalog object no longer matches the selected table. Refresh and inspect before choosing again. |
+| reviewNote | Check every table, including skipped tables. Only eligible tables can change. |
+| timing | Start rollback strictly before the proven conversion intent start plus 336 hours. Start cleanup strictly after the proven conversion success end plus 336 hours. |
+| gap | Neither command can start at either deadline, between them or without proven bounds. Starting a job does not reserve time. |
+| impact | Rollback can return eligible tables to external storage, with partial results across a wave. It attempts to restore settings and reverse verified optimizations. |
+| pause | Coordinate with shared workload owners and keep maintenance paused. Stop streams and pause their triggers because rollback does not stop active streams. |
+
+### `guidance`
+
+| Field | Text |
+| --- | --- |
+| verify | Verify each external table and its restored settings. Restart and verify each affected streaming reader and writer from its checkpoint. Never use a full refresh. An earlier restart does not count. |
+
+### `inspection`
+
+| Field | Text |
+| --- | --- |
+| Step 1 | Stop overlapping launches. Check the original Jobs run and individual tasks in that workspace, including parallel workers. Verify the original worker has stopped. A timeout or cancellation request is not proof. |
+| Step 2 | Read table_manifest by full_name. Check state, state_revision, operation_id, conversion_cycle_id, check pointers and other rows held by that owner. Match audit_log intent and outcome by table and operation. Compare the plan, wave, command, snapshot, timestamps and errors. |
+| Step 3 | Match uc_table_id and the live table type in Unity Catalog. Compare DESCRIBE DETAIL and DESCRIBE HISTORY. Check freeze_ledger, resource claims, open actions and actual workload status. Preserve records and never repair, replay, clear an owner or reset a deadline. |
+| Step 4 | This app cannot verify worker termination. Hand the evidence to the migration owner. Stop if proof is missing or conflicting. Before any preview, verify the cycle-v1 job, bindings, notebooks and control tables. |
+| RECOVERY_PENDING | In Jobs only, preview rollback with one full_name and the original operation_id as recover_operation_id. Never use a Jobs run ID, cycle ID or wave. Leave the digest blank. {status} means inspect, not retry. |
+| Approval | For separate execution, use the same table and recover_operation_id. Obtain a fresh complete review and its digest. Give a reason and explicitly approve the possible effect. |
+
+### `effects`
+
+| Field | Text |
+| --- | --- |
+| Effect 1 | Proven conversion, still MANAGED: publish the original conversion without converting again. |
+| Effect 2 | Already EXTERNAL: finish outstanding restoration and records without another rollback, even after expiry. |
+| Effect 3 | Interrupted rollback, still MANAGED: approval may issue a new rollback within the original window only. All checks must pass with no conflicting success. |
+## Cleanup review
+
+### `section`
+
+| Field | Text |
+| --- | --- |
+| Title | Clean up one table |
+| Subtitle | Review a validated table before permanently removing old external files. |
+
+### `labels`
+
+| Field | Text |
+| --- | --- |
+| table | Table |
+| search | Search cleanup candidates… |
+| empty | No cleanup candidates returned |
+| refresh | Refresh candidates |
+| review | Review cleanup |
+| Title | Review irreversible cleanup |
+| after | Cleanup strictly after |
+| checked | Evaluated |
+| cycle | Conversion cycle |
+| object | Unity Catalog table ID |
+| guideLabel | Check cleanup requirements |
+| Confirm button | Run VACUUM on 1 table |
+| cancel | Cancel |
+| run | Inspect run |
+
+### `hints`
+
+| Field | Text |
+| --- | --- |
+| reading | Checking the selected table… |
+| checking | Rechecking the table before submission… |
+| submitting | Submitting cleanup… |
+| type | Type the full table name to confirm |
+
+### `messages`
+
+| Field | Text |
+| --- | --- |
+| bounds | Start rollback strictly before the proven conversion intent start plus 336 hours. Start cleanup strictly after the proven conversion success end plus 336 hours. |
+| gap | Neither command can start at either deadline, between them or without proven bounds. Starting a job does not reserve time. |
+| unavailable | Cannot verify cleanup candidates. Check access and the deployed version with the deployment owner. |
+| changed | The candidate changed or could not be verified. Refresh candidates and review again. |
+| skipped | No manual VACUUM is offered because Predictive Optimization is recorded as on. This does not prove files were removed. |
+| Description | VACUUM can permanently remove old external files for one table. This cannot be undone. |
+| identity | The request sends the exact table name and approval, with no cycle digest. It cannot lock this conversion cycle. |
+| effects | This does not authorize permission changes. The job can update installer readiness and runbook items, even in a Jobs preview. |
+| approve | I approve irreversible VACUUM for this table only. |
+| inspect | Inspect the original operation if the outcome is uncertain. Do not retry. |
+
+### `guidance`
+
+| Field | Text |
+| --- | --- |
+| live | Predictive Optimization is recorded as off. The job rechecks it, timing, table identity, cycle, authority and ownership. Unresolved freezes or earlier cleanup can block the job. |
+| compatibility | The server checks job compatibility only on submission. Verify the cycle-v1 job, notebooks and control tables with the deployment owner first. The tag alone is not enough. |
+## Workload inspection
+
+### `page`
+
+| Field | Text |
+| --- | --- |
+| Title | Workload inspection |
+| Subtitle | Check recorded changes across all plans. Table validation does not verify a restart. |
+
+### `records`
+
+| Field | Text |
+| --- | --- |
+| Title | Pause and restore records |
+| Subtitle | Each row covers one table or schema. Shared jobs can appear several times. |
+
+### `queue`
+
+| Field | Text |
+| --- | --- |
+| Title | Open workload actions |
+| Subtitle | These are requests, not proof of a pause or restart. Check unidentified targets with their owners. |
+
+### `plan`
+
+| Field | Text |
+| --- | --- |
+| Title | Possible workload impact |
+| Subtitle | The list covers all of {scope}. A group may affect other tables through shared jobs. |
+
+### `inspect`
+
+| Field | Text |
+| --- | --- |
+| Title | Verify with the owner |
+| Subtitle | Check the original run, all dependent tables and the workload in its own workspace. |
+
+### `status`
+
+| Field | Text |
+| --- | --- |
+| preview | Preview only |
+| pause-pending | Pause pending |
+| pause-recorded | Pause recorded |
+| restore-pending | Restore pending |
+| inspect-failure | Inspect failure |
+| inspect-legacy | Inspect legacy pause |
+| unknown | Unknown — inspect |
+
+### `labels`
+
+| Field | Text |
+| --- | --- |
+| unavailable | Cannot verify workload status |
+| noIdentity | Unknown scope |
+| recovery | Recovery needs inspection |
+| inspectLink | Inspect workloads |
+| guideLink | Inspect an interrupted change |
+| workspaceLink | Verify the maintenance workspace |
+
+### `hints`
+
+| Field | Text |
+| --- | --- |
+| checking | Checking workload status… |
+| warehouse | Checking workload status… SQL warehouse starting. |
+| previous | Previous observations may be out of date. |
+| empty | No open workload records returned. |
+| noScope | Choose one catalog and schema to inspect planned impact. |
+| restart | Restart not verified — inspect the run |
+
+### `warnings`
+
+| Field | Text |
+| --- | --- |
+| incomplete | Evidence is missing or inconsistent. Check the original records with the owner. |
+| readError | A workload query failed. Check query health in Connection & policy. |
+| denied | The control plane reported a permission error. Ask the administrator to check access. |
+| stale | The control tables are out of date. Ask the administrator to check the installation. |
+| notProvisioned | The control tables are not provisioned. Check the installation before interpreting the records. |
+| limits | A resource claim can outlive its record. Check with the owner if a change was interrupted. |
+| noPlan | No workload attribution returned. Confirm the scope and check with owners before proceeding. |
+| discrepancy | The pause plan and open actions disagree. Check the affected tables and targets with their owners. |
+| preview | A preview does not pause a workload or require restoration. |
+| pendingShort | Do not repeat a pause or restart. Inspect the original worker and verify the effect. |
+| prior | Already paused before migration. Keep paused settings unchanged. |
+| uncertain | A timeout or failed run can still leave changes. Inspect live settings and all active runs. |
+| downtime | Workloads can stay paused longer than the estimated table switch and data copy combined. |
+| shared | Check every dependent table before restoration. Predictive Optimization affects the entire schema. |
+| schedule | Keep previously paused triggers paused. Prevent resumed triggers from running VACUUM during any affected table’s 14-day rollback window. |
+| rollback | Only rollback attempts to restore the original configuration. Verify a fresh restart after rollback. |
+
+### `guidance`
+
+| Field | Text |
+| --- | --- |
+| pending | Do not repeat a pause or restart. Confirm the original worker and every branch have stopped. Verify the effect with the owner. Claims never expire. |
+| forward | A previously enabled maintenance-only job may stay paused for retirement. This applies only if all dependent tables have migrated and use Predictive Optimization. Never retire a shared writer or stream as maintenance. |
+| verify | A restored schedule does not prove a run started. After conversion, restart all affected streaming readers and writers from their checkpoints. Verify a new run or pipeline update. Never use a full refresh. |
+| maintenance | If the maintenance workspace is uncertain, preview the same selection in Jobs. Verify each owner and workspace independently. Only a human can confirm there. Stop if the workspace is still unclear. |
+## Conversion entry points
+
+### `group`
+
+| Field | Text |
+| --- | --- |
+| Title | Schema checks and wave reviews |
+| Subtitle | A schema check updates migration records. Conversion is a separate decision for one wave. |
+
+### `finder`
+
+| Field | Text |
+| --- | --- |
+| Title | Find a wave to review |
+| Subtitle | Filter the list or search by wave. Select one named wave to review its tables and workloads. |
+
+### `preview`
+
+| Field | Text |
+| --- | --- |
+| Title | Waves in the plan |
+| Subtitle | Past checks do not show whether conversion is safe now. Review one wave at a time. |
+
+### `windows`
+
+| Field | Text |
+| --- | --- |
+| Title | Estimated write windows |
+| Subtitle | These estimates do not rule out other writers or maintenance. Check every client before conversion. |
+
+### `streaming`
+
+| Field | Text |
+| --- | --- |
+| Title | Review streaming waves |
+| Subtitle | Select one wave at a time. Check the streams before conversion and verify each restart separately. |
+
+### `convert`
+
+| Field | Text |
+| --- | --- |
+| Title | Review conversion |
+| Subtitle | Review one wave without changing tables. Only a separate confirmation can start conversion. |
+
+### `convertWaves`
+
+| Field | Text |
+| --- | --- |
+| Title | Wave selected for review |
+| Subtitle | Plan counts are for orientation. The review lists the tables and any exclusions. |
+
+### `guided.freeze`
+
+| Field | Text |
+| --- | --- |
+| Title | Review workload pauses |
+| Subtitle | Preview the pause plan before changing workloads. Restart and verification are separate steps. |
+
+### `guided.lease`
+
+| Field | Text |
+| --- | --- |
+| Title | Review convert permissions |
+| Subtitle | Preview missing privileges before authorizing the wave. Ownership never changes. |
+
+### `guided.prep`
+
+| Field | Text |
+| --- | --- |
+| Title | Check a schema |
+| Subtitle | Review the whole schema before checking it. A check does not approve conversion. |
+
+### `guided.unfreeze`
+
+| Field | Text |
+| --- | --- |
+| Title | Restart and verify workloads |
+| Subtitle | Check each affected job and stream. Redundant maintenance may stay paused. |
+
+### `wavePrimer`
+
+| Field | Text |
+| --- | --- |
+| Body | A wave groups tables for a single conversion review. Select a wave to inspect its members, check individual schemas and review conversion. Rollback requires proof of eligibility before the 14-day deadline. |
+
+### `warnings`
+
+| Field | Text |
+| --- | --- |
+| streamWarning | Stop affected streams before conversion. Restart all readers and writers from their checkpoints afterward, never with a full refresh. |
+| schemaWarning | This check covers the whole schema, including matching tables in other waves. It does not convert tables. |
+| campaignUnavailable | Campaign cannot target this name exactly. A separate schema dry run checks the tables without a campaign verdict. |
+
+### `dryRun`
+
+| Field | Text |
+| --- | --- |
+| Title | Dry run for {scope} |
+| Description | Checks tables across {scope}, including other waves. Updates migration records without converting tables. |
+| Confirm button | Run dry run |
+| Technical detail | Runs job_03_dry_run with catalog_filter and schema_filter. |
+
+### `validate`
+
+| Field | Text |
+| --- | --- |
+| Title | Validate converted tables in {scope} |
+| Description | Checks converted tables across {scope}, including other waves. This does not restart workloads or verify a restart. |
+| Confirm button | Validate |
+| Technical detail | Runs job_05_validate with catalog_filter and schema_filter. |
+
+### `campaign`
+
+| Field | Text |
+| --- | --- |
+| Title | Check readiness in {scope} |
+| Description | Runs a dry run across {scope}, including other waves, and refreshes the recommendation. It does not approve or run conversion. |
+| Confirm button | Check readiness |
+| Technical detail | Runs job_10_campaign for this schema. |
+
+### `pause`
+
+| Field | Text |
+| --- | --- |
+| Title | Pause affected workloads |
+| Description | Pauses workloads for {scope}, including shared jobs and schema-wide maintenance. Other tables may be affected, and restart and verification are separate. |
+| Confirm button | Pause workloads |
+| Technical detail | Runs job_03c_freeze with confirm_execute=true. |
+
+### `pausePreview`
+
+| Field | Text |
+| --- | --- |
+| Title | Preview workload pauses |
+| Description | Records a preview for {scope}. This does not pause workloads. |
+| Confirm button | Run preview |
+| Technical detail | Runs job_03c_freeze with confirm_execute=false. |
+
+### `restart`
+
+| Field | Text |
+| --- | --- |
+| Title | Restart and verify |
+| Description | Requests restart from checkpoints for {scope}, but redundant maintenance may stay paused. Verify each new run and check shared workloads beyond this group. |
+| Confirm button | Restart and verify |
+| Technical detail | Runs job_05b_unfreeze_verify with confirm_execute=true. |
+
+### `restartPreview`
+
+| Field | Text |
+| --- | --- |
+| Title | Preview restart |
+| Description | Reviews restoration for {scope}. This does not restart workloads. |
+| Confirm button | Run preview |
+| Technical detail | Runs job_05b_unfreeze_verify with confirm_execute=false. |
+## Wave review
+
+### `buttons.one`
+
+| Field | Text |
+| --- | --- |
+| tables | 1 table |
+| Button | Review conversion of 1 table |
+| Confirm button | Convert 1 table |
+
+### `buttons.many`
+
+| Field | Text |
+| --- | --- |
+| tables | {n} tables |
+| Button | Review conversion of {n} tables |
+| Confirm button | Convert {n} tables |
+
+### `labels`
+
+| Field | Text |
+| --- | --- |
+| Title | Review conversion |
+| group | Wave |
+| plan | Plan |
+| bucket | Group type |
+| planned | In this group |
+| targeted | Selected for conversion |
+| excluded | Excluded from conversion |
+| reviewed | Reviewed members |
+| inspect | Inspect this group before proceeding |
+| reviewPlan | Review plan |
+| refresh | Review updated group |
+| inspectRuns | Inspect Activity |
+| paused | Inspect paused workloads |
+| freeze | Review workload pauses |
+| authorize | Review Authorize |
+| permissions | Review convert permissions |
+| check | Review the recommendation |
+| runbook | Review the runbook |
+| affected | Workloads and readers |
+| pause | Pause coverage |
+| jobSchedule | Job estimate |
+| groupSchedule | Group estimate |
+| tableSchedule | Table estimate |
+| openApis | Unity Catalog open APIs |
+| abac | Cross-engine access policies |
+| commits | Catalog commits |
+| unavailable | Unknown |
+| unknownTarget | Unattributed — inspect manually |
+| writerJob | Writer job |
+| nextWrite | Estimated next write |
+| copyEstimate | Estimated copy time (minutes) |
+| switchEstimate | Estimated switch time (minutes) |
+| warehouse | Suggested warehouse |
+| cores | Suggested cores |
+| revision | Revision |
+| missing | Missing |
+| basis | Has |
+| after | Separate follow-up steps |
+| readers | External readers |
+| undecided | No reader decision |
+| filtered | Row filters or column masks |
+| workloadList | Workloads in the pause plan |
+| copy | Copy |
+| digest | Review digest |
+| identity | Convert identity |
+| ask | Who can grant this |
+| download | Download the grant script |
+| copied | Copied |
+| warnings | Cautions |
+| before | Before you convert |
+| close | Close |
+| cancel | Cancel |
+| run | View run |
+| Disclosure | Technical details |
+
+### `coverage`
+
+| Field | Text |
+| --- | --- |
+| compaction | Compaction |
+| stream | Streams |
+| writer | Writers |
+
+### `rail`
+
+| Field | Text |
+| --- | --- |
+| readiness | Readiness |
+| permissions | Permissions |
+| freeze | Freeze |
+| convert | Convert |
+| after | After |
+| passed | dry run recorded |
+| blockers | blockers |
+| unknown | not checked |
+| authorized | authorized |
+| failed | could not read |
+| checking | checking… |
+| notAuthorized | not authorized |
+| unverifiedGrant | grant not verified |
+| checked | coverage checked |
+| unverified | not verified |
+| inspect | inspect only |
+| restart | restart required |
+| separate | separate steps |
+
+### `status`
+
+| Field | Text |
+| --- | --- |
+| loading | Checking this group against the current plan… |
+| checking | Rechecking the exact tables, permissions and warnings before submission… |
+| submitting | Submitting conversion… |
+
+### `prompts`
+
+| Field | Text |
+| --- | --- |
+| notAuthorized | {n} not authorized |
+| remaining | {n} to confirm |
+| confirmGroup | confirm group |
+| readerDecisions | Open APIs: {apis} · Compatibility Mode on: {compat} |
+| type | Type the wave ID {id} to confirm |
+| outstanding | {n} left to confirm |
+
+### `reasons`
+
+| Field | Text |
+| --- | --- |
+| plan | This selection no longer identifies one group in the current plan. |
+| operation | A table has an unfinished operation. Inspect the original run and operation owner before recovery. |
+| evidence | The review is incomplete or conflicts with the current checks. Verify the plan and deployed job version. |
+| read | Could not check the complete group. Check access, warehouse status and the deployed job version. |
+| verdict | This check does not offer conversion. Review the next step below. |
+| location | Could not confirm a managed storage root for every schema in this group. |
+| changed | The group or its checks changed. Your confirmations have been cleared. |
+
+### `messages`
+
+| Field | Text |
+| --- | --- |
+| Description | Reviewing this group changes nothing. Only the final confirmation submits a conversion. |
+| separate | Conversion pauses nothing. Validation and restarting paused workloads require separate steps. |
+| data | Conversion copies data to managed storage. It does not delete the original files now. |
+| rollback | Rollback is possible only before the 14-day deadline. Check the exact deadline before relying on rollback. |
+| advisory | These checks reflect recorded evidence, not live status. The job checks again and may refuse. |
+| writers | Keep other writers off these tables during conversion. Coordinate with external and ad hoc writers. |
+| unknownWriter | Ad hoc writer activity is unknown. |
+| adhoc | Ad hoc writers need manual coordination. |
+| stops | A separate pause can affect shared jobs and pipelines. Their schedules do not resume automatically. |
+| scheduleNote | Writer schedules are estimates, not live pause status. Check the original run before acting. |
+| streaming | Restart every affected streaming reader and writer from its checkpoint after conversion. Never use a full refresh. |
+| reshare | Re-share affected tables with Databricks recipients after conversion. |
+| compat | Review external readers. Prefer Unity Catalog open APIs before considering read-only Compatibility Mode. |
+| preview | The target is one wave. Skipped members stay in this review to detect changes. |
+| pauseScope | Review pauses by schema. Each plan may also show workloads outside this wave. |
+| exactPaths | Storage locations are roots, not final table paths. |
+| copyFailed | Could not copy. Select and copy the text manually. |
+| changeReview | Only the job can verify live conditions. If a check changes, review the group again. |
+| grantScope | Granting convert rights is a separate permissions change. Review the principal, schemas and grants before confirming it. |
+| noOffer | This is not a conversion offer. Check the next step for this wave. |
+| scopeMismatch | The server’s proposal could not be verified against the current plan. |
+| pausedDuration | Copy time and switch time do not estimate how long workloads stay paused. |
+| authorizeNote | Authorize can grant the missing privileges. It does not transfer ownership. |
+| manualNote | Review the stored permission requests. Do not assume Authorize can resolve them all. |
+| vacuumWarning | Logging can be incomplete even when history looks quiet. The job rechecks live history, but this does not authorize VACUUM. |
+
+### `acks.recency`
+
+| Field | Text |
+| --- | --- |
+| Title | Recent maintenance |
+| Acknowledgement | I checked every reviewed table for OPTIMIZE, compaction and VACUUM. None ran during the lookback (default 120 minutes) or will run through conversion. |
+
+### `acks.compaction`
+
+| Field | Text |
+| --- | --- |
+| Title | Compaction paused |
+| Acknowledgement | I confirm compaction is paused for every reviewed table through conversion. This includes OPTIMIZE, ZORDER and liquid clustering. |
+
+### `acks.vacuum`
+
+| Field | Text |
+| --- | --- |
+| Title | VACUUM window |
+| Acknowledgement | Across all clients, no VACUUM ran on reviewed tables during the lookback (default 120 minutes). None is active or scheduled through conversion. |
+
+### `acks.readers`
+
+| Field | Text |
+| --- | --- |
+| Title | External readers |
+| Acknowledgement | I told the affected reader teams their path-based reads stop at conversion. The job does not check this. |
+## Batch review
+
+### `buttons.one`
+
+| Field | Text |
+| --- | --- |
+| tables | 1 table |
+| Button | Review conversion of 1 table |
+| Confirm button | Convert 1 table |
+
+### `buttons.many`
+
+| Field | Text |
+| --- | --- |
+| tables | {n} tables |
+| Button | Review conversion of {n} tables |
+| Confirm button | Convert {n} tables |
+
+### `labels`
+
+| Field | Text |
+| --- | --- |
+| Title | Review batch conversion |
+| unavailable | Cannot verify the current batch. |
+| refresh | Review updated group |
+| previews | Inspect individual wave checks |
+| hidePreviews | Hide individual wave checks |
+| Disclosure | Review digest and service cautions |
+
+### `status`
+
+| Field | Text |
+| --- | --- |
+| loading | Checking the complete batch… |
+| checking | Checking that the batch still matches your review… |
+| submitting | Submitting conversion… |
+
+### `deferred`
+
+| Field | Text |
+| --- | --- |
+| one | 1 deferred follow-up decision. |
+| many | {n} deferred follow-up decisions. |
+
+### `messages`
+
+| Field | Text |
+| --- | --- |
+| Description | This review is read-only. Conversion runs the selected waves in parallel and checks each wave again. |
+| invalid | Nothing was submitted because the review changed or failed. Check the plan, deployed job version and any active, interrupted or outstanding work. |
+| consequences | The job targets only tables marked “Convert” for managed storage. Validate the tables and restart affected workloads in separate steps. |
+| rollback | Rollback requires proof of eligibility before the 14-day deadline. Inspect Activity if a conversion stops. |
+| live | The job checks permissions, storage, recent activity and workload pauses again. A quiet log may be incomplete. |
+| vacuumNote | Check independently because VACUUM logging may be incomplete. This does not authorize VACUUM. |
+
+### `acknowledgements`
+
+| Field | Text |
+| --- | --- |
+| readers | I told the reader teams. Their path-based reads stop at the convert. |
+| recency | I checked every reviewed table for OPTIMIZE, compaction and VACUUM. None ran during the lookback (default 120 minutes) or will run through conversion. |
+| compaction | I confirm compaction is paused for every reviewed table through conversion. This includes OPTIMIZE, ZORDER and liquid clustering. |
+| vacuum | Across all clients, no VACUUM ran on reviewed tables during the lookback (default 120 minutes). None is active or scheduled through conversion. |
+## Job submission
+
+### `status`
+
+| Field | Text |
+| --- | --- |
+| Title | Submitted |
+| Button | Inspect Activity |
+
+### `messages`
+
+| Field | Text |
+| --- | --- |
+| pending | A submission is already in progress. Inspect Activity before starting another run. |
+| active | A run is already active. Inspect Activity and review the scope again after it finishes. |
+| conflict | Inspect the active run in Activity. It may belong to another request. |
+| changed | The review changed. Close this dialog and review the updated scope before confirming. |
+| needsConversionReview | Open Review conversion for the exact wave or batch. This dialog cannot collect conversion approvals. |
+| invalid | Check the inputs and review the exact scope again before confirming. |
+| noRequestId | Nothing was sent because this browser could not create a request ID. Open the app over HTTPS in a supported browser and review again. |
+| configuration | Ask your administrator to check the job configuration and app binding. |
+| unavailable | Check the missing evidence or deployed job version with the deployment owner. Review again before confirming. |
+| uncertain | Submission uncertain — inspect Activity. The job may have been accepted, so do not resubmit before checking the run. |
+| unverified | Submission does not confirm the outcome. Inspect the run to verify what changed. |

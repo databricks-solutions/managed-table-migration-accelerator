@@ -3,6 +3,9 @@
 import os
 import sys
 from datetime import datetime
+from unittest.mock import Mock
+
+import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
@@ -219,3 +222,28 @@ def test_reconcile_manifest_columns_fails_loud_when_the_manifest_is_absent():
     with pytest.raises(RuntimeError, match="TABLE_OR_VIEW_NOT_FOUND"):
         mf.reconcile_manifest_columns(spark, "c", "typo_schema")
     assert not any("CREATE" in s.upper() for s in spark.statements)
+
+
+def test_late_discovery_insert_cannot_reset_a_matched_snapshot(monkeypatch):
+    """Even a row absent at selection might already have progressed at MERGE."""
+    spark = Mock()
+    monkeypatch.setattr(mf, "manifest_struct_type", lambda: "schema")
+    row = mf.build_manifest_row(catalog="c", schema="s", table_name="t",
+                                eligibility="ELIGIBLE", updated_at=NOW)
+    spark.sql.return_value.collect.return_value = [{"num_inserted_rows": 0}]
+    count = mf.merge_manifest_rows(spark, "c", "s", [row])
+    sql = " ".join(spark.sql.call_args.args[0].split())
+    assert "ON t.full_name = s.full_name WHEN NOT MATCHED THEN INSERT" in sql
+    assert "UPDATE SET" not in sql
+    assert count == 0
+    view, = spark.createDataFrame.return_value.createOrReplaceTempView.call_args.args
+    spark.catalog.dropTempView.assert_called_once_with(view)
+
+
+def test_duplicate_discoveries_do_not_insert_duplicate_manifest_keys(monkeypatch):
+    spark = Mock()
+    monkeypatch.setattr(mf, "manifest_struct_type", lambda: "schema")
+    row = mf.build_manifest_row(catalog="c", schema="s", table_name="t")
+    with pytest.raises(ValueError, match="duplicate"):
+        mf.merge_manifest_rows(spark, "c", "s", [row, row])
+    spark.sql.assert_not_called()

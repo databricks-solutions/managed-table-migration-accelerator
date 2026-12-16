@@ -1,3 +1,5 @@
+import { count } from '../pages/overview/remainingWork.pure';
+
 /**
  * Schema-scope options for the Convert `target_schema` picker, derived from the plan's
  * `group_key` (confirmed to be exactly what `target_schema` matches — see
@@ -21,7 +23,7 @@ export interface SchemaPlanRowLike {
   group_key: string | null;
   wave_schema: string | null;
   schema_count: number | null;
-  total_tables: number | null;
+  total_tables: number | string | null;
 }
 
 export interface SchemaOption {
@@ -33,8 +35,8 @@ export interface SchemaOption {
   schemaCount: number;
   /** Waves in the current plan carrying this group_key. */
   waveCount: number;
-  /** Sum of total_tables across those waves. */
-  tableCount: number;
+  /** Unknown if any wave count is absent or the sum isn't exact. */
+  tableCount: number | null;
   /** True for a coarse-grain catalog scope spanning more than one schema. */
   spansManySchemas: boolean;
   /** Tokens the combobox filters against. */
@@ -51,10 +53,14 @@ export function schemaOptions(planRows: SchemaPlanRowLike[]): SchemaOption[] {
     const value = (r.group_key ?? '').trim();
     if (value === '') continue;
     const schemaCount = r.schema_count ?? 1;
+    // AppKit JSON_ARRAY can return decimal strings, even for numeric columns.
+    const tables = count(r.total_tables);
     const existing = byKey.get(value);
     if (existing) {
       existing.waveCount += 1;
-      existing.tableCount += r.total_tables ?? 0;
+      existing.tableCount = existing.tableCount === null || tables === null
+        ? null
+        : count(existing.tableCount + tables);
       // schema_count is a per-group_key property; keep the widest we see, defensively.
       existing.schemaCount = Math.max(existing.schemaCount, schemaCount);
       existing.spansManySchemas = existing.schemaCount > 1;
@@ -66,7 +72,7 @@ export function schemaOptions(planRows: SchemaPlanRowLike[]): SchemaOption[] {
       label: labelFor(value, r.wave_schema, schemaCount),
       schemaCount,
       waveCount: 1,
-      tableCount: r.total_tables ?? 0,
+      tableCount: tables,
       spansManySchemas: schemaCount > 1,
       keywords: [value, r.wave_schema ?? '', value === PILOT_GROUP_KEY ? 'pilot' : ''].filter(
         (k): k is string => !!k,

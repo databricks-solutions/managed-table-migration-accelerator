@@ -10,9 +10,13 @@ SELECT
   entity_kind,
   entity_id,
   entity_name,
-  op_kind,
+  CASE WHEN op_kind <> 'DISABLE_PO' AND coalesce(trim(entity_id), '') = '' THEN NULL
+       ELSE op_kind END AS op_kind,
   next_scheduled_run_at,
-  safety_class,
+  CASE WHEN safety_class = 'MANUAL' THEN 'MANUAL'
+       WHEN op_kind IS NULL OR (op_kind <> 'DISABLE_PO' AND coalesce(trim(entity_id), '') = '')
+         THEN 'UNKNOWN'
+       ELSE coalesce(safety_class, 'UNKNOWN') END AS safety_class,
   is_recurring,
   operation_classes,
   has_open_freeze_action

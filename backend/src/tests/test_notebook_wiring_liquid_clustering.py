@@ -30,11 +30,13 @@ def test_08c_plans_on_the_live_layout_and_records_it():
 
 def test_08c_runs_every_statement_and_records_before_and_after():
     # M2: the statement loop, the hint fallback and the undo live in the tested pure
-    # optimization.execute_auto_liquid_op; the notebook injects spark.sql and the live re-read.
+    # optimization.execute_auto_liquid_op; even a fallback or undo must recheck ownership.
     src = _read("08c_enable_optimization.py")
     one = _between(src, "def _enable_auto_liquid_one(op: dict) -> dict:", "al_results = [")
     assert "opt.execute_auto_liquid_op(" in one
-    assert "run_sql=spark.sql" in one
+    assert "run_sql=_run_owned_sql" in one
+    assert one.index('optimize_claim.consume_effect([fn], ("auto", fn))') < one.index("def _run_owned_sql(")
+    assert one.index("optimize_claim.verify_targets([fn])") < one.index("spark.sql(")
     assert "ex.read_layout_for_table(spark, op[\"full_name\"])" in one
     persist = _between(src, "al_audit_rows = []", "audit.append_audit_rows(spark, MANIFEST_CATALOG, MANIFEST_SCHEMA, al_audit_rows)")
     assert persist.count('from_state=op.get("pre_layout")') == 2  # FAILED and SUCCESS
@@ -82,27 +84,25 @@ def test_08c_tracks_auto_liquid_actions_with_their_reason():
 
 def test_06_rollback_reverses_from_what_08c_recorded():
     src = _read("06_rollback.py")
-    cell = _between(src, "if RECONCILE_FINALIZE and _ok_rows:", "rc_results = [")
-    # evidence: SUCCESS and FAILED rows, with the recorded before/after layout
-    assert '"from_state", "to_state", "created_at"' in cell
-    assert "audit.PHASE_FAILED" in cell
-    assert "opt.auto_liquid_rollback_facts(_audit_ev, since=_convert_at)" in cell
+    cell = _between(src, "if RECONCILE_FINALIZE and _ok_rows:", "# MAGIC ## Record outcomes")
+    assert '"from_state", "to_state", "sql_command"' in cell
+    assert '"operation_id", "conversion_cycle_id", "uc_table_id"' in cell
+    assert "opt.finalize_facts(_audit_ev, _rc_proofs)" in cell
     assert "ex.read_layout_for_table(spark, fn)" in cell
-    for key in ('"recorded_pre_layout":', '"residue_auto_liquid":', '"clustering_columns_live":'):
-        assert key in cell
-    # PO finalize evidence stays SUCCESS-only
-    assert "opt.finalized_full_names(\n            [r for r in _audit_ev if r[\"phase\"] == audit.PHASE_SUCCESS]" in cell
+    assert "opt.read_table_po(_rc_workspace, fn," in cell
+    assert "created_at" not in cell and "residue_auto_liquid" not in cell
 
 
 def test_06_rollback_verifies_the_keys_and_the_flag():
     src = _read("06_rollback.py")
-    apply = _between(src, "def _reverse_apply(op):", "rc_results = [")
-    assert "opt.auto_liquid_reversal_verified_layout(op, _post)" in apply
-    assert "ex.read_layout_for_table(spark, op[\"full_name\"])" in apply
+    apply = _between(src, "def _reverse_apply(op):", "if reverse_ops:")
+    assert "opt.auto_liquid_reversal_verified_layout(op, post)" in apply
+    assert apply.index("ex.read_layout_for_table(spark, fn)") < apply.index("spark.sql(")
+    assert apply.rindex("ex.read_layout_for_table(spark, fn)") > apply.index("spark.sql(")
 
 
-def test_06_rollback_scopes_auto_liquid_evidence_to_the_latest_convert():
+def test_06_rollback_rechecks_exact_cycle_before_each_effect():
     src = _read("06_rollback.py")
-    cell = _between(src, "if RECONCILE_FINALIZE and _ok_rows:", "rc_results = [")
-    assert "audit.ACTION_CONVERT" in cell
-    assert "opt.auto_liquid_rollback_facts(_audit_ev, since=_convert_at)" in cell
+    apply = _between(src, "def _reverse_apply(op):", "if reverse_ops:")
+    assert apply.index("_reversal_proofs([fn])") < apply.index("cycles.require_live(")
+    assert apply.index("cycles.require_live(") < apply.index("claim.verify_targets([fn])") < apply.index("spark.sql(")

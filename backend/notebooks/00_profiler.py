@@ -101,9 +101,11 @@ from migration import eligibility as elig
 from migration import executor as ex
 from migration import external_writes as ew
 from migration import layout as lay
+from migration import lifecycle as lc
 from migration import locations as loc
 from migration import manifest as mf
 from migration import path_access as pa
+from migration import producer_evidence as pe
 from migration import recency as rc
 from migration import run_ledger as rl
 from migration import scoping as scp
@@ -157,6 +159,46 @@ def _like(col: str, pattern: str) -> str:
     if pattern in ("", "*"):
         return "TRUE"
     return f"{col} LIKE '{pattern.replace('*', '%')}'"
+
+
+_cand_pred = f"{_like('catalog', CATALOG_FILTER)} AND {_like('schema', SCHEMA_FILTER)}"
+
+
+def _profile_snapshot(*columns):
+    """Pin the scoped inputs before reading the evidence that depends on them."""
+    rows = (spark.table(manifest_fqn).where(_cand_pred)
+            .select("full_name", "state", "state_revision", "operation_id", *columns).collect())
+    result = {r["full_name"]: r.asDict() for r in rows}
+    if len(result) != len(rows):
+        raise ValueError("Duplicate manifest keys in profiler scope")
+    return result
+
+
+def _claim_profile(rows):
+    op = lc.claim(spark, MANIFEST_CATALOG, MANIFEST_SCHEMA, rows, stage="profile", operator=PRINCIPAL)
+    if rows:
+        op.verify()
+    return op
+
+
+def _detail_snapshot(*columns, names=None):
+    """A fresh input set for each independent read, never for an already-made decision."""
+    return {
+        name: row for name, row in _profile_snapshot(*columns).items()
+        if (names is None or name in names) and row["operation_id"] is None
+        and elig.dry_run_may_restate(row["state"])
+    }
+
+
+def _replace_detail(op, target, delete_sql, rows, schema):
+    """A crash between writes must leave an owner, not a finished scan marker."""
+    if delete_sql:
+        op.verify()
+        spark.sql(delete_sql)
+    if rows:
+        df = spark.createDataFrame(rows, schema=schema)
+        op.verify()
+        df.write.mode("append").saveAsTable(target)
 
 
 # Discovery-provenance run context (WS1): a per-run id + best-effort identity so every
@@ -255,6 +297,7 @@ def _discover_per_catalog() -> "list":
                 FROM `{cat}`.information_schema.tables
                 WHERE table_type = 'EXTERNAL'
                   AND table_schema <> 'information_schema'
+                  AND {_like('table_catalog', CATALOG_FILTER)}
                   AND {_like('table_schema', SCHEMA_FILTER)}
             """
             out += spark.sql(sql).collect()
@@ -268,6 +311,7 @@ def _discover_per_catalog() -> "list":
 # not read. Only populated on the fallback path; empty when system.information_schema wins.
 PER_CATALOG_ERRORS: set = set()
 
+_discovery_snapshot = _profile_snapshot("eligibility", "blockers", "is_delta_shared", *mf.PROFILE_ACCESS_INPUTS)
 _system_ok = False
 _used_fallback = False
 try:
@@ -290,13 +334,14 @@ DISCOVERY_SOURCE = rl.resolve_discovery_source(system_ok=_system_ok, used_fallba
 
 # COMMAND ----------
 
-def _shared_table_names() -> set:
+def _shared_table_names():
     shared = set()
+    complete = True
     try:
         shares = spark.sql("SHOW SHARES").collect()
     except Exception as ex:  # noqa: BLE001
         print(f"  SHOW SHARES unavailable: {ex}")
-        return shared
+        return shared, False
     for s in shares:
         share_name = s[0]
         try:
@@ -308,11 +353,12 @@ def _shared_table_names() -> set:
                 if name and "." in str(name):
                     shared.add(str(name))
         except Exception as ex:  # noqa: BLE001
+            complete = False
             print(f"  SHOW ALL IN SHARE {share_name} failed: {ex}")
-    return shared
+    return shared, complete
 
 
-SHARED_TABLES = _shared_table_names()
+SHARED_TABLES, shares_available = _shared_table_names()
 print(f"Tables found in Delta Shares: {len(SHARED_TABLES)}")
 
 # COMMAND ----------
@@ -340,7 +386,6 @@ def _props_to_dict(props) -> dict:
 
 
 manifest_rows = []
-layout_updates = []
 touched_schemas = set()
 errors = []
 
@@ -377,10 +422,6 @@ for t in discovered:
         _cba = lay.parse_cluster_by_auto(_ej[0][0] if _ej else None)
     except Exception:  # noqa: BLE001
         _cba = None
-    layout_updates.append(
-        lay.build_manifest_layout_update(
-            mf.plain_full_name(catalog, schema, table_name), detail, _cba))
-
     size_bytes = detail.get("sizeInBytes")
     num_files = detail.get("numFiles")
     min_reader = detail.get("minReaderVersion")
@@ -415,7 +456,9 @@ for t in discovered:
         min_reader_version=int(min_reader) if min_reader is not None else None,
         min_writer_version=int(min_writer) if min_writer is not None else None,
         table_features=", ".join(features) if features else None,
-        is_delta_shared=(mf.plain_full_name(catalog, schema, table_name) in SHARED_TABLES),
+        is_delta_shared=True if mf.plain_full_name(catalog, schema, table_name) in SHARED_TABLES
+        else (False if shares_available else
+              _discovery_snapshot.get(mf.plain_full_name(catalog, schema, table_name), {}).get("is_delta_shared")),
         eligibility=eligibility,
         blockers=", ".join(blockers) if blockers else None,
         size_band=band,
@@ -433,6 +476,7 @@ for t in discovered:
             now=_now(),
         ),
     )
+    row.update(lay.build_manifest_layout_update(row["full_name"], detail, _cba))
     manifest_rows.append(row)
 
 print(f"Enriched {len(manifest_rows)} tables; {len(errors)} DESCRIBE DETAIL errors")
@@ -530,33 +574,7 @@ print(f"Merged {len(location_rows)} rows into {location_map_fqn}")
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## Step 7 — Idempotent MERGE into `table_manifest`
-
-# COMMAND ----------
-
-merged = mf.merge_manifest_rows(spark, MANIFEST_CATALOG, MANIFEST_SCHEMA, manifest_rows)
-print(f"Merged {merged} rows into {manifest_fqn}")
-
-# COMMAND ----------
-
-# MAGIC %md
-# MAGIC ## Step 7b — Layout capture (partition/clustering/cluster_by_auto) → manifest (M3)
-
-# COMMAND ----------
-
-if layout_updates:
-    _lts = _now()
-    for _u in layout_updates:
-        _u["updated_at"] = _lts
-    _ln = mf.merge_manifest_columns(
-        spark, MANIFEST_CATALOG, MANIFEST_SCHEMA, layout_updates,
-        [*lay.LAYOUT_MANIFEST_COLUMNS, "updated_at"])
-    print(f"Layout: merged partition/clustering/cluster_by_auto for {_ln} table(s)")
-
-# COMMAND ----------
-
-# MAGIC %md
-# MAGIC ## Prompt 2 — External (non-Databricks) write detection → Compatibility Mode
+# MAGIC ## Step 7 — Assess access and publish discovery, layout and access together
 # MAGIC Best-effort classification of readers/writers using `system.access.table_lineage`
 # MAGIC over the last 90 days, plus RLS/CLS detection. Populates
 # MAGIC `has_external_non_databricks_writer`, `needs_compatibility_mode`, `compat_mode_sql`,
@@ -648,8 +666,8 @@ def _lineage_maps():
         rmap = {r["full_name"]: list(r["entity_types"] or []) for r in reads}
         return wmap, rmap, wpaths, rpaths, True
     except Exception as ex:  # noqa: BLE001
-        print(f"system.access.table_lineage unavailable ({str(ex)[:140]}); "
-              f"access signals will be low-confidence.")
+        print(f"General lineage read failed ({str(ex)[:140]}); preserving prior lineage flags. "
+              "Native path consumers are evaluated separately.")
         return {}, {}, {}, {}, False
 
 
@@ -712,6 +730,11 @@ def _native_path_consumer_rows():
     """
     try:
         rows = [r.asDict() for r in spark.sql(sql).collect()]
+        if any(not r["path"] or r["role"] not in ("READ", "WRITE")
+               or not isinstance(r["dbr_versions"], (list, tuple))
+               or ew.classify_entity_type(r["entity_type"]) != "databricks"
+               or not {"entity_id", "last_event_time", "last_run_id"} <= r.keys() for r in rows):
+            raise ValueError("Malformed native path-consumer result")
     except Exception as ex:  # noqa: BLE001
         print(f"path-consumer runtime resolver failed ({type(ex).__name__}: {str(ex)[:200]}); "
               f"leaving path_redirect_verdict untouched.")
@@ -752,18 +775,8 @@ print(f"lineage: {len(writes_by_name)} written tables, {len(reads_by_name)} read
 
 # COMMAND ----------
 
-# Read back the discovery rows we need, compute access flags, and UPDATE-merge them.
-current = spark.table(manifest_fqn).select(
-    "full_name", "storage_location", "eligibility", "blockers", "access_notes",
-    "path_access_clean_at", "path_redirect_verdict", "path_redirect_consumers",
-    *pa.OPTIN_MANIFEST_COLUMNS,
-).collect()
-
-access_rows = []
-lapse_audit_rows = []
-access_now = _now()
-for r in current:
-    d = r.asDict()
+def _apply_lineage(d):
+    """Refresh only general-lineage evidence and return the last external path event."""
     full_name = d["full_name"]
     loc_path = d["storage_location"]
 
@@ -793,7 +806,7 @@ for r in current:
         path_write_databricks_only=path_write_databricks_only,
         path_read_databricks_only=path_read_databricks_only,
         has_rls_cls=(full_name in rls_cls),
-        had_any_lineage=had_lineage and lineage_available,
+        had_any_lineage=had_lineage,
     )
 
     new_elig, new_blockers = ew.apply_external_writer_to_eligibility(
@@ -820,45 +833,10 @@ for r in current:
     )
     external_path_access = actionable["has_path_based_access"]
     # NEEDS_REVIEW hold-back (self-healing): keeps path-access tables out of the wave plan.
-    new_elig, new_blockers = ew.apply_path_access_to_eligibility(
+    d["eligibility"], d["blockers"] = ew.apply_path_access_to_eligibility(
         new_elig, new_blockers, external_path_access
     )
-    # Native path consumers: every one holds the table until the code is name-based (scan
-    # CLEAN) or a valid, eligible opt-in covers it. A failed runtime read keeps the stored
-    # verdict/consumers, so the hold is re-derived from what the profiler last proved.
-    redirect = None
-    if native_path_available:
-        redirect = pa.redirect_verdict(
-            pa.native_path_consumers(loc_path, native_path_rows, clean_at=clean_at)
-        )
-    redirect_view = {
-        "has_path_based_access": external_path_access,
-        "path_redirect_verdict": redirect["verdict"] if redirect else d.get("path_redirect_verdict"),
-        "path_redirect_consumers": (pa.serialize_consumers(redirect["consumers"]) if redirect
-                                    else d.get("path_redirect_consumers")),
-        **{c: d.get(c) for c in pa.OPTIN_MANIFEST_COLUMNS},
-    }
-    if pa.optin_lapsed(redirect_view):
-        # Audit BEFORE state: the consumer set or eligibility changed under an ACTIVE opt-in.
-        why = pa.redirect_eligibility(redirect_view)["reasons"] or ["consumer_set_changed"]
-        lapse_audit_rows.append(au.build_audit_row(
-            full_name=full_name, action=au.ACTION_PATH_REDIRECT_OPT_IN_LAPSED, phase=au.PHASE_SUCCESS,
-            operator=PRINCIPAL, created_at=access_now,
-            detail=f"opt-in by {d.get('path_redirect_optin_by')} lapsed: {', '.join(why)}",
-        ))
-        redirect_view["path_redirect_optin_status"] = pa.OPTIN_LAPSED
-    held = pa.native_hold(redirect_view)
-    new_elig, new_blockers = ew.apply_path_redirect_to_eligibility(new_elig, new_blockers, held)
-    access_rows.append({
-        "path_access_last_seen_at": pa.fix_last_seen_at(
-            actionable["last_seen_at"], redirect, optin_ok=pa.optin_valid(redirect_view)
-        ),
-        "path_redirect_verdict": redirect_view["path_redirect_verdict"],
-        "path_redirect_consumers": redirect_view["path_redirect_consumers"],
-        "path_redirect_eligible": (pa.redirect_eligibility(redirect_view)["eligible"]
-                                   if pa.has_native_path_consumer(redirect_view) else None),
-        "path_redirect_optin_status": redirect_view["path_redirect_optin_status"],
-        "full_name": full_name,
+    d.update({
         "has_external_non_databricks_writer": flags["has_external_non_databricks_writer"],
         "has_path_based_access": external_path_access,
         "needs_compatibility_mode": flags["needs_compatibility_mode"],
@@ -866,33 +844,110 @@ for r in current:
         "access_notes": ew.merge_notes(d["access_notes"], flags["notes"]),
         "access_confidence": flags["confidence"],
         "path_access_entities": path_access_entities,
-        "eligibility": new_elig,
-        "blockers": new_blockers,
-        "updated_at": _now(),
     })
+    return actionable["last_seen_at"]
 
-ACCESS_UPDATE_COLS = [
-    "has_external_non_databricks_writer",
-    "has_path_based_access",
-    "needs_compatibility_mode",
-    "compat_mode_sql",
-    "access_notes",
-    "access_confidence",
-    "path_access_entities",
-    "path_access_last_seen_at",
-    "path_redirect_eligible",
-    "path_redirect_optin_status",
-    "eligibility",
-    "blockers",
-    "updated_at",
-]
-# A failed path-consumer runtime read leaves the prior redirect verdict untouched (SR7).
+
+# Use the pre-discovery snapshot. A later read here would bless stale evidence
+# after a source scan, opt-in, or even a complete lifecycle round trip.
+_assessments = []
+access_rows = []
+lapse_intents = []
+for discovery in manifest_rows:
+    full_name = discovery["full_name"]
+    located = bool(discovery["storage_location"])
+    d = mf.profile_assessment(
+        discovery, _discovery_snapshot.get(full_name),
+        lineage_available=lineage_available and located, native_path_available=native_path_available and located,
+    )
+    if d is None:
+        continue
+    d["producer_access"] = pe.receipt(RUN_ID, lineage_available and native_path_available and located)
+    d["producer_actions"] = f"PENDING:{RUN_ID}"
+    _assessments.append(d)
+    if not located or not (lineage_available or native_path_available):
+        continue
+
+    # Each successful read replaces its own evidence. In particular, an unavailable
+    # lineage map is not evidence that the table has no external path consumers.
+    prior_seen = d["path_access_last_seen_at"]
+    external_seen = _apply_lineage(d) if lineage_available else prior_seen
+    redirect = None
+    if native_path_available:
+        redirect = pa.redirect_verdict(
+            pa.native_path_consumers(d["storage_location"], native_path_rows, clean_at=d["path_access_clean_at"])
+        )
+        d["path_redirect_verdict"] = redirect["verdict"]
+        d["path_redirect_consumers"] = pa.serialize_consumers(redirect["consumers"])
+
+    if pa.optin_lapsed(d):
+        # Audit BEFORE state: the consumer set or eligibility changed under an ACTIVE opt-in.
+        why = pa.redirect_eligibility(d)["reasons"] or ["consumer_set_changed"]
+        lapse_intents.append(dict(
+            full_name=full_name, action=au.ACTION_PATH_REDIRECT_OPT_IN_LAPSED, phase=au.PHASE_SUCCESS,
+            operator=PRINCIPAL,
+            detail=f"opt-in by {d.get('path_redirect_optin_by')} lapsed: {', '.join(why)}",
+        ))
+        d["path_redirect_optin_status"] = pa.OPTIN_LAPSED
+    held = pa.native_hold(d)
+    if not native_path_available:
+        # A missing runtime read cannot clear a recorded hold, even on a legacy
+        # row with incomplete consumer detail, or erase a contradiction of CLEAN.
+        held = held or ew.BLOCKER_PATH_REDIRECT_HOLD in (d["blockers"] or "").split(", ")
+        if held:
+            external_seen = pa._latest(external_seen, prior_seen)
+    d["eligibility"], d["blockers"] = ew.apply_path_redirect_to_eligibility(
+        d["eligibility"], d["blockers"], held
+    )
+    d["path_access_last_seen_at"] = pa.fix_last_seen_at(external_seen, redirect, optin_ok=pa.optin_valid(d))
+    d["path_redirect_eligible"] = pa.redirect_eligibility(d)["eligible"] if pa.has_native_path_consumer(d) else None
+    d["updated_at"] = _now()
+    access_rows.append(d)
+
+ACCESS_UPDATE_COLS = []
+if lineage_available:
+    ACCESS_UPDATE_COLS += [
+        "has_external_non_databricks_writer", "has_path_based_access", "needs_compatibility_mode",
+        "compat_mode_sql", "access_notes", "access_confidence", "path_access_entities",
+    ]
 if native_path_available:
     ACCESS_UPDATE_COLS += ["path_redirect_verdict", "path_redirect_consumers"]
-if lapse_audit_rows:
-    au.ensure_audit_table(spark, MANIFEST_CATALOG, MANIFEST_SCHEMA)
+if lineage_available or native_path_available:
+    ACCESS_UPDATE_COLS += ["path_access_last_seen_at", "path_redirect_eligible", "path_redirect_optin_status"]
+
+_new = [r for r in _assessments if r["full_name"] not in _discovery_snapshot]
+_existing = [r for r in _assessments if r["full_name"] in _discovery_snapshot]
+_inserted = mf.merge_manifest_rows(spark, MANIFEST_CATALOG, MANIFEST_SCHEMA, _new)
+if _inserted != len(_new):
+    raise lc.ClaimConflict("Discovery key appeared during profiling; refresh the scope")
+
+_base_columns = [*mf.manifest_update_columns(), *lay.LAYOUT_MANIFEST_COLUMNS,
+                 "producer_access", "producer_actions"]
+_profile_columns = [*_base_columns, *ACCESS_UPDATE_COLS]
+_refresh = [{k: r[k] for k in ("full_name", *_profile_columns)} for r in _existing if r["storage_location"]]
+_unlocated = [{k: r[k] for k in ("full_name", *_base_columns)} for r in _existing if not r["storage_location"]]
+_seen = {r["full_name"] for r in manifest_rows}
+_missing = [r for n, r in _discovery_snapshot.items() if n not in _seen
+            and r["operation_id"] is None and r["state"] in elig.DRY_RUN_RESTATE_STATES]
+_assessment_op = _claim_profile([_discovery_snapshot[r["full_name"]] for r in _existing] + _missing)
+_assessment_op.finish([dict(full_name=r["full_name"], producer_access=f"MISSING:{RUN_ID}",
+                            producer_actions=f"PENDING:{RUN_ID}") for r in _missing],
+                      ["producer_access", "producer_actions"])
+updated = _assessment_op.finish(_unlocated, _base_columns)
+if lapse_intents:
+    # An interrupted action write should leave only lapsing tables pending.
+    _lapsing = {intent["full_name"] for intent in lapse_intents}
+    updated += _assessment_op.finish([r for r in _refresh if r["full_name"] not in _lapsing], _profile_columns)
+    _refresh = [r for r in _refresh if r["full_name"] in _lapsing]
+    _assessment_op.verify()
+    access_now = _now()
+    lapse_audit_rows = [
+        au.build_audit_row(operation_id=_assessment_op.operation_id, created_at=access_now, **intent)
+        for intent in lapse_intents
+    ]
     au.append_audit_rows(spark, MANIFEST_CATALOG, MANIFEST_SCHEMA, lapse_audit_rows)
     print(f"  path-redirect opt-ins lapsed (audited, re-held): {len(lapse_audit_rows)}")
+    _assessment_op.verify()
     _reopened = ax.set_path_fix_status(
         spark, MANIFEST_CATALOG, MANIFEST_SCHEMA, [r["full_name"] for r in lapse_audit_rows],
         from_statuses=(ax.STATUS_DONE,), status=ax.STATUS_OPEN,
@@ -900,10 +955,9 @@ if lapse_audit_rows:
         updated_at=access_now,
     )
     print(f"  reopened {len(_reopened)} FIX_PATH_ACCESS action(s) closed by the lapsed opt-ins")
-updated = mf.merge_manifest_columns(
-    spark, MANIFEST_CATALOG, MANIFEST_SCHEMA, access_rows, ACCESS_UPDATE_COLS
-)
-print(f"Updated access signals on {updated} rows")
+updated += _assessment_op.finish(_refresh, _profile_columns)
+print(f"Discovery: inserted {_inserted}, refreshed {updated} in {manifest_fqn}; "
+      f"access signals updated on {len(access_rows)} rows")
 redirect_counts: dict = {}
 for _r in access_rows:
     redirect_counts[_r["path_redirect_verdict"]] = redirect_counts.get(_r["path_redirect_verdict"], 0) + 1
@@ -981,7 +1035,7 @@ if _owner_map_raw:
 
 
 def _streaming_lineage_events():
-    """Map full_name -> list of {role, entity_type, entity_id, created_by}. Best-effort."""
+    """Read both lineage roles with their original workspace and entity namespace."""
     from pyspark.sql import functions as F
 
     events: dict = {}
@@ -995,22 +1049,26 @@ def _streaming_lineage_events():
                 base.where(F.col(name_col).isNotNull())
                 .select(
                     F.col(name_col).alias("full_name"),
-                    "entity_type", "entity_id", "created_by",
+                    "entity_type", "entity_id", "created_by", "workspace_id",
                 )
                 .distinct()
                 .collect()
             )
             for r in rows:
                 d = r.asDict()
+                if not d["full_name"] or not {"entity_type", "entity_id", "created_by", "workspace_id"} <= d.keys():
+                    raise ValueError("Malformed streaming lineage")
                 events.setdefault(d["full_name"], []).append({
                     "role": role,
                     "entity_type": d.get("entity_type"),
                     "entity_id": d.get("entity_id"),
+                    "workspace_id": d["workspace_id"],
                     "created_by": d.get("created_by"),
                 })
     except Exception as ex:  # noqa: BLE001
-        print(f"  lineage events unavailable ({str(ex)[:120]}); relying on history heuristic")
-    return events
+        print(f"  lineage events unavailable ({str(ex)[:120]}); keeping previous streaming plan")
+        return {}, False
+    return events, True
 
 
 def _history_scan(full_name_bt: str) -> dict:
@@ -1023,39 +1081,45 @@ def _history_scan(full_name_bt: str) -> dict:
     """
     try:
         df = spark.sql(f"DESCRIBE HISTORY {full_name_bt} LIMIT 200")
-        cols = cp.select_history_columns(df.columns)
-        rows = df.select(*cols).collect()
-    except Exception:  # noqa: BLE001
+        cols, rows = pe.history_rows(df)
+    except Exception as err:  # noqa: BLE001
+        print(f"History unavailable for {full_name_bt}: {type(err).__name__}: {str(err)[:120]}")
         return {
+            "history_ok": False,
             "streaming_history": False,
             "microbatch": False,
             "compaction": cp.degraded_summary(cp.NOTE_HISTORY_UNAVAILABLE),
             "cadence": None,
         }
-    ops = [r["operation"] for r in rows]
-    timestamps = [r["timestamp"] for r in rows]
     compaction = None
     cadence = None
-    parsed = None
-    if SCAN_COMPACTION or PREDICT_WRITE_WINDOW:
-        parsed = [cp.parse_history_row(r) for r in rows]
-    if SCAN_COMPACTION:
-        compaction = cp.summarize_compaction(
-            parsed, now=_now(), recent_window_minutes=RECENT_OPTIMIZE_MINUTES,
-            attribution_available=cp.has_attribution(cols),
-        )
-    if PREDICT_WRITE_WINDOW:
-        cadence = wd.write_cadence(wd.write_timestamps(parsed), _now())
+    try:
+        if SCAN_COMPACTION or PREDICT_WRITE_WINDOW:
+            parsed = [cp.parse_history_row(r) for r in rows]
+        if SCAN_COMPACTION:
+            compaction = cp.summarize_compaction(
+                parsed, now=_now(), recent_window_minutes=RECENT_OPTIMIZE_MINUTES,
+                attribution_available=cp.has_attribution(cols),
+            )
+        if PREDICT_WRITE_WINDOW:
+            cadence = wd.write_cadence(wd.write_timestamps(parsed), _now())
+    except Exception as err:  # noqa: BLE001
+        print(f"Maintenance or cadence unavailable for {full_name_bt}: {type(err).__name__}: {str(err)[:120]}")
+    try:
+        streaming_history = st.is_streaming_history([r["operation"] for r in rows])
+        microbatch = st.microbatch_cadence([r["timestamp"] for r in rows])
+        history_ok = True
+    except Exception as err:  # noqa: BLE001
+        print(f"Stream detection unavailable for {full_name_bt}: {type(err).__name__}: {str(err)[:120]}")
+        history_ok = streaming_history = microbatch = False
     return {
-        "streaming_history": st.is_streaming_history(ops),
-        "microbatch": st.microbatch_cadence(timestamps),
+        "history_ok": history_ok,
+        "streaming_history": streaming_history,
+        "microbatch": microbatch,
         "compaction": compaction,
         "cadence": cadence,
     }
 
-
-streaming_events = _streaming_lineage_events()
-print(f"lineage: streaming-relevant events for {len(streaming_events)} tables")
 
 # COMMAND ----------
 
@@ -1075,30 +1139,22 @@ st.ensure_streaming_plan_table(spark, MANIFEST_CATALOG, MANIFEST_SCHEMA)
 streaming_plan_fqn = st.streaming_plan_fqn(MANIFEST_CATALOG, MANIFEST_SCHEMA)
 compaction_sources_fqn = cp.ensure_compaction_sources_table(spark, MANIFEST_CATALOG, MANIFEST_SCHEMA)
 
-_cand_pred = f"{_like('catalog', CATALOG_FILTER)} AND {_like('schema', SCHEMA_FILTER)}"
-candidates = (
-    spark.table(manifest_fqn)
-    .where(_cand_pred)
-    .select("full_name", "catalog", "schema", "table_name", "table_size_bytes")
-    .collect()
+cand_by_name = _detail_snapshot(
+    "catalog", "schema", "table_name", "table_size_bytes", "history_scanned_at",
+    "producer_stream", "producer_compaction",
 )
-cand_by_name = {r["full_name"]: r.asDict() for r in candidates}
-print(f"Tables in scope (catalog/schema filter): {len(candidates)}")
+print(f"Unclaimed assessment tables in scope: {len(cand_by_name)}")
+streaming_events, streaming_lineage_ok = _streaming_lineage_events()
+print(f"lineage: streaming-relevant events for {len(streaming_events)} tables")
 
-# Resume marker: which in-scope tables a prior run already history-scanned.
-already_scanned: set = set()
-if not FORCE_RESCAN:
-    already_scanned = {
-        r["full_name"]
-        for r in spark.table(manifest_fqn)
-        .where(f"({_cand_pred}) AND history_scanned_at IS NOT NULL")
-        .select("full_name")
-        .collect()
-    }
+# Resume only a completed scan. Legacy markers and failed refreshes must retry.
+already_scanned = {fn for fn, r in cand_by_name.items()
+                   if not FORCE_RESCAN and r["history_scanned_at"] is not None
+                   and pe.proven([r], [fn], "stream")
+                   and (not SCAN_COMPACTION or pe.proven([r], [fn], "compaction"))}
 
-# A table's streaming assessment (lineage + optional history) is the resumable unit;
-# scan_targets is the unscanned tail (cap-limited) for BOTH modes. With scan_history=false
-# we still assess lineage (cheap) and stamp the marker; we just skip DESCRIBE HISTORY.
+# A table's streaming assessment (lineage + history) is the resumable unit.
+# The cap applies to expensive history reads, not invalidation of disabled sources.
 scan_targets = st.next_history_batch(
     list(cand_by_name.keys()),
     already_scanned=already_scanned,
@@ -1106,9 +1162,10 @@ scan_targets = st.next_history_batch(
     force=FORCE_RESCAN,
 )
 if not SCAN_HISTORY:
-    print("scan_history=false -> skipping DESCRIBE HISTORY; streaming detection is lineage-only.")
+    scan_targets = []
+    print("scan_history=false -> keeping prior detail without certifying streaming or compaction.")
 
-remaining = max(0, len(candidates) - len(already_scanned) - len(scan_targets))
+remaining = max(0, len(cand_by_name) - len(already_scanned) - len(scan_targets))
 print(f"Streaming assessment: {len(scan_targets)} table(s) this run "
       f"(already scanned {len(already_scanned)}, force_rescan={FORCE_RESCAN}, "
       f"history={'on' if SCAN_HISTORY else 'off'}, parallelism={HISTORY_PARALLELISM}).")
@@ -1123,21 +1180,27 @@ def _scan_one(full_name: str) -> dict:
     d = cand_by_name[full_name]
     events = streaming_events.get(full_name, [])
     streaming_history, microbatch = (False, False)
+    history_ok = False
     compaction = None
     cadence = None
     if SCAN_HISTORY:
         full_name_bt = mf.make_full_name(d["catalog"], d["schema"], d["table_name"])
         scan = _history_scan(full_name_bt)
+        history_ok = scan["history_ok"]
         streaming_history = scan["streaming_history"]
         microbatch = scan["microbatch"]
         compaction = scan["compaction"]
         cadence = scan["cadence"]
-    plan = st.streaming_plan_for_table(
-        full_name=full_name,
-        lineage_events=events,
-        streaming_history=streaming_history,
-        microbatch=microbatch,
-    )
+    try:
+        plan = st.streaming_plan_for_table(
+            full_name=full_name,
+            lineage_events=events,
+            streaming_history=streaming_history,
+            microbatch=microbatch,
+        )
+    except Exception as err:  # noqa: BLE001
+        print(f"Stream attribution unavailable for {full_name}: {type(err).__name__}: {str(err)[:120]}")
+        history_ok, plan = False, []
     # Predictive convert window: pair the cadence with the size-derived downtime estimate
     # to decide whether this table is safe to convert *now* (advisory only).
     window = None
@@ -1157,6 +1220,7 @@ def _scan_one(full_name: str) -> dict:
         "full_name": full_name,
         "catalog": d["catalog"],
         "schema": d["schema"],
+        "stream_ok": history_ok and streaming_lineage_ok,
         "plan": plan,
         "has_writer": st.has_streaming_writer(plan),
         "compaction": compaction,
@@ -1164,16 +1228,17 @@ def _scan_one(full_name: str) -> dict:
     }
 
 
-def _write_batch(batch_results: list) -> int:
+def _write_batch(batch_results: list, *, stamp_history=True) -> int:
     """Incrementally persist one batch: delete+append streaming_plan + compaction_sources,
     merge manifest streaming + compaction columns."""
     if not batch_results:
         return 0
     names = [b["full_name"] for b in batch_results]
+    streams = [b for b in batch_results if b["stream_ok"]]
     plan_rows = []
     writer_rows = []
     ts = _now()
-    for b in batch_results:
+    for b in streams:
         for p in b["plan"]:
             p["updated_at"] = ts
             plan_rows.append(p)
@@ -1183,52 +1248,38 @@ def _write_batch(batch_results: list) -> int:
             "history_scanned_at": ts,
             "updated_at": ts,
         })
-    # Replace this batch's streaming_plan rows (delete-then-append) so re-scans stay clean.
-    del_sql = st.delete_streaming_plan_rows_sql(streaming_plan_fqn, names)
-    if del_sql:
-        spark.sql(del_sql)
-    if plan_rows:
-        sp_schema = ", ".join(f"{n} {t}" for n, t in st.STREAMING_PLAN_COLUMNS)
-        sp_df = spark.createDataFrame(
+    op = _claim_profile([cand_by_name[name] for name in names])
+    sources = ("stream", "compaction") if stamp_history else ("stream",)
+    pe.begin_replacement(op, names, *sources)
+    if streams:
+        _replace_detail(
+            op, streaming_plan_fqn,
+            st.delete_streaming_plan_rows_sql(streaming_plan_fqn, [b["full_name"] for b in streams]),
             [{c: p.get(c) for c in st.STREAMING_PLAN_COLUMN_NAMES} for p in plan_rows],
-            schema=sp_schema,
+            ", ".join(f"{n} {t}" for n, t in st.STREAMING_PLAN_COLUMNS),
         )
-        sp_df.write.mode("append").saveAsTable(streaming_plan_fqn)
-    mf.merge_manifest_columns(
-        spark, MANIFEST_CATALOG, MANIFEST_SCHEMA, writer_rows,
-        ["has_streaming_writer", "history_scanned_at", "updated_at"],
-    )
 
     # Compaction attribution: only rewrite tables that produced a REAL summary (a failed
     # DESCRIBE HISTORY yields a degraded summary with compaction_count=None — leave those
     # tables' prior values untouched rather than wiping them).
-    compacted = [
-        b for b in batch_results
-        if isinstance(b.get("compaction"), dict) and b["compaction"].get("compaction_count") is not None
-    ]
+    compacted = [b for b in batch_results if pe.compaction_complete(b.get("compaction"))]
+    compaction_details = {}
     if compacted:
         comp_names = [b["full_name"] for b in compacted]
         comp_del = cp.delete_compaction_rows_sql(compaction_sources_fqn, comp_names)
-        if comp_del:
-            spark.sql(comp_del)
         detail_rows = []
         manifest_updates = []
         for b in compacted:
             summary = b["compaction"]
-            detail_rows.extend(
-                cp.compaction_source_rows(b["full_name"], b["catalog"], b["schema"], summary, ts)
-            )
+            actors = cp.compaction_source_rows(b["full_name"], b["catalog"], b["schema"], summary, ts)
+            compaction_details[b["full_name"]] = actors
+            detail_rows.extend(actors)
             upd = cp.build_manifest_compaction_update(b["full_name"], summary, ts)
             upd["updated_at"] = ts
             manifest_updates.append(upd)
-        if detail_rows:
-            spark.createDataFrame(
-                detail_rows, schema=cp.compaction_sources_struct_type()
-            ).write.mode("append").saveAsTable(compaction_sources_fqn)
-        mf.merge_manifest_columns(
-            spark, MANIFEST_CATALOG, MANIFEST_SCHEMA, manifest_updates,
-            [*cp.MANIFEST_COMPACTION_COLUMNS, "updated_at"],
-        )
+        _replace_detail(op, compaction_sources_fqn, comp_del, detail_rows,
+                        cp.compaction_sources_struct_type() if detail_rows else None)
+        op.advance(manifest_updates, [*cp.MANIFEST_COMPACTION_COLUMNS, "updated_at"])
 
     # Predictive convert window: only rewrite tables that produced a cadence (history read
     # succeeded and PREDICT_WRITE_WINDOW is on). A failed/degraded read has window=None, so
@@ -1241,11 +1292,33 @@ def _write_batch(batch_results: list) -> int:
             upd = wd.build_manifest_window_update(b["full_name"], cadence, readiness, ts)
             upd["updated_at"] = ts
             window_updates.append(upd)
-        mf.merge_manifest_columns(
-            spark, MANIFEST_CATALOG, MANIFEST_SCHEMA, window_updates,
-            [*wd.WINDOWING_COLUMN_NAMES, "updated_at"],
-        )
-    return sum(1 for b in batch_results if b["has_writer"])
+        op.advance(window_updates, [*wd.WINDOWING_COLUMN_NAMES, "updated_at"])
+    columns = ["has_streaming_writer", "updated_at"]
+    if stamp_history and SCAN_COMPACTION:
+        # Only fully successful history work gets a resume marker.
+        completed = {b["full_name"] for b in compacted}
+        op.advance([r for r in writer_rows if r["full_name"] not in completed], columns)
+        writer_rows = [r for r in writer_rows if r["full_name"] in completed]
+    if stamp_history:
+        columns.append("history_scanned_at")
+    op.advance(writer_rows, columns)
+    outcomes = []
+    for b in batch_results:
+        name = b["full_name"]
+        # Late lineage rebinds the verified prior plan plus additions without
+        # advancing the history marker.
+        outcome = dict(full_name=name, producer_actions=f"PENDING:{op.operation_id}",
+                       producer_stream=pe.receipt(op.operation_id, b["stream_ok"],
+                                                  kind="stream", details=b.get("plan")))
+        if stamp_history:
+            outcome["producer_compaction"] = (
+                pe.receipt(op.operation_id, name in compaction_details,
+                           kind="compaction", details=compaction_details.get(name))
+                if SCAN_COMPACTION else f"DISABLED:{op.operation_id}"
+            )
+        outcomes.append(outcome)
+    op.finish(outcomes, [k for k in outcomes[0] if k != "full_name"])
+    return sum(1 for b in streams if b["has_writer"])
 
 
 total_writers = 0
@@ -1263,11 +1336,76 @@ if scan_targets:
     if pending:
         total_writers += _write_batch(pending)
 
+# A disabled source or a failed global lineage query affects even the resumed
+# and capped rows. Don't touch details or issue a completion marker for them.
+_unscanned = set(cand_by_name) - set(scan_targets)
+_invalid = {}
+if not SCAN_HISTORY or not streaming_lineage_ok:
+    _invalid["producer_stream"] = "FAILED" if SCAN_HISTORY else "DISABLED"
+if not SCAN_HISTORY or not SCAN_COMPACTION:
+    _invalid["producer_compaction"] = "DISABLED"
+if _invalid and _unscanned:
+    _invalid["producer_actions"] = "PENDING"
+    _skipped_op = _claim_profile([cand_by_name[n] for n in _unscanned])
+    _skipped_op.finish([{"full_name": n, **{k: f"{v}:{_skipped_op.operation_id}" for k, v in _invalid.items()}}
+                        for n in _unscanned], list(_invalid))
+
 print(f"History scanned {scanned_this_run} table(s) this run; "
       f"tables with a streaming writer (this run): {total_writers}.")
 if SCAN_HISTORY and remaining > 0:
     print(f"NOTE: {remaining} in-scope table(s) remain unscanned (max_history_tables cap). "
           f"Re-run job_00_profiler to continue, or set force_rescan=true to re-scan all.")
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ## Lineage re-evaluation — detect late-arriving streaming/pipeline lineage
+# MAGIC Use the original snapshot and the same streaming lineage read for already-scanned
+# MAGIC tables. Refresh only when attribution has changed. Keep the history resume marker.
+
+# COMMAND ----------
+
+_reeval_triggers = [
+    fn for fn in already_scanned if not _invalid
+    if any(
+        st.is_dlt_entity(e.get("entity_type"))
+        or (e.get("role") == st.ROLE_WRITE and e.get("entity_id"))
+        for e in streaming_events.get(fn, [])
+    )
+]
+reeval_results = []
+if _reeval_triggers:
+    try:
+        prior_by_name = pe.read_detail(
+            spark, streaming_plan_fqn, [*st.STREAM_IDENTITY, "confidence", "owner", "restart_action",
+                                       "next_scheduled_run_at"],
+            _reeval_triggers,
+        )
+    except Exception as err:  # noqa: BLE001
+        print(f"Late streaming attribution unavailable: {type(err).__name__}: {str(err)[:120]}")
+        prior_by_name = None
+        reeval_results = [dict(full_name=fn, stream_ok=False) for fn in _reeval_triggers]
+    for fn in sorted(_reeval_triggers) if prior_by_name is not None else []:
+        events = streaming_events.get(fn, [])
+        prior = prior_by_name.get(fn, [])
+        if not pe.details_match(cand_by_name[fn], "stream", prior):
+            print(f"Prior stream plan differs from publication for {fn}; retaining detail for a history rescan.")
+            reeval_results.append(dict(full_name=fn, stream_ok=False))
+            continue
+        try:
+            plan = pe.augment_streams(fn, events, prior)
+        except Exception as err:  # noqa: BLE001
+            print(f"Late stream detection unavailable for {fn}: {type(err).__name__}: {str(err)[:120]}")
+            reeval_results.append(dict(full_name=fn, stream_ok=False))
+            continue
+        if plan == prior:
+            continue
+        reeval_results.append({"full_name": fn, "plan": plan, "has_writer": st.has_streaming_writer(plan),
+                               "stream_ok": True})
+    _write_batch(reeval_results, stamp_history=False)
+
+print(f"Lineage re-eval: {len(_reeval_triggers)} candidate(s) checked, "
+      f"{len(reeval_results)} refreshed from late-arriving lineage (history_scanned_at untouched).")
 
 # COMMAND ----------
 
@@ -1280,34 +1418,47 @@ if SCAN_HISTORY and remaining > 0:
 # so notebook/user/external writers are attributed too. Degrade honestly on failure (SR7):
 # stamp nothing, leave prior manifest values untouched.
 writer_sources_fqn = wr.ensure_writer_sources_table(spark, MANIFEST_CATALOG, MANIFEST_SCHEMA)
-_writer_scope_names = list(cand_by_name.keys())
+_writer_snapshot = _detail_snapshot("catalog", "schema", "table_size_bytes", "producer_compaction",
+                                    names=cand_by_name)
+_writer_scope_names = list(_writer_snapshot)
 (
     spark.createDataFrame([(n,) for n in _writer_scope_names], "full_name STRING")
     .createOrReplaceTempView("_writer_scope")
 )
-_writer_sql = f"""
-SELECT l.target_table_full_name AS full_name, l.entity_type, l.entity_id
-FROM system.access.table_lineage l
-JOIN _writer_scope s ON s.full_name = l.target_table_full_name
-WHERE l.target_table_full_name IS NOT NULL
-  AND l.event_date >= date_sub(current_date(), {LINEAGE_LOOKBACK_DAYS})
-"""
 _writer_ts = _now()
+_writer_read_ok = False
+_sched_updates = []
+_compaction_stamp_sql = None
 try:
+    _lineage_schema = spark.table("system.access.table_lineage").schema
+    _metadata_fields = (_lineage_schema["entity_metadata"].dataType.fieldNames()
+                        if "entity_metadata" in _lineage_schema.fieldNames() else [])
+    _direct_sql = wr.direct_sql_evidence_sql(_lineage_schema.fieldNames(), _metadata_fields)
+    _writer_sql = f"""
+    SELECT DISTINCT l.target_table_full_name AS full_name, l.entity_type, l.entity_id, l.workspace_id,
+           {_direct_sql} AS direct_sql
+    FROM system.access.table_lineage l
+    JOIN _writer_scope s ON s.full_name = l.target_table_full_name
+    WHERE l.target_table_full_name IS NOT NULL
+      AND l.event_date >= date_sub(current_date(), {LINEAGE_LOOKBACK_DAYS})
+    """
     _writer_rows = spark.sql(_writer_sql).collect()
     _writers_by_table: dict = {}
     for _r in _writer_rows:
+        if _r["full_name"] not in _writer_snapshot:
+            raise ValueError("Unscoped writer-lineage result")
         _writers_by_table.setdefault(_r["full_name"], []).append(
-            {"entity_type": _r["entity_type"], "entity_id": _r["entity_id"]}
+            {"entity_type": _r["entity_type"], "entity_id": _r["entity_id"], "workspace_id": _r["workspace_id"],
+             "direct_sql": _r["direct_sql"]}
         )
 
     # Exclude compaction JOB actors (feature F cross-bracket fix): system.access.table_lineage
     # records OPTIMIZE/VACUUM as an operation-blind WRITE edge, so a scheduled maintenance job is
     # otherwise mis-attributed as a data-writer and double-bracketed (compaction retire vs writer
-    # forward-restart at 05b). compaction_sources (DESCRIBE-HISTORY, operation-aware) is authoritative
-    # and fully written by the scan loop above; read its JOB actors per table and drop them here.
-    _compaction_by_table = scp.read_detail_by_full_name(
-        spark, compaction_sources_fqn, ["actor_kind", "actor_id"], _writer_scope_names,
+    # forward-restart at 05b). History identifies the operation but not its workspace.
+    # Never remove a foreign or ambiguous writer on that basis.
+    _compaction_by_table = pe.read_detail(
+        spark, compaction_sources_fqn, ["catalog", "schema", "actor_kind", "actor_id"], _writer_scope_names,
     )
 
     # Exclude lineage edges to jobs PROVEN deleted (stale-writer deadlock fix). Lineage keeps a
@@ -1316,61 +1467,63 @@ try:
     # STRICT: only the Jobs API's typed not-found drops a row (probe_job_existence); a permission /
     # transient error, no client, or past the probe cap keeps it (fail closed). Once dropped, the
     # generator emits nothing and regeneration flips the stale pair OBSOLETE.
+    # Bind all Jobs reads to one SDK client. The discovery widget is not proof
+    # that this client addresses the workspace that emitted a lineage event.
+    W = None
+    _writer_workspace_id = None
+    if _writers_by_table or SCAN_WRITER_SCHEDULE:
+        try:
+            W = ex.workspace_client()
+            _writer_workspace_id = W.get_workspace_id()
+        except Exception as _wpx:  # noqa: BLE001
+            print(f"writer attribution: SDK workspace unavailable ({type(_wpx).__name__}: {str(_wpx)[:120]}); "
+                  "keeping every lineage writer")
     _writer_job_ids = sorted({
-        str(r["entity_id"]) for rows in _writers_by_table.values() for r in rows
-        if str(r.get("entity_type") or "").upper() in ("JOB", "WORKFLOW") and r.get("entity_id") is not None
+        jid for rows in _writers_by_table.values() for r in rows
+        if (jid := wr.local_job_id(r, _writer_workspace_id)) is not None
     })
     _deleted_writer_job_ids: set = set()
     if _writer_job_ids:
-        try:
-            _W_probe = ex.workspace_client()
-        except Exception as _wpx:  # noqa: BLE001
-            _W_probe = None
-            print(f"writer attribution: job-existence probe unavailable ({str(_wpx)[:120]}); "
-                  "keeping every lineage writer")
-        _deleted_writer_job_ids = ex.deleted_job_ids(ex.probe_job_existence(_W_probe, _writer_job_ids))
+        _deleted_writer_job_ids = ex.deleted_job_ids(ex.probe_job_existence(W, _writer_job_ids))
     _excluded_deleted_rows = 0
 
-    # Delete-then-append per in-scope full_name (idempotent), then MERGE the manifest rollup.
-    _del = wr.delete_writer_rows_sql(writer_sources_fqn, _writer_scope_names)
-    if _del:
-        spark.sql(_del)
-
     _writer_detail_rows: list = []
+    _writer_details = {}
     _writer_updates: list = []
     for _fn in _writer_scope_names:
-        _cand = cand_by_name[_fn]
+        _cand = _writer_snapshot[_fn]
+        _actors = _compaction_by_table.get(_fn, [])
+        if not pe.details_match(_cand, "compaction", _actors):
+            continue
         _rows_for_table = wr.exclude_compaction_actor_writers(
             _writers_by_table.get(_fn, []),
-            wr.compaction_job_actor_ids(_compaction_by_table.get(_fn, [])),
+            wr.compaction_job_actor_ids(_actors),
+            workspace_id=_writer_workspace_id,
         )
         _rows_for_table, _deleted_rows = wr.exclude_deleted_job_writers(
-            _rows_for_table, _deleted_writer_job_ids)
+            _rows_for_table, _deleted_writer_job_ids, workspace_id=_writer_workspace_id)
         _excluded_deleted_rows += len(_deleted_rows)
         # trigger_known=False in Milestone A: JOBs default to SCHEDULED_JOB, flagged low-confidence.
         _classified = wr.classify_writers(_rows_for_table, trigger_known=False)
-        _writer_detail_rows.extend(
-            wr.writer_source_rows(_fn, _cand["catalog"], _cand["schema"], _classified, _writer_ts)
-        )
+        if len(_classified) != len(_rows_for_table):
+            print(f"Partial writer classification for {_fn}; retaining prior writer detail")
+            continue
+        _writer_details[_fn] = wr.writer_source_rows(_fn, _cand["catalog"], _cand["schema"], _classified, _writer_ts)
+        _writer_detail_rows.extend(_writer_details[_fn])
         _prof = wr.with_deleted_job_note(
             wr.writer_profile(_rows_for_table, trigger_known=False), excluded=_deleted_rows)
         _upd = wr.build_manifest_writer_update(_fn, _prof, _writer_ts)
         _upd["updated_at"] = _writer_ts
         _writer_updates.append(_upd)
 
-    if _writer_detail_rows:
-        spark.createDataFrame(
-            _writer_detail_rows, schema=wr.writer_sources_struct_type()
-        ).write.mode("append").saveAsTable(writer_sources_fqn)
-    mf.merge_manifest_columns(
-        spark, MANIFEST_CATALOG, MANIFEST_SCHEMA, _writer_updates,
-        [*wr.MANIFEST_WRITER_COLUMNS, "updated_at"],
-    )
+    _writer_scope_names = [r["full_name"] for r in _writer_updates]
+    _writer_read_ok = True
     print(f"writer attribution: {len(_writer_detail_rows)} rows across {len(_writer_scope_names)} tables")
     if _deleted_writer_job_ids:
         print(f"writer attribution: excluded {_excluded_deleted_rows} row(s) for "
               f"{len(_deleted_writer_job_ids)} deleted job(s): {', '.join(sorted(_deleted_writer_job_ids))}")
 except Exception as err:  # noqa: BLE001
+    _writer_scope_names = []
     print(f"writer-attribution read failed; leaving prior values untouched.\n{type(err).__name__}: {err}")
 
 # Schedule verdict pass (Milestone C; advisory). For each attributed SCHEDULED_JOB/EVENT_JOB
@@ -1379,20 +1532,12 @@ except Exception as err:  # noqa: BLE001
 # writer-attribution read leaves prior schedule columns untouched instead of aborting.
 if not SCAN_WRITER_SCHEDULE:
     print("scan_writer_schedule=false -> leaving existing writer-schedule values untouched.")
-elif "_writers_by_table" not in globals() or "_writer_detail_rows" not in globals():
+elif not _writer_read_ok:
     print("writer-schedule verdict skipped: writer attribution did not produce readable writer rows.")
 else:
     from migration import job_schedule as jsch
 
-    try:
-        from databricks.sdk import WorkspaceClient
-
-        W = WorkspaceClient()
-    except Exception as _wc_ex:  # noqa: BLE001
-        W = None
-        print(f"WorkspaceClient unavailable for schedule read ({str(_wc_ex)[:120]}); "
-              "verdicts will fall back to lineage writer_class.")
-
+    _schedules_by_local_job = {}
     try:
         _detail_by_table: dict = {}
         for _row in _writer_detail_rows:
@@ -1402,33 +1547,31 @@ else:
             ):
                 _detail_by_table.setdefault(_row["full_name"], []).append(_row)
 
-        _sched_updates = []
         _now_ts = _now()
         for _fn in _writer_scope_names:
             _schedulable = _detail_by_table.get(_fn, [])
             if not _schedulable:
                 continue  # no schedulable writer -> leave prior schedule columns untouched
 
-            _cand = cand_by_name[_fn]
+            _cand = _writer_snapshot[_fn]
             _est_dt = elig.estimate_downtime_minutes(_cand.get("table_size_bytes"))
             _per_job = []
             _any_unavailable = False
             _unresolved_sched = 0  # unresolvable SCHEDULED_JOB writers (stale/deleted lineage edges)
             for _c in _schedulable:
-                _sched = jsch.read_job_schedule(W, _c["entity_id"]) if W is not None else None
+                _jid = wr.local_job_id(_c, _writer_workspace_id)
+                if _jid is not None and _jid not in _schedules_by_local_job:
+                    _schedules_by_local_job[_jid] = jsch.read_job_schedule(W, _jid)
+                _sched = _schedules_by_local_job.get(_jid)
                 if _sched is None:
                     _any_unavailable = True
-                    # An unresolvable writer (deleted job / not visible / API fail) is an ARTIFACT,
-                    # not a live "unknown schedule" — usually a stale lineage edge for a job that no
-                    # longer exists. A SCHEDULED_JOB one is DEMOTED to the advisory note (counted, not
-                    # verdicted) so it cannot mask a live sibling's SAFE_NOW; only if EVERY writer is
-                    # unresolvable does the table fall back to UNKNOWN (SR7). An EVENT_JOB one stays
-                    # CONSERVATIVE (synthesize CONTINUOUS -> MUST_STOP), a definite fail-safe verdict.
-                    if _c["writer_class"] != wr.WRITER_EVENT_JOB:
+                    # Only an unresolved *local* job can be stale local lineage.
+                    # A foreign/unknown schedule must not inherit a sibling's SAFE_NOW.
+                    if _jid is not None and _c["writer_class"] != wr.WRITER_EVENT_JOB:
                         _unresolved_sched += 1
                         continue
                     _sched = {
-                        "trigger_type": "CONTINUOUS",
+                        "trigger_type": "CONTINUOUS" if _c["writer_class"] == wr.WRITER_EVENT_JOB else None,
                         "quartz_cron": None,
                         "timezone_id": None,
                         "pause_status": None,
@@ -1447,17 +1590,12 @@ else:
             _combined = jsch.combine_writer_verdicts_with_availability(_per_job, _unresolved_sched)
             _notes = jsch.NOTE_WRITER_SCHEDULE_UNAVAILABLE if _any_unavailable else None
             _upd = jsch.build_manifest_schedule_update(_fn, _combined, _notes)
-            _upd["updated_at"] = _now_ts
             _sched_updates.append(_upd)
 
-        if _sched_updates:
-            mf.merge_manifest_columns(
-                spark, MANIFEST_CATALOG, MANIFEST_SCHEMA, _sched_updates,
-                [*jsch.SCHEDULE_COLUMN_NAMES, "updated_at"],
-            )
         print(f"writer-schedule verdict: {len(_sched_updates)} table(s) evaluated "
               f"(margin={WRITER_SCHEDULE_SAFETY_MARGIN_MIN:.0f}m)")
     except Exception as err:  # noqa: BLE001
+        _sched_updates = []
         print(f"writer-schedule verdict failed; leaving prior values untouched.\n{type(err).__name__}: {err}")
 
     # Best-effort next-run for schedulable compaction JOB actors (reuses the writer schedule edge:
@@ -1492,152 +1630,62 @@ else:
             )
             _src.createOrReplaceTempView("_compaction_next_run_src")
             _scope_pred = scp.full_name_in_predicate(_writer_scope_names)
-            spark.sql(f"""
+            _compaction_stamp_sql = f"""
                 MERGE INTO {compaction_sources_fqn} t
                 USING _compaction_next_run_src s
                 ON t.actor_kind = 'JOB' AND t.actor_id = s.actor_id AND ({_scope_pred})
                 WHEN MATCHED THEN UPDATE SET t.next_scheduled_run_at = s.next_scheduled_run_at
-            """)
-        print(f"compaction-actor next-run: stamped {len(_stamp_pairs)} of {len(_job_ids)} JOB actor(s)")
+            """
+        print(f"compaction-actor next-run: resolved {len(_stamp_pairs)} of {len(_job_ids)} JOB actor(s)")
     except Exception as err:  # noqa: BLE001
         print(f"compaction next-run stamping failed; leaving prior values untouched.\n"
               f"{type(err).__name__}: {err}")
 
-    # Best-effort next-run for schedulable WRITER jobs (parity with the compaction pass above,
-    # reusing the same W + read_job_schedule + next_run_from_schedule). Stamps
-    # writer_sources.next_scheduled_run_at on SCHEDULED_JOB rows already written above.
-    # EVENT_JOB / ad-hoc / unresolved stay NULL (next_run_from_schedule returns None). No new
-    # job, no new binding. Feeds freeze_plan_by_scope.next_scheduled_run_at for WRITER_JOB rows.
+    # Reuse the same observation and check locality again before stamping an id
+    # that may also occur on a writer from another workspace.
     try:
-        _wjob_ids = sorted({
-            _r.get("entity_id")
-            for _r in _writer_detail_rows
-            if _r.get("writer_class") == wr.WRITER_SCHEDULED_JOB and _r.get("entity_id")
-        })
         _wnext_by_job = {}
-        for _jid in _wjob_ids:
-            _nr = None
-            if W is not None:
+        for _jid, _sched in _schedules_by_local_job.items():
+            if _sched is not None:
                 try:
-                    _sc = jsch.read_job_schedule(W, _jid)
-                    _nr = jsch.next_run_from_schedule(_sc, _now_ts)
-                except Exception:  # noqa: BLE001 - best-effort; NULL on any failure
-                    _nr = None
-            _wnext_by_job[_jid] = _nr
-        _wstamp_pairs = [(jid, nr) for jid, nr in _wnext_by_job.items() if nr is not None]
-        if _wstamp_pairs:
-            _wsrc = spark.createDataFrame(
-                [{"entity_id": jid, "next_scheduled_run_at": nr} for jid, nr in _wstamp_pairs],
-                schema="entity_id STRING, next_scheduled_run_at TIMESTAMP",
-            )
-            _wsrc.createOrReplaceTempView("_writer_next_run_src")
-            _wscope_pred = scp.full_name_in_predicate(_writer_scope_names)
-            spark.sql(f"""
-                MERGE INTO {writer_sources_fqn} t
-                USING _writer_next_run_src s
-                ON t.writer_class = 'SCHEDULED_JOB' AND t.entity_id = s.entity_id AND ({_wscope_pred})
-                WHEN MATCHED THEN UPDATE SET t.next_scheduled_run_at = s.next_scheduled_run_at
-            """)
-        print(f"writer-actor next-run: stamped {len(_wstamp_pairs)} of {len(_wjob_ids)} SCHEDULED_JOB writer(s)")
+                    _wnext_by_job[_jid] = jsch.next_run_from_schedule(_sched, _now_ts)
+                except Exception:  # noqa: BLE001 - one malformed schedule leaves only its own time NULL
+                    _wnext_by_job[_jid] = None
+        for _row in _writer_detail_rows:
+            if _row["writer_class"] == wr.WRITER_SCHEDULED_JOB:
+                _jid = wr.local_job_id(_row, _writer_workspace_id)
+                _row["next_scheduled_run_at"] = _wnext_by_job.get(_jid)
     except Exception as err:  # noqa: BLE001
         print(f"writer next-run stamping failed; leaving prior values untouched.\n"
               f"{type(err).__name__}: {err}")
 
-# COMMAND ----------
-
-# MAGIC %md
-# MAGIC ## Lineage re-evaluation — detect late-arriving streaming/pipeline lineage
-# MAGIC The history resume marker (`history_scanned_at`) gates only the EXPENSIVE
-# MAGIC `DESCRIBE HISTORY`. Streaming/pipeline **lineage**, though, propagates into
-# MAGIC `system.access.table_lineage` with a lag, so a table first scanned *before* its
-# MAGIC DLT/writer lineage arrived would be pinned by the marker forever and never
-# MAGIC re-detected (the Part-C DLT miss). This cheap pass re-evaluates lineage for
-# MAGIC already-scanned in-scope tables — it runs **no** `DESCRIBE HISTORY` and never
-# MAGIC touches `history_scanned_at`. It only rewrites a table when fresh lineage adds a
-# MAGIC pipeline row or attributes an as-yet-unattributed streaming writer
-# MAGIC (`streaming.needs_lineage_reeval`), reconstructing the history-derived rows from
-# MAGIC what a prior scan persisted (`streaming.prior_history_flags`) so nothing is lost.
-
-# COMMAND ----------
-
-# Only already-scanned tables need this (freshly scanned tables just got the full treatment).
-_reeval_scope = [
-    fn for fn in cand_by_name
-    if fn not in set(scan_targets) and fn in already_scanned
-]
-# Restrict to tables whose lineage could add a row/attribution (DLT event, or a non-DLT
-# WRITE entity that could attribute a streaming writer). This keeps the pass bounded to the
-# streaming-relevant subset instead of the whole estate.
-_reeval_triggers = [
-    fn for fn in _reeval_scope
-    if any(
-        st.is_dlt_entity(e.get("entity_type"))
-        or (e.get("role") == st.ROLE_WRITE
-            and not st.is_dlt_entity(e.get("entity_type"))
-            and e.get("entity_id"))
-        for e in streaming_events.get(fn, [])
+# Do not hold any claim across lineage or Jobs reads. A write failure is not an
+# unavailable read: stop with the incomplete publication still owned.
+if _writer_snapshot:
+    _writer_op = _claim_profile(list(_writer_snapshot.values()))
+    _failed_writers = set(_writer_snapshot) - set(_writer_scope_names)
+    _writer_op.finish([
+        dict(full_name=n, producer_writer=pe.receipt(_writer_op.operation_id, False),
+             producer_actions=f"PENDING:{_writer_op.operation_id}") for n in _failed_writers
+    ], ["producer_writer", "producer_actions"])
+if _writer_read_ok and _writer_scope_names:
+    pe.begin_replacement(_writer_op, _writer_scope_names, "writer")
+    _replace_detail(
+        _writer_op, writer_sources_fqn, wr.delete_writer_rows_sql(writer_sources_fqn, _writer_scope_names),
+        _writer_detail_rows, wr.writer_sources_struct_type() if _writer_detail_rows else None,
     )
-]
-
-reeval_written = 0
-if _reeval_triggers:
-    # Read each candidate's persisted plan rows (scoped by full_name — streaming_plan has NO
-    # catalog/schema column, so we must use the full_name-only detail reader).
-    prior_by_name = scp.read_detail_by_full_name(
-        spark,
-        streaming_plan_fqn,
-        ["job_or_pipeline_id", "type", "role", "confidence"],
-        _reeval_triggers,
-    )
-    reeval_results = []
-    for fn in sorted(_reeval_triggers):
-        events = streaming_events.get(fn, [])
-        prior = prior_by_name.get(fn, [])
-        if not st.needs_lineage_reeval(events, prior):
-            continue
-        sh, mb = st.prior_history_flags(prior)
-        plan = st.streaming_plan_for_table(
-            full_name=fn, lineage_events=events, streaming_history=sh, microbatch=mb,
-        )
-        reeval_results.append({"full_name": fn, "plan": plan, "has_writer": st.has_streaming_writer(plan)})
-
-    if reeval_results:
-        ts = _now()
-        names = [b["full_name"] for b in reeval_results]
-        plan_rows = []
-        writer_rows = []
-        for b in reeval_results:
-            for p in b["plan"]:
-                p["updated_at"] = ts
-                plan_rows.append(p)
-            # NOTE: intentionally NO history_scanned_at here — this pass did not scan history.
-            writer_rows.append({
-                "full_name": b["full_name"],
-                "has_streaming_writer": b["has_writer"],
-                "updated_at": ts,
-            })
-        del_sql = st.delete_streaming_plan_rows_sql(streaming_plan_fqn, names)
-        if del_sql:
-            spark.sql(del_sql)
-        if plan_rows:
-            sp_schema = ", ".join(f"{n} {t}" for n, t in st.STREAMING_PLAN_COLUMNS)
-            (
-                spark.createDataFrame(
-                    [{c: p.get(c) for c in st.STREAMING_PLAN_COLUMN_NAMES} for p in plan_rows],
-                    schema=sp_schema,
-                )
-                .write.mode("append")
-                .saveAsTable(streaming_plan_fqn)
-            )
-        mf.merge_manifest_columns(
-            spark, MANIFEST_CATALOG, MANIFEST_SCHEMA, writer_rows,
-            ["has_streaming_writer", "updated_at"],
-        )
-        reeval_written = len(reeval_results)
-
-print(f"Lineage re-eval: {len(_reeval_triggers)} candidate(s) checked, "
-      f"{reeval_written} refreshed from late-arriving lineage "
-      f"(history_scanned_at untouched).")
+    if _compaction_stamp_sql:
+        _writer_op.verify()
+        spark.sql(_compaction_stamp_sql)
+    if _sched_updates:
+        _writer_op.advance(_sched_updates, jsch.SCHEDULE_COLUMN_NAMES)
+    for _upd in _writer_updates:
+        _upd["producer_writer"] = pe.receipt(
+            _writer_op.operation_id, True, kind="writer", details=_writer_details[_upd["full_name"]],
+            actors=_compaction_by_table.get(_upd["full_name"], []))
+        _upd["producer_actions"] = f"PENDING:{_writer_op.operation_id}"
+    _writer_op.finish(_writer_updates, [*wr.MANIFEST_WRITER_COLUMNS, "updated_at",
+                                         "producer_writer", "producer_actions"])
 
 # COMMAND ----------
 
@@ -1662,13 +1710,19 @@ SCAN_CONSUMER_RUNTIME = dbutils.widgets.get("scan_consumer_runtime") == "true"
 consumer_runtime_fqn = cr.consumer_runtime_fqn(MANIFEST_CATALOG, MANIFEST_SCHEMA)
 
 
-def _cr_merge(rows):
+def _cr_merge(rows, details=None):
     if rows:
-        mf.merge_manifest_columns(
-            spark, MANIFEST_CATALOG, MANIFEST_SCHEMA, rows,
-            ["min_consumer_dbr", "has_below_floor_consumer", "readers_below_zero_downtime",
-             "consumer_dbr_confidence", "consumer_runtime_notes", "updated_at"],
-        )
+        op = _claim_profile([_consumer_snapshot[r["full_name"]] for r in rows])
+        if details is not None:
+            _replace_detail(
+                op, consumer_runtime_fqn,
+                cr.delete_consumer_runtime_rows_sql(consumer_runtime_fqn, [r["full_name"] for r in rows]),
+                details, ", ".join(f"{n} {t}" for n, t in cr.CONSUMER_RUNTIME_COLUMNS),
+            )
+        columns = ["consumer_dbr_confidence", "consumer_runtime_notes", "updated_at", "producer_actions"]
+        if details is not None:
+            columns += ["min_consumer_dbr", "has_below_floor_consumer", "readers_below_zero_downtime"]
+        op.finish([dict(r, producer_actions=f"PENDING:{op.operation_id}") for r in rows], columns)
 
 
 if not SCAN_CONSUMER_RUNTIME:
@@ -1678,7 +1732,8 @@ else:
     spark.sql(cr.create_consumer_runtime_table_sql(MANIFEST_CATALOG, MANIFEST_SCHEMA))
 
     # Scope = in-scope discovered tables (honors catalog/schema filter via cand_by_name).
-    scope_names = list(cand_by_name.keys())
+    _consumer_snapshot = _detail_snapshot(names=cand_by_name)
+    scope_names = list(_consumer_snapshot)
     (
         spark.createDataFrame([(n,) for n in scope_names], "full_name STRING")
         .createOrReplaceTempView("_consumer_runtime_scope")
@@ -1785,22 +1840,7 @@ else:
                     "updated_at": ts,
                 })
 
-        _cr_merge(cr_updates)
-
-        # Detail: delete-then-append the scoped tables' rows (idempotent re-scan; never
-        # wipes out-of-scope rows).
-        del_sql = cr.delete_consumer_runtime_rows_sql(consumer_runtime_fqn, scope_names)
-        if del_sql:
-            spark.sql(del_sql)
-        if detail_rows:
-            cr_schema = ", ".join(f"{n} {t}" for n, t in cr.CONSUMER_RUNTIME_COLUMNS)
-            (
-                spark.createDataFrame(
-                    [{c: d.get(c) for c in cr.CONSUMER_RUNTIME_COLUMN_NAMES} for d in detail_rows],
-                    schema=cr_schema,
-                )
-                .write.mode("append").saveAsTable(consumer_runtime_fqn)
-            )
+        _cr_merge(cr_updates, detail_rows)
 
         resolved = sum(1 for u in cr_updates if u["consumer_dbr_confidence"] != cr.CONF_UNKNOWN)
         flagged = sum(1 for u in cr_updates if u["has_below_floor_consumer"] is True)
@@ -1838,16 +1878,16 @@ RECENCY_MERGE_COLS = [
 
 def _recency_merge(rows):
     if rows:
-        mf.merge_manifest_columns(
-            spark, MANIFEST_CATALOG, MANIFEST_SCHEMA, rows, RECENCY_MERGE_COLS
-        )
+        op = _claim_profile([_recency_snapshot[r["full_name"]] for r in rows])
+        op.finish(rows, RECENCY_MERGE_COLS)
 
 
 if not SCAN_RECENCY:
     print("scan_recency=false -> leaving existing recency values untouched.")
 else:
     # Scope = in-scope discovered tables (honors catalog/schema filter via cand_by_name).
-    recency_scope_names = list(cand_by_name.keys())
+    _recency_snapshot = _detail_snapshot(names=cand_by_name)
+    recency_scope_names = list(_recency_snapshot)
     (
         spark.createDataFrame([(n,) for n in recency_scope_names], "full_name STRING")
         .createOrReplaceTempView("_recency_scope")
@@ -1945,6 +1985,7 @@ if not SCAN_CONVERT_AUTHORITY:
 else:
     from migration import authority as authz
 
+    cand_by_name = _detail_snapshot(names=cand_by_name)
     _authz_rows = authz.refresh_authority(
         spark, MANIFEST_CATALOG, MANIFEST_SCHEMA, list(cand_by_name.keys()),
         source=authz.SOURCE_PROFILER,
@@ -1968,50 +2009,50 @@ else:
 
 # COMMAND ----------
 
+# A skipped table is not a cleared signal. Its schema-wide PO bracket
+# cannot be inferred from the remaining tables either.
+manifest_rows = []
+_busy_schemas = set()
+for _r in spark.table(manifest_fqn).where(_cand_pred).collect():
+    if _r["operation_id"] is not None or _r["state"] in ("CONVERTING", "ROLLING_BACK"):
+        _busy_schemas.add((_r["catalog"], _r["schema"]))
+    else:
+        manifest_rows.append(_r.asDict())
+_action_names = [r["full_name"] for r in manifest_rows]
+_actions_read = False
 if not REFRESH_ACTIONS:
     print("refresh_actions=false -> skipping migration_actions backlog generation.")
+elif manifest_rows:
+    try:
+        ax.ensure_actions_table(spark, MANIFEST_CATALOG, MANIFEST_SCHEMA)
+        streaming_by_table, compaction_by_table, writer_by_table = pe.action_inputs(
+            spark, _action_names, streaming_plan_fqn, compaction_sources_fqn, writer_sources_fqn)
+        _complete, _complete_schemas = pe.retirement_scope(
+            manifest_rows, compaction_by_table, streaming_by_table, writer_by_table, _busy_schemas)
+        _action_pred = scp.wave_member_predicate(sorted(_complete), sorted(_complete_schemas))
+        _open_actions = pe.open_actions(spark, MANIFEST_CATALOG, MANIFEST_SCHEMA, _action_pred)
+        _obligations = ex.read_frozen_ledger_rows(
+            spark, MANIFEST_CATALOG, MANIFEST_SCHEMA, where_predicate=_action_pred)
+        _open_brackets = ax.read_open_bracket_actions(
+            spark, MANIFEST_CATALOG, MANIFEST_SCHEMA, where_predicate=_action_pred,
+            expected_actions=_open_actions)
+        _protected = ax.protected_bracket_keys(_obligations) if _open_brackets else set()
+        _actions_read = True
+    except Exception as err:  # noqa: BLE001
+        print(f"Action inputs unavailable; preserving obligations: {type(err).__name__}: {str(err)[:160]}")
+
+if not _actions_read:
+    _targets = [r for r in manifest_rows if r["producer_actions"] or pe.inputs_complete(r)]
+    if _targets:
+        pe.finish_actions(_claim_profile(_targets), [r["full_name"] for r in _targets],
+                          set(), enabled=REFRESH_ACTIONS)
 else:
-    ax.ensure_actions_table(spark, MANIFEST_CATALOG, MANIFEST_SCHEMA)
-
-    # In-scope manifest rows carry every papercut signal the generator reads.
-    manifest_rows = [
-        r.asDict()
-        for r in spark.table(manifest_fqn).where(_cand_pred).collect()
-    ]
-
-    def _group_by_full_name(fqn: str, cols: list) -> dict:
-        """full_name -> list[dict] for a detail table (best-effort; missing table -> {})."""
-        out: dict = {}
-        try:
-            for r in spark.table(fqn).select("full_name", *cols).collect():
-                d = r.asDict()
-                out.setdefault(d["full_name"], []).append(d)
-        except Exception as ex:  # noqa: BLE001
-            print(f"  {fqn} unavailable for backlog ({str(ex)[:100]})")
-        return out
-
-    streaming_by_table = _group_by_full_name(
-        streaming_plan_fqn, ["type", "role", "job_or_pipeline_id", "owner", "confidence"]
-    )
-    compaction_by_table = _group_by_full_name(
-        compaction_sources_fqn,
-        ["actor_kind", "actor_id", "actor_name", "cluster_id", "confidence"],
-    )
     # Below-floor consumer detail enriches UPGRADE_CONSUMER_DBR with per-consumer role+version
     # and the writer DROP FEATURE fallback (best-effort; table may not exist pre-scan).
-    consumer_by_table = _group_by_full_name(
-        consumer_runtime_fqn,
+    consumer_by_table = scp.read_detail_by_full_name(
+        spark, consumer_runtime_fqn,
         ["role", "entity_id", "cluster_id", "compute_id", "dbr_version", "below_floor",
-         "created_by"],
-    )
-    # writer_sources -> STOP_WRITER_JOB / RESTART_WRITER_JOB (feature F). The profiler writes
-    # writer_sources above, so it MUST also feed it into action generation — otherwise the
-    # blocking pre-convert writer-stop bracket is never created, while the 04_convert
-    # WRITER_STOP_COVERAGE gate still reads writer_sources directly and demands coverage, an
-    # unsatisfiable-convert deadlock whenever any writer is attributed.
-    writer_by_table = _group_by_full_name(
-        writer_sources_fqn,
-        ["entity_type", "entity_id", "writer_class", "confidence"],
+         "created_by"], _action_names,
     )
 
     # Wave stamping is best-effort: wave_plan only exists after stage 02.
@@ -2035,43 +2076,45 @@ else:
         source="00_profiler",
         now=now,
     )
+    generated = [r for r in generated if r["scope"] != ax.SCOPE_SCHEMA
+                 or (r["catalog"], r["schema"]) not in _busy_schemas]
     generated_keys = [r["action_key"] for r in generated]
-    ax.merge_action_rows(spark, MANIFEST_CATALOG, MANIFEST_SCHEMA, generated)
 
-    # Obsolete detection, scoped to the regenerated slice (never touch out-of-scope rows).
-    open_in_scope = ax.read_open_action_keys(
-        spark, MANIFEST_CATALOG, MANIFEST_SCHEMA, where_predicate=_cand_pred
-    )
-    stale = ax.obsolete_keys(open_in_scope, generated_keys)
-    ax.mark_obsolete(spark, MANIFEST_CATALOG, MANIFEST_SCHEMA, stale, updated_at=now)
-
-    # Ledger-aware self-heal: retire orphaned freeze/stop brackets on tables that have already
-    # migrated. `obsolete_keys` above already drops the PRE half (the state-aware generator no
-    # longer emits it for a migrated row); this closes the never-run POST partner too, so a
-    # fully-converted wave leaves AWAITING_ACTIONS on the next scan. A genuinely-frozen bracket
-    # (a FROZEN, non-dry-run freeze_ledger row exists) is preserved — 05b_unfreeze owns its
-    # restore. This is exactly the wave_00 orphaned-bracket case, healed without a manual step.
-    _state_by_fn = {r.get("full_name"): r.get("state") for r in manifest_rows}
-    _frozen_tids = ex.frozen_target_ids(
-        ex.read_frozen_ledger_rows(spark, MANIFEST_CATALOG, MANIFEST_SCHEMA, where_predicate=_cand_pred))
-    _open_brackets = ax.read_open_bracket_actions(
-        spark, MANIFEST_CATALOG, MANIFEST_SCHEMA, where_predicate=_cand_pred)
-    bracket_stale = ax.bracket_keys_to_obsolete(_state_by_fn, _open_brackets, _frozen_tids)
-    if bracket_stale:
-        ax.mark_obsolete(spark, MANIFEST_CATALOG, MANIFEST_SCHEMA, bracket_stale, updated_at=now)
+    stale = ax.regeneration_obsolete_keys(_open_actions, _complete, _complete_schemas, manifest_rows,
+                                         generated_keys, _open_brackets, _protected)
+    # Even a zero-action generation needs proof. Leave unrelated legacy rows
+    # alone when there is neither a receipt to change nor a queue write.
+    _tables = _complete | {r["full_name"] for r in generated if r["scope"] == ax.SCOPE_TABLE}
+    _schemas = {(r["catalog"], r["schema"]) for r in generated if r["scope"] == ax.SCOPE_SCHEMA}
+    _targets = [r for r in manifest_rows if r["producer_actions"] or r["full_name"] in _tables
+                or (r["catalog"], r["schema"]) in _schemas]
+    _action_names = [r["full_name"] for r in _targets]
+    _action_op = _claim_profile(_targets)
+    if _targets:
+        pe.begin_replacement(_action_op, _action_names)
+        _action_op.verify()
+        ax.merge_action_rows(spark, MANIFEST_CATALOG, MANIFEST_SCHEMA, generated)
+    if stale:
+        _action_op.verify()
+        ax.mark_obsolete(spark, MANIFEST_CATALOG, MANIFEST_SCHEMA, stale, updated_at=now)
 
     # Operator-owned routing: assignee is populated in a SEPARATE pass (never in the MERGE),
     # so a re-profile preserves it. No-op when owner_assignee_map is empty.
     assigned = 0
-    if OWNER_ASSIGNEE_MAP:
+    if OWNER_ASSIGNEE_MAP and _targets:
+        _action_op.verify()
         assigned = ax.assign_actions_from_owner_map(
             spark, MANIFEST_CATALOG, MANIFEST_SCHEMA, OWNER_ASSIGNEE_MAP,
-            where_predicate=_cand_pred, updated_at=now,
+            where_predicate=_action_pred, updated_at=now,
         )
+    pe.finish_actions(_action_op, _action_names, {
+        r["full_name"] for r in manifest_rows
+        if r["full_name"] in _complete and (r["catalog"], r["schema"]) not in _busy_schemas
+    }, enabled=True)
 
     print(f"migration_actions: generated/refreshed {len(generated)} action(s) across "
-          f"{len(manifest_rows)} in-scope table(s); marked {len(stale)} obsolete "
-          f"(+{len(bracket_stale)} orphaned bracket(s)); routed {assigned} to assignees.")
+          f"{len(manifest_rows)} in-scope table(s); marked {len(stale)} obsolete; "
+          f"routed {assigned} to assignees.")
 
 # COMMAND ----------
 
@@ -2380,17 +2423,18 @@ else:
                 print(f"  [skip] {_cat}: {str(_ex)[:100]}")
         return out
 
-    _live = _live_types()
-
-    # 2) In-scope manifest rows (the diff LHS) — only rows we actually looked at.
+    # 2) Pin the diff LHS before the live read. Never rebase a stale MANAGED or
+    #    EXTERNAL observation on the result of a concurrent rollback or convert.
     _rc_mrows = [
         r.asDict() for r in spark.table(manifest_fqn)
         .where(_like("catalog", CATALOG_FILTER))
         .where(_like("schema", SCHEMA_FILTER))
-        .select("full_name", "state", "table_type", "discovered_in_workspace_id",
+        .select("full_name", "state", "state_revision", "operation_id",
+                "table_type", "discovered_in_workspace_id",
                 "has_streaming_writer", "reconcile_probed_at")
         .collect()
     ]
+    _live = _live_types()
 
     # 3) Federation evidence (D4): >1 distinct workspace has written the control plane.
     _fed = rec.has_federation_evidence(
@@ -2413,17 +2457,22 @@ else:
     _diff_rows: list = []
     _budget = _max_probes
     for m in _rc_mrows:
+        if not rec.may_reconcile(m["state"], m["operation_id"]):
+            continue
         fn = m["full_name"]
         found = fn in _live
         proven = False
         # Probe unseen rows not already probed, until the per-run budget is spent (resumable).
-        if not found and _budget > 0 and m.get("reconcile_probed_at") is None:
+        if (not found and _budget > 0 and m.get("reconcile_probed_at") is None
+                and rec.is_convert_permitted(discovered_in_workspace_id=m["discovered_in_workspace_id"],
+                                            current_workspace_id=WORKSPACE_ID, federation_seen=_fed)):
             proven = _probe_not_found(fn)
             _budget -= 1
             _probed.append(fn)
         _diff_rows.append({
             "full_name": fn,
             "manifest_state": m.get("state"),
+            "operation_id": m["operation_id"],
             "manifest_type": m.get("table_type"),
             "live_type": _live.get(fn),
             "found": found,
@@ -2438,26 +2487,33 @@ else:
     _updates = _plan["manifest_updates"]
     _intents = _plan["audit_intents"]
 
-    if _updates:
-        # Audit BEFORE state (ordering invariant): a reconciled row always has its audit row.
-        au.ensure_audit_table(spark, MANIFEST_CATALOG, MANIFEST_SCHEMA)
+    _changing = {u["full_name"] for u in _updates}
+    _probed_names = set(_probed)
+    _targets = _changing | _probed_names
+    if _targets:
+        _rc_op = lc.claim(
+            spark, MANIFEST_CATALOG, MANIFEST_SCHEMA,
+            [m for m in _rc_mrows if m["full_name"] in _targets],
+            stage="reconcile", operator=PRINCIPAL,
+        )
+        _rc_op.verify()
         _audit_rows = [
-            au.build_audit_row(operator=PRINCIPAL, created_at=_rc_now, **_intent)
+            au.build_audit_row(operator=PRINCIPAL, created_at=_now(),
+                               operation_id=_rc_op.operation_id, **_intent)
             for _intent in _intents
         ]
-        au.append_audit_rows(spark, MANIFEST_CATALOG, MANIFEST_SCHEMA, _audit_rows)
-        mf.merge_manifest_columns(
-            spark, MANIFEST_CATALOG, MANIFEST_SCHEMA, _updates,
-            update_cols=["state", "table_type", "last_seen_at"],
+        if _audit_rows:
+            au.append_audit_rows(spark, MANIFEST_CATALOG, MANIFEST_SCHEMA, _audit_rows)
+        # Stamp proven drops in the same conditional write as their state;
+        # unproven probes get a marker only. Unprobed rows keep their prior marker.
+        _state_cols = ["state", "table_type", "last_seen_at"]
+        _rc_op.finish([u for u in _updates if u["full_name"] not in _probed_names], _state_cols)
+        _rc_op.finish(
+            [dict(u, reconcile_probed_at=_rc_now) for u in _updates if u["full_name"] in _probed_names],
+            [*_state_cols, "reconcile_probed_at"],
         )
-    # Probe marker (separate UPDATE-only merge): stamp every row we probed so a capped probe
-    # resumes across runs instead of re-probing from scratch.
-    if _probed:
-        mf.merge_manifest_columns(
-            spark, MANIFEST_CATALOG, MANIFEST_SCHEMA,
-            [{"full_name": _fn, "reconcile_probed_at": _rc_now} for _fn in _probed],
-            update_cols=["reconcile_probed_at"],
-        )
+        _rc_op.finish([{"full_name": fn, "reconcile_probed_at": _rc_now}
+                       for fn in _probed_names - _changing], ["reconcile_probed_at"])
 
     _ce = sum(1 for u in _updates if u["state"] == "CONVERTED_EXTERNAL")
     _dr = sum(1 for u in _updates if u["state"] == "DROPPED")

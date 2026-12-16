@@ -3,16 +3,16 @@
 # MAGIC # 06 — Rollback: MANAGED → EXTERNAL (`UNSET MANAGED`)
 # MAGIC
 # MAGIC Rolls converted tables back to EXTERNAL. **Manual trigger only.** Enforces the
-# MAGIC **14-day rollback window** (reads conversion `end_time` from the audit log) and the
-# MAGIC DBR 17.0+/Serverless requirement for `UNSET MANAGED`.
+# MAGIC **14-day rollback window** from the earliest proven cycle boundary and the
+# MAGIC DBR 17.3 LTS+/Serverless requirement for `UNSET MANAGED`.
 # MAGIC
-# MAGIC Never hard-deletes data. `UNSET MANAGED` is idempotent/resumable. Writes made to the
-# MAGIC managed location after conversion are preserved.
+# MAGIC Preview with a blank digest, then review all members before submitting the digest and reason.
+# MAGIC For an interrupted operation, also specify its exact ID on both single-table runs.
 
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## Widgets — `reason` is REQUIRED
+# MAGIC ## Widgets — `reason` is required to execute
 
 # COMMAND ----------
 
@@ -24,7 +24,9 @@ dbutils.widgets.text("operator", "", "Operator (server-injected attribution; bla
 dbutils.widgets.text("full_name", "", "Single table full_name (cat.sch.tbl)")
 dbutils.widgets.text("plan_run_id", "", "Plan generation id (required with wave_id)")
 dbutils.widgets.text("wave_id", "", "Wave id (with plan_run_id; alternative to full_name)")
-dbutils.widgets.text("reason", "", "Rollback reason (REQUIRED)")
+dbutils.widgets.text("reason", "", "Reason for execution")
+dbutils.widgets.text("expected_recovery_digest", "", "Reviewed impact digest (blank = preview only)")
+dbutils.widgets.text("recover_operation_id", "", "Interrupted operation ID (one table only)")
 dbutils.widgets.text("parallelism", "2", "Parallel rollbacks (different tables only)")
 dbutils.widgets.text("owning_workspace", "",
                      "Assert THIS workspace owns the targets' catalogs (federation override; D4.2)")
@@ -43,9 +45,11 @@ dbutils.widgets.dropdown("reconcile_finalize", "true", ["true", "false"],
 
 MANIFEST_CATALOG = dbutils.widgets.get("manifest_catalog").strip()
 MANIFEST_SCHEMA = dbutils.widgets.get("manifest_schema").strip()
-FULL_NAME = dbutils.widgets.get("full_name").strip()
-PLAN_RUN_ID = dbutils.widgets.get("plan_run_id").strip()
-WAVE_ID = dbutils.widgets.get("wave_id").strip()
+FULL_NAME = dbutils.widgets.get("full_name")
+PLAN_RUN_ID = dbutils.widgets.get("plan_run_id")
+WAVE_ID = dbutils.widgets.get("wave_id")
+EXPECTED_RECOVERY_DIGEST = dbutils.widgets.get("expected_recovery_digest").strip()
+RECOVER_OPERATION_ID = dbutils.widgets.get("recover_operation_id")
 REASON = dbutils.widgets.get("reason").strip()
 PARALLELISM = max(1, int(dbutils.widgets.get("parallelism")))
 OWNING_WORKSPACE = dbutils.widgets.get("owning_workspace").strip()
@@ -54,18 +58,13 @@ CURRENT_WORKSPACE_ID_PARAM = dbutils.widgets.get("current_workspace_id").strip()
 RESTORE_PRIOR_STATE = dbutils.widgets.get("restore_prior_state") == "true"
 RECONCILE_FINALIZE = dbutils.widgets.get("reconcile_finalize") == "true"
 
-if not REASON:
+if EXPECTED_RECOVERY_DIGEST and not REASON:
     raise ValueError("`reason` is required for rollback (audit trail). Provide a reason and re-run.")
-if not FULL_NAME and not WAVE_ID:
-    raise ValueError("Provide either `full_name` or `wave_id` (+ plan_run_id) to select rollback targets.")
-if WAVE_ID and not PLAN_RUN_ID:
-    raise ValueError("`wave_id` rollback requires `plan_run_id` — waves are rolled back from the "
-                     "conversion audit context, not the mutable current wave_plan.")
 
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## Bootstrap + runtime gate (DBR 17.0+ / Serverless for UNSET MANAGED)
+# MAGIC ## Bootstrap + runtime gate (DBR 17.3 LTS+ / Serverless for UNSET MANAGED)
 
 # COMMAND ----------
 
@@ -101,24 +100,25 @@ from pyspark.sql import functions as F
 
 from migration import actions as ax
 from migration import audit
+from migration import authority as authz
 from migration import convert as cv
+from migration import cycles
 from migration import eligibility as elig
 from migration import optimization as opt
 from migration import executor as ex
-from migration import external_writes as ew
+from migration import lifecycle as lc
 from migration import manifest as mf
 from migration import reconcile as rc
+from migration import rollback_guard as rg
 from migration import run_ledger as rl
 from migration import scoping as sc
 from migration import streaming as st
-from migration import verifier as vf
 import uc_ext2managed  # noqa: F401,E402  product marker (opt-out: telemetry_enabled=false)
 from migration import telemetry as tm  # noqa: E402
 TM = tm.start("06_rollback", dbutils)  # usage telemetry: closed vocabulary only, never raises
 
 manifest_fqn = mf.manifest_fqn(MANIFEST_CATALOG, MANIFEST_SCHEMA)
 streaming_plan_fqn = st.streaming_plan_fqn(MANIFEST_CATALOG, MANIFEST_SCHEMA)
-audit_fqn = audit.ensure_audit_table(spark, MANIFEST_CATALOG, MANIFEST_SCHEMA)
 
 
 def _now():
@@ -138,63 +138,58 @@ def _detect_runtime():
     import os
     # Databricks sets IS_SERVERLESS=TRUE on serverless compute (cluster-usage tags are absent there).
     is_serverless = os.environ.get("IS_SERVERLESS", "").strip().lower() == "true"
-    for key in ("spark.databricks.clusterUsageTags.clusterName",
-                "spark.databricks.clusterUsageTags.computeType"):
-        try:
-            if "serverless" in (spark.conf.get(key) or "").lower():
-                is_serverless = True
-        except Exception:
-            pass
+    try:
+        if (spark.conf.get("spark.databricks.clusterUsageTags.computeType") or "").lower() == "serverless":
+            is_serverless = True
+    except Exception:
+        pass
     return elig.parse_dbr_version(raw), is_serverless, raw
 
 
 RUNTIME_VERSION, IS_SERVERLESS, RAW_VERSION = _detect_runtime()
+if IS_SERVERLESS and not RUNTIME_VERSION:
+    RAW_VERSION = "serverless"
 _op = (dbutils.widgets.get("operator") or "").strip()
-OPERATOR = _op or spark.sql("SELECT current_user() AS u").collect()[0]["u"]
-# Federation attribution (D4.2): which workspace is running this rollback. Compared against
-# each target's discovered_in_workspace_id (WS1 provenance) by the ownership guard below.
-# Authoritative-first (var.workspace_id) so the CURRENT side is deterministic on serverless.
-WORKSPACE_ID = rl.resolve_workspace_id(spark, explicit=CURRENT_WORKSPACE_ID_PARAM)
-# Record this run's Jobs provenance once so every audit row carries a verifiable run link.
-audit.set_run_context(
-    job_id=dbutils.widgets.get("job_id").strip(),
-    job_run_id=dbutils.widgets.get("job_run_id").strip(),
-)
+RUN_AS = authz.current_identity(spark)
+OPERATOR = _op or RUN_AS
+JOB_ID = dbutils.widgets.get("job_id").strip()
+JOB_RUN_ID = dbutils.widgets.get("job_run_id").strip()
+audit.set_run_context(job_id=JOB_ID, job_run_id=JOB_RUN_ID)
 print(f"runtime raw={RAW_VERSION} parsed={RUNTIME_VERSION} serverless={IS_SERVERLESS} operator={OPERATOR}")
 
 if not elig.runtime_supports_set_managed(RUNTIME_VERSION, IS_SERVERLESS):
     raise RuntimeError(
-        f"Runtime gate FAILED: UNSET MANAGED requires DBR 17.0+ or Serverless. Detected {RAW_VERSION}."
+        f"Runtime gate FAILED: UNSET MANAGED requires DBR 17.3 LTS+ or Serverless. Detected {RAW_VERSION}."
     )
 
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## Select targets (CONVERTED/VALIDATED) + read conversion end_time + 14-day window
+# MAGIC ## Select targets from the exact historical review, never the current plan
 
 # COMMAND ----------
 
-sel = spark.table(manifest_fqn).where(
-    F.col("state").isin(audit.STATE_CONVERTED, audit.STATE_VALIDATED)
-)
-if FULL_NAME:
-    sel = sel.where(F.col("full_name") == FULL_NAME)
-elif WAVE_ID:
-    # Derive members from the SUCCESSFUL conversion audit rows for this exact
-    # (plan_run_id, wave_id) — NOT the current wave_plan, which may have been re-planned
-    # (a re-used ordinal wave_id could otherwise target a different set of tables).
-    wave_names = [r["full_name"] for r in (
-        spark.table(audit_fqn)
-        .where((F.col("action") == audit.ACTION_CONVERT) & (F.col("phase") == audit.PHASE_SUCCESS))
-        .where((F.col("plan_run_id") == PLAN_RUN_ID) & (F.col("wave_id") == WAVE_ID))
-        .select("full_name").distinct().collect()
-    )]
-    if not wave_names:
-        print(f"No successful conversions recorded for plan_run_id={PLAN_RUN_ID} wave_id={WAVE_ID}.")
-    sel = sel.where(F.col("full_name").isin(wave_names)) if wave_names else sel.where(F.lit(False))
+from migration import rollback_impact
 
-targets = sel.collect()
-print(f"Candidate tables for rollback: {len(targets)}")
+_selector = rg.selector(FULL_NAME, PLAN_RUN_ID, WAVE_ID, RECOVER_OPERATION_ID)
+_impact = rollback_impact.read_impact(spark, MANIFEST_CATALOG, MANIFEST_SCHEMA, **_selector, now=_now())
+if not EXPECTED_RECOVERY_DIGEST:
+    print(rg.preview(_impact, _selector))
+    TM.finish(tm.OUTCOME_OK if _impact["complete"] else tm.OUTCOME_REFUSED, mode=tm.MODE_DRY_RUN,
+              counts={"targets": tm.size(_impact["members"])})
+    dbutils.notebook.exit("preview only")
+
+rg.require_review(_impact, _selector, EXPECTED_RECOVERY_DIGEST)
+_rollback_guard = rg.RollbackGuard(
+    spark, MANIFEST_CATALOG, MANIFEST_SCHEMA, ex.workspace_client(),
+    selector=_selector, impact=_impact, now=_now, actor=RUN_AS, operator=OPERATOR,
+    job_id=JOB_ID, run_id=JOB_RUN_ID, workspace_id=CURRENT_WORKSPACE_ID_PARAM)
+WORKSPACE_ID = _rollback_guard.workspace_id
+mf.reconcile_manifest_columns(spark, MANIFEST_CATALOG, MANIFEST_SCHEMA)
+audit_fqn = audit.ensure_audit_table(spark, MANIFEST_CATALOG, MANIFEST_SCHEMA)
+_names = list(_rollback_guard.members)
+targets = spark.table(manifest_fqn).where(F.col("full_name").isin(_names)).collect()
+print(f"Approved targets: {len(_names)} of {len(_impact['members'])} reviewed members")
 
 # Federation ownership guard (D4.2): an UNSET MANAGED from a non-owning workspace is as
 # dangerous as the convert — the owning workspace must run the rollback. discovered_in_workspace_id
@@ -202,11 +197,10 @@ print(f"Candidate tables for rollback: {len(targets)}")
 # assert ownership here. Fail loud BEFORE any mutation; never touch manifest state. Skippable via
 # require_owning_workspace=false.
 if REQUIRE_OWNING_WORKSPACE:
-    # Evidence-based (mirrors 04_convert): fail-close blank provenance only under GENUINE
-    # federation (>1 distinct workspace has written the control plane). A single-workspace
-    # estate owns its unattributed rows; a truly FOREIGN row stays blocked.
+    # RollbackGuard validated the SDK workspace and its configured pin. Like 04,
+    # require both reads before treating blank provenance as single-workspace.
     _federation_seen = rc.has_federation_evidence(
-        rl.distinct_workspace_ids(spark, MANIFEST_CATALOG, MANIFEST_SCHEMA)
+        rl.required_workspace_ids(spark, MANIFEST_CATALOG, MANIFEST_SCHEMA)
     )
     _own_blockers = rc.foreign_ownership_blockers(
         [r.asDict() for r in targets], current_workspace_id=WORKSPACE_ID,
@@ -227,51 +221,19 @@ if REQUIRE_OWNING_WORKSPACE:
             f"ownership here, or require_owning_workspace=false to skip. Affected: {_own_units}"
         )
 
-# Conversion end_time per table (latest SUCCESS convert). For a wave rollback we scope
-# to the SELECTED (plan_run_id, wave_id) so the 14-day window is measured against THAT
-# plan's conversion — not a later re-conversion under a different plan.
-_conv = (
-    spark.table(audit_fqn)
-    .where((F.col("action") == audit.ACTION_CONVERT) & (F.col("phase") == audit.PHASE_SUCCESS))
-)
-if WAVE_ID:
-    _conv = _conv.where((F.col("plan_run_id") == PLAN_RUN_ID) & (F.col("wave_id") == WAVE_ID))
-end_by_table = {}
-for r in _conv.collect():
-    d = r.asDict()
-    cur = end_by_table.get(d["full_name"])
-    if cur is None or (d["end_time"] and cur and d["end_time"] > cur):
-        end_by_table[d["full_name"]] = d["end_time"]
+end_by_table = _rollback_guard.converted_at
 
 # Streaming plan grouped per table.
 plan_by_table = {}
 try:
-    for r in spark.table(streaming_plan_fqn).collect():
+    for r in spark.table(streaming_plan_fqn).where(F.col("full_name").isin(_names)).collect():
         plan_by_table.setdefault(r["full_name"], []).append(r.asDict())
 except Exception as _sp_err:  # noqa: BLE001
     print(f"streaming_plan unavailable: {_sp_err}")
 
-# Partition into eligible-for-rollback vs refused (outside window).
-to_rollback, refused = [], []
-now = _now()
-for r in targets:
-    d = r.asDict()
-    win = cv.rollback_window_status(end_by_table.get(d["full_name"]), now=now)
-    (to_rollback if win["allowed"] else refused).append((d, win))
-
-print(f"Within 14-day window: {len(to_rollback)}   REFUSED (outside window / unknown): {len(refused)}")
-for d, win in refused:
-    print(f"  [REFUSE] {d['full_name']}: {win['reason']}")
-
-# Audit the refusals.
-if refused:
-    audit.append_audit_rows(spark, MANIFEST_CATALOG, MANIFEST_SCHEMA, [
-        audit.build_audit_row(
-            full_name=d["full_name"], action=audit.ACTION_ROLLBACK, phase=audit.PHASE_SKIPPED,
-            from_state=d["state"], to_state=d["state"], operator=OPERATOR, runtime_version=RAW_VERSION,
-            detail=f"REFUSED: {win['reason']} | reason='{REASON}'", created_at=_now(),
-        ) for d, win in refused
-    ])
+# Expired, already rolled back and superseded members stay in the digest, never the claim.
+to_rollback = [(r.asDict(), _rollback_guard.members[r["full_name"]]) for r in targets]
+refused = []
 
 # COMMAND ----------
 
@@ -280,34 +242,110 @@ if refused:
 
 # COMMAND ----------
 
-# Mark ROLLING_BACK + STARTED audit for the eligible set.
-if to_rollback:
-    # An upgraded estate may lack optimize_run_at; the terminal MERGE must not fail after UNSET MANAGED.
-    mf.reconcile_manifest_columns(spark, MANIFEST_CATALOG, MANIFEST_SCHEMA)
-    mf.merge_manifest_columns(
-        spark, MANIFEST_CATALOG, MANIFEST_SCHEMA,
+from threading import Event
+from migration import operation_recovery as recovery_ops
+from migration import rollback_receipts
+
+
+def _rollback_target(d):
+    parts = d["catalog"], d["schema"], d["table_name"]
+    if d["full_name"] != mf.plain_full_name(*parts):
+        raise lc.ClaimConflict(f"Rollback target does not match manifest key: {d['full_name']}")
+    return mf.make_full_name(*parts)
+
+
+# Use the selection that informed the window check. A concurrent cleanup or
+# validation must invalidate this attempt, not become its new starting state.
+_candidates = [d for d, _ in to_rollback]
+_rollback_targets = {d["full_name"]: _rollback_target(d) for d in _candidates}
+_proofs = _rollback_guard.proofs
+_prior_owner = getattr(_rollback_guard, "operation_id", None)
+if not _prior_owner:
+    _receipts = rollback_receipts.Receipts(
+        spark, MANIFEST_CATALOG, MANIFEST_SCHEMA, _rollback_guard.workspace, _candidates, _proofs, now=_now())
+_mode = _rollback_guard.before_claim(_candidates)
+if bool(_prior_owner) != (_mode is not None):
+    raise lc.ClaimConflict("Recovery selector and prepared operation disagree")
+if _mode is None:
+    claim = lc.claim(spark, MANIFEST_CATALOG, MANIFEST_SCHEMA, _candidates + [d for d, _ in refused], stage="rollback",
+                     operator=OPERATOR, workspace=_rollback_guard.workspace)
+else:
+    _interrupted, = _candidates
+    claim = recovery_ops.acquire(
+        spark, MANIFEST_CATALOG, MANIFEST_SCHEMA, row=_interrupted, proof=_proofs[_interrupted["full_name"]],
+        operation_id=_rollback_guard.operation_id, mode=_mode, operator=OPERATOR)
+    _receipts = claim.receipts
+
+
+def _rollback_audit(*, full_name, action=audit.ACTION_ROLLBACK, **kwargs):
+    proof = _proofs[full_name]
+    kwargs.update(opt.cycle_identity(proof), plan_run_id=proof["plan_run_id"], wave_id=proof["wave_id"])
+    return audit.build_audit_row(full_name=full_name, action=action, operator=OPERATOR,
+                                 runtime_version=RAW_VERSION, operation_id=claim.operation_id,
+                                 created_at=_now(), **kwargs)
+
+
+if refused:
+    audit.append_audit_rows(spark, MANIFEST_CATALOG, MANIFEST_SCHEMA, [
+        _rollback_audit(
+            full_name=d["full_name"], phase=audit.PHASE_SKIPPED,
+            from_state=d["state"], to_state=d["state"],
+            detail=f"REFUSED: {win['reason']} | reason='{REASON}'",
+        ) for d, win in refused
+    ])
+    claim.finish([{"full_name": d["full_name"]} for d, _ in refused], [])
+
+# Only a fresh rollback or an explicitly approved MANAGED retry can issue UNSET.
+# Recovery CAS already advanced the manifest, even in the intent-before-advance gap.
+_dispatch = _mode in (None, recovery_ops.RETRY_ROLLBACK)
+if _dispatch:
+    _intents = [
+        _rollback_audit(
+            full_name=d["full_name"], phase=audit.PHASE_STARTED,
+            from_state=d["state"] if _mode is None else audit.STATE_ROLLING_BACK,
+            to_state=audit.STATE_ROLLING_BACK,
+            sql_command=cv.build_unset_command(_rollback_targets[d["full_name"]]),
+            detail=f"reason='{REASON}'", start_time=_now(),
+        ) for d in _candidates
+    ]
+    _receipts.expect(_intents)
+    audit.append_audit_rows(spark, MANIFEST_CATALOG, MANIFEST_SCHEMA, _intents)
+if _mode is None:
+    # Do not advance even one member on a partial or duplicated intent append.
+    _receipts.verify_many(_rollback_targets, claim.operation_id, "dispatch")
+    claim.advance(
         [{"full_name": d["full_name"], "state": audit.STATE_ROLLING_BACK, "updated_at": _now()} for d, _ in to_rollback],
         ["state", "updated_at"],
     )
-    audit.append_audit_rows(spark, MANIFEST_CATALOG, MANIFEST_SCHEMA, [
-        audit.build_audit_row(
-            full_name=d["full_name"], action=audit.ACTION_ROLLBACK, phase=audit.PHASE_STARTED,
-            from_state=d["state"], to_state=audit.STATE_ROLLING_BACK, operator=OPERATOR,
-            runtime_version=RAW_VERSION, sql_command=cv.build_unset_command(
-                mf.make_full_name(d["catalog"], d["schema"], d["table_name"])),
-            detail=f"reason='{REASON}' days_elapsed={win['days_elapsed']}",
-            start_time=_now(), created_at=_now(),
-        ) for d, win in to_rollback
-    ])
+
+
+_gate_refused = Event()
 
 
 def _rollback_one(item):
     d, _win = item
-    bt = mf.make_full_name(d["catalog"], d["schema"], d["table_name"])
+    bt = _rollback_target(d)
+    if not _dispatch or bt != _rollback_targets.get(d["full_name"]):
+        raise lc.ClaimConflict("Rollback target differs from intent")
+    if _gate_refused.is_set():
+        raise lc.ClaimConflict("Rollback gate previously refused; inspect the claim")
+    try:
+        _rollback_guard.before_dispatch(d["full_name"])
+        claim.consume_dispatch(d["full_name"])
+        if _mode is None:  # the recovery claim verifies both workers inside consume_dispatch
+            _receipts.verify(d["full_name"], claim.operation_id, "dispatch")
+            claim.verify_targets([d["full_name"]])
+        _rollback_guard.check_age(d["full_name"])
+    except Exception:
+        _gate_refused.set()  # a later passing read cannot revive queued workers
+        raise
+    if _gate_refused.is_set():
+        raise lc.ClaimConflict("Rollback gate refused during dispatch; inspect the claim")
     start = _now()
     try:
         cv.execute_unset_managed(spark, bt)
         if cv.verify_external(spark, bt):
+            _rollback_guard.external(d["full_name"])
             return {"row": d, "ok": True, "start": start, "end": _now()}
         return {"row": d, "ok": False, "message": "Type != EXTERNAL after UNSET MANAGED",
                 "start": start, "end": _now()}
@@ -316,11 +354,76 @@ def _rollback_one(item):
 
 
 results = []
-if to_rollback:
+dispatch_error = None
+if _dispatch:
     with ThreadPoolExecutor(max_workers=PARALLELISM) as pool:
         futures = [pool.submit(_rollback_one, it) for it in to_rollback]
         for f in as_completed(futures):
-            results.append(f.result())
+            try:
+                results.append(f.result())
+            except Exception as err:  # retain evidence for other workers before refusing
+                dispatch_error = err
+
+# Persist the actual UNSET outcome before any further platform work. Keep the
+# claim through optional restores; an uncertain effect stays owned for inspection.
+final_audit = []
+for res in results:
+    d = res["row"]
+    bt = _rollback_targets[d["full_name"]]
+    final_audit.append(_rollback_audit(
+        full_name=d["full_name"], phase=audit.PHASE_SUCCESS if res["ok"] else audit.PHASE_FAILED,
+        from_state=audit.STATE_ROLLING_BACK,
+        to_state=audit.STATE_ROLLED_BACK if res["ok"] else audit.STATE_ROLLING_BACK,
+        sql_command=cv.build_unset_command(bt),
+        error_class=None if res["ok"] else "ROLLBACK_FAILED", error_message=res.get("message"),
+        detail=f"reason='{REASON}'", start_time=res["start"], end_time=res["end"],
+    ))
+if final_audit:
+    _receipts.expect(final_audit)
+    audit.append_audit_rows(spark, MANIFEST_CATALOG, MANIFEST_SCHEMA, final_audit)
+if dispatch_error:
+    raise dispatch_error
+
+# The recovery claim independently corroborated type and UC identity after CAS.
+# Record only what was observed. Do not create a second command outcome or deadline.
+if not _dispatch:
+    _name = _interrupted["full_name"]
+    _converted = _mode == recovery_ops.RECONCILE_CONVERT
+    _terminal = audit.STATE_CONVERTED if _converted else audit.STATE_ROLLED_BACK
+    claim.verify_targets([_name])
+    _observations = [
+        _rollback_audit(full_name=_name, action=audit.ACTION_RECONCILE, phase=audit.PHASE_SUCCESS,
+                        from_state=audit.STATE_CONVERTING if _converted else audit.STATE_ROLLING_BACK,
+                        to_state=_terminal, end_time=_now(),
+                        detail=f"{_mode}: observed {'MANAGED' if _converted else 'EXTERNAL'}; "
+                               f"prior operation={_rollback_guard.operation_id}; reason='{REASON}'")
+    ]
+    _receipts.expect(_observations)
+    audit.append_audit_rows(spark, MANIFEST_CATALOG, MANIFEST_SCHEMA, _observations)
+    if _converted:
+        claim.finish([dict(full_name=_name, state=_terminal, updated_at=_now())], ["state", "updated_at"])
+        print(f"{_name}: reconciled proven conversion only; no rollback requested by this recovery.")
+
+# Freeze the successful subset here, not from mutable results on a later cell
+# replay. An uncertain sibling still has an owner but cannot authorize a restore.
+_rollback_operation = claim.operation_id
+_ok_rows = [dict(res["row"]) for res in results if res["ok"]]
+if _mode == recovery_ops.FINISH_ROLLBACK:
+    _ok_rows = [dict(_interrupted)]
+for _row in _ok_rows:
+    _row.update(opt.cycle_identity(_proofs[_row["full_name"]]))
+_successful = {d["full_name"]: (d["catalog"], d["schema"]) for d in _ok_rows}
+if _successful:
+    _receipts.verify_many(_successful, claim.operation_id, "terminal")
+_restore_plan, _reverse_plan = {}, {}
+
+
+def _verify_rollback_scope():
+    if (claim.operation_id != _rollback_operation
+            or {d["full_name"]: (d["catalog"], d["schema"]) for d in _ok_rows} != _successful):
+        raise lc.ClaimConflict("Rollback scope differs from successful dispatches")
+    claim.verify_targets(set(_successful))
+
 
 # COMMAND ----------
 
@@ -329,124 +432,118 @@ if to_rollback:
 
 # COMMAND ----------
 
-# For every table that returned to EXTERNAL, re-apply the exact reverse of the freeze bracket
-# from freeze_ledger (RB-M1): resume the paused OPTIMIZE/writer job iff it was UNPAUSED before,
-# re-enable PO iff it was ON, restart stopped streams/pipelines from checkpoint. Reversible
-# metadata only — never a checkpoint, VACUUM, or SET/UNSET MANAGED. Idempotent + verified.
-restored_targets_by_table = {}   # full_name -> set(str target_id restarted+verified)
-restore_audit_rows = []
+from migration import restore_scope as rs
+from migration import workload_recovery as wr
 
-_ok_rows = [res["row"] for res in results if res["ok"]]
+restored_targets_by_table = {}  # only verified stream restarts suppress a checklist item
+restore_results = []
+
+
+def _exact_restore():
+    _verify_rollback_scope()
+    if _restore_plan:
+        raise lc.ClaimConflict("Exact restore already attempted under this rollback claim")
+    control = spark, MANIFEST_CATALOG, MANIFEST_SCHEMA
+    pred = sc.wave_member_predicate(_successful, sorted(set(_successful.values())))
+    rows = rs.obligations(*control, pred, successful=_successful, converted_at=end_by_table)
+    if not rows:
+        return []
+
+    W = ex.workspace_client()
+    workspace_id = W.get_workspace_id()
+    run_id = dbutils.widgets.get("job_run_id").strip()
+    rs.check_identity(workspace_id, dbutils.widgets.get("job_id").strip(), run_id, execute=True)
+    groups = rs.groups(*control, rows, workspace_id, exact=True)
+    planned = {r["ledger_key"]: dict(r) for r in rows}
+    names = set().union(*(rs.rollback_targets(r, _successful) for r in rows))
+
+    def snapshot(group):
+        return rs.table_snapshot(*control, group, members=_successful, successful=_successful,
+                                 owner=_rollback_operation)
+
+    # Check every physical group before the first effect. A failed sibling in a
+    # schema cannot authorize a PO restore just because this worker still owns it.
+    snapshots = {group[0]["resource_key"]: snapshot(group) for group in groups}
+    claim.consume_effect(names, ("restore_intent",))
+    _restore_plan.update(planned)
+
+    def check_selection(group):
+        _verify_rollback_scope()
+        if (any(_restore_plan.get(r["ledger_key"]) != r for r in group)
+                or snapshots.get(group[0]["resource_key"]) != snapshot(group)):
+            raise lc.ClaimConflict("Restore differs from original exact-restore selection")
+
+    def restore_group(group):
+        check_selection(group)
+        verify_pending = None
+
+        def guard(selected):
+            nonlocal verify_pending
+            check_selection(selected)
+            targets = set().union(*(rs.rollback_targets(r, _successful) for r in selected))
+            claim.consume_effect(targets, ("restore", selected[0]["resource_key"]))
+            verify_pending = rs.pending_guard(worker, selected)
+
+        def before_write():
+            if verify_pending is None:
+                raise lc.ClaimConflict("Missing exact-restore intent")
+            check_selection(group)
+            verify_pending()
+
+        def before_complete(selected):
+            check_selection(selected)
+            if verify_pending is not None:
+                verify_pending()
+
+        if group[0]["op_kind"] != ex.OP_DISABLE_PO and getattr(W, "api_client", None) is None:
+            raise lc.ClaimConflict("Cannot guard workload writes without the SDK transport")
+        worker = wr.Workloads(rs.RollbackSpark(spark, before_write), rs.RollbackWorkspace(W, before_write),
+                              MANIFEST_CATALOG, MANIFEST_SCHEMA, workspace_id=workspace_id,
+                              operator=OPERATOR, job_run_id=run_id)
+        return worker.restore(group, policy=ex.POLICY_ROLLBACK_EXACT,
+                              effective_po=lambda _: False, execute=True, before_effect=guard,
+                              before_complete=before_complete)
+
+    # Workloads owns the operation-specific intent, audit, verification, action
+    # progress and conditional ledger publication. H1 still owns each table.
+    outcomes = []
+    for group in groups:
+        outcomes.extend(restore_group(group))
+        _verify_rollback_scope()
+    return outcomes
+
+
 if RESTORE_PRIOR_STATE and _ok_rows:
     try:
-        W = ex.workspace_client()
-        _member_names = [d["full_name"] for d in _ok_rows]
-        _wave_schemas = sorted({(d["catalog"], d["schema"]) for d in _ok_rows})
-        _pred = sc.wave_member_predicate(_member_names, _wave_schemas)
-        ledger_rows = ex.read_restorable_ledger_rows(
-            spark, MANIFEST_CATALOG, MANIFEST_SCHEMA, where_predicate=_pred)
-        print(f"exact-restore: {len(ledger_rows)} ledger row(s) for {len(_ok_rows)} rolled-back table(s).")
+        restore_results = _exact_restore()
+    except lc.ClaimConflict:
+        raise
+    except Exception as exc:
+        _verify_rollback_scope()
+        audit.append_audit_rows(spark, MANIFEST_CATALOG, MANIFEST_SCHEMA, [
+            audit.build_audit_row(
+                full_name=d["full_name"], action=audit.ACTION_UNFREEZE, phase=audit.PHASE_FAILED,
+                conversion_cycle_id=d.get("conversion_cycle_id"), uc_table_id=d.get("uc_table_id"),
+                operator=OPERATOR, operation_id=_rollback_operation, end_time=_now(), created_at=_now(),
+                detail="EXTERNAL observed; exact-restore incomplete. Inspect the original workload claim.",
+                error_message=str(exc)) for d in _ok_rows
+        ])
+        raise RuntimeError("UNSET succeeded but exact-restore is unresolved; inspect freeze_ledger, "
+                           "migration_resource_claims and audit_log before recovery.") from exc
 
-        def _po_enabled_for_schema(catalog, schema):
-            try:
-                rows = spark.sql(f"DESCRIBE SCHEMA EXTENDED {catalog}.{schema}").collect()
-            except Exception:  # noqa: BLE001
-                return None
-            return ex.po_enabled_from_describe([r.asDict() for r in rows])
-
-        def _restore_one(lr):
-            # rollback_exact: always resume a job UNPAUSED before freeze, regardless of PO
-            # (the table is EXTERNAL again and no longer PO-maintained).
-            ro = ex.restore_op_from_ledger(lr, policy=ex.POLICY_ROLLBACK_EXACT)
-            res = {"ledger_row": lr, "restore": ro, "error": None, "verified": False,
-                   "acted": False, "evidence": None, "latest_run_id": None}
-            try:
-                if not ro["should_act"]:
-                    res["verified"] = True
-                    res["evidence"] = ro["reason"]
-                    return res
-                rk = ro["restore_kind"]
-                if rk == ex.RESTORE_RESUME_JOB:
-                    ex.set_job_pause_status(W, lr["target_id"], False)
-                    res["verified"] = vf.resume_verified(
-                        ex.OP_PAUSE_JOB, {"pause_status": ex.read_job_pause_status(W, lr["target_id"])})
-                elif rk == ex.RESTORE_RESUME_WRITER_JOB:
-                    ex.set_writer_job_paused(W, lr["target_id"], False)
-                    res["verified"] = vf.resume_verified(
-                        ex.OP_PAUSE_WRITER_JOB,
-                        {"pause_status": ex.read_writer_job_pause_state(W, lr["target_id"])})
-                elif rk == ex.RESTORE_ENABLE_PO:
-                    ex.enable_po(spark, lr["catalog"], lr["schema"])
-                    res["verified"] = vf.resume_verified(
-                        ex.OP_DISABLE_PO,
-                        {"po_enabled": _po_enabled_for_schema(lr["catalog"], lr["schema"])})
-                elif rk == ex.RESTORE_START_STREAM_JOB:
-                    sched_ok = True
-                    if ro.get("resume_schedule"):
-                        ex.set_job_pause_status(W, lr["target_id"], False)
-                        ps = ex.read_job_pause_status(W, lr["target_id"])
-                        sched_ok = ps is None or str(ps).upper() == ex.PAUSE_UNPAUSED
-                    rid = ex.start_job(W, lr["target_id"])
-                    res["latest_run_id"] = str(rid)
-                    res["verified"] = vf.restart_verified(lr.get("prior_run_id"), rid, None, None) and sched_ok
-                elif rk == ex.RESTORE_START_PIPELINE:
-                    uid = ex.start_pipeline(W, lr["target_id"], full_refresh=False)
-                    res["latest_run_id"] = str(uid)
-                    res["verified"] = True  # a fresh incremental update started
-                res["acted"] = True
-                res["evidence"] = f"{rk} run={res['latest_run_id']}"
-            except Exception as e:  # noqa: BLE001
-                res["error"] = str(e)[:800]
-            return res
-
-        restore_results = []
-        if ledger_rows:
-            with ThreadPoolExecutor(max_workers=PARALLELISM) as pool:
-                rf = [pool.submit(_restore_one, lr) for lr in ledger_rows]
-                for f in as_completed(rf):
-                    restore_results.append(f.result())
-
-        _STREAM_RK = (ex.RESTORE_START_STREAM_JOB, ex.RESTORE_START_PIPELINE)
-        for res in restore_results:
-            lr, ro = res["ledger_row"], res["restore"]
-            fn = lr.get("full_name") or f"{lr.get('catalog')}.{lr.get('schema')}"
-            if res["verified"] and ro["restore_kind"] in _STREAM_RK and lr.get("full_name"):
-                restored_targets_by_table.setdefault(lr["full_name"], set()).add(str(lr.get("target_id")))
-            phase = (audit.PHASE_FAILED if res["error"]
-                     else audit.PHASE_SUCCESS if res["acted"]
-                     else audit.PHASE_SKIPPED)
-            restore_audit_rows.append(audit.build_audit_row(
-                full_name=fn, action=audit.ACTION_ROLLBACK, phase=phase, operator=OPERATOR,
-                runtime_version=RAW_VERSION,
-                error_message=res["error"],
-                detail=(f"exact-restore {ro['restore_kind']} acted={res['acted']} "
-                        f"verified={res['verified']} :: {res.get('evidence') or ro['reason']}"),
-                created_at=_now(), plan_run_id=lr.get("plan_run_id"), wave_id=lr.get("wave_id")))
-
-        if restore_audit_rows:
-            audit.append_audit_rows(spark, MANIFEST_CATALOG, MANIFEST_SCHEMA, restore_audit_rows)
-
-        # RB-M4: a verified restore returns the table to EXTERNAL. Stamp the ledger ROLLED_BACK
-        # (drops it from migration_runbook / the freeze work-queue; a later 05b skips it) and
-        # OBSOLETE the paired freeze/unfreeze actions (no-op on DONE common-path rows; clears the
-        # stale OPEN action in the rare rollback-before-unfreeze case).
-        _rb_ledger_keys, _rb_action_keys = ex.rollback_ledger_closeout(restore_results)
-        if _rb_ledger_keys:
-            ex.mark_rolled_back(spark, MANIFEST_CATALOG, MANIFEST_SCHEMA, _rb_ledger_keys,
-                                rolled_back_at=_now(), evidence=f"rolled back by {OPERATOR}")
-        if _rb_action_keys:
-            ax.mark_obsolete(spark, MANIFEST_CATALOG, MANIFEST_SCHEMA, _rb_action_keys,
-                             updated_at=_now())
-        print(f"exact-restore: stamped {len(_rb_ledger_keys)} ledger row(s) ROLLED_BACK and "
-              f"obsoleted {len(_rb_action_keys)} paired freeze/unfreeze action(s).")
-
-        _rfail = sum(1 for r in restore_results if r["error"])
-        print(f"exact-restore: acted+verified where possible; {_rfail} restore op(s) errored "
-              "(rollback itself already succeeded; see audit_log).")
-    except Exception as _restore_infra_err:  # noqa: BLE001
-        print("exact-restore pass skipped due to infra error: "
-              f"{str(_restore_infra_err)[:300]} — rollback already succeeded; "
-              "terminal bookkeeping continues.")
+    for res in restore_results:
+        lr = res["ledger_row"]
+        if not res["verified"]:
+            print(f"[INSPECT] {lr['ledger_key']} ({lr['status']}): {res['error']}")
+        elif lr["op_kind"] in (ex.OP_STOP_STREAM_JOB, ex.OP_STOP_PIPELINE):
+            restored_targets_by_table.setdefault(lr["full_name"], set()).add(lr["resource_key"])
+    _unresolved = [r for r in restore_results if not r["verified"]]
+    print(f"exact-restore: verified={len(restore_results) - len(_unresolved)} pending={len(_unresolved)}")
+    if _unresolved:
+        TM.finish(tm.OUTCOME_FAILED, mode=tm.MODE_EXECUTE,
+                  counts={"ops": tm.size(restore_results), "pending": tm.size(_unresolved)})
+        raise RuntimeError("UNSET succeeded but workload verification is pending. Inspect the original Jobs "
+                           "run, freeze_ledger and audit_log before recovery; do not repeat UNSET.")
 
 # COMMAND ----------
 
@@ -455,128 +552,133 @@ if RESTORE_PRIOR_STATE and _ok_rows:
 
 # COMMAND ----------
 
-# For every table that returned to EXTERNAL, reverse the ONE-WAY finalize deltas 08c applied
-# (ENABLE PREDICTIVE OPTIMIZATION / CLUSTER BY AUTO) back toward the captured pre-migration state,
-# fail-closed: reverse ONLY where the audit log proves 08c applied+verified the delta AND the live
-# state still shows it on AND (auto-liquid) the manifest pre-migration layout was clean. Metadata-
-# only (DISABLE PREDICTIVE OPTIMIZATION / CLUSTER BY NONE) — never rewrites/deletes data, never
-# SET/UNSET MANAGED. Q5's retired OPTIMIZE job is resumed by the RB-M1 pass above; here we OBSOLETE
-# the now-reversed finalize actions so the runbook stays consistent. Errors are audited, never fatal.
-_ok_rows = [res["row"] for res in results if res["ok"]]
+# The successful UNSET subset remains owned through the last verified reversal.
+# Neither a previous cycle nor a successful ALTER without a readback is authority.
 if RECONCILE_FINALIZE and _ok_rows:
+    _verify_rollback_scope()
+    claim.consume_effect(set(_successful), ("reverse_intent",))
+    _rc_control = (spark, MANIFEST_CATALOG, MANIFEST_SCHEMA)
+    _rc_targets = {d["full_name"]: d for d in _ok_rows}
+
+    def _reversal_proofs(names):
+        proofs = cycles.read_cycles(*_rc_control, names)
+        for fn in names:
+            identity = opt.cycle_identity(proofs.get(fn))
+            target = _rc_targets[fn]
+            if (identity["conversion_cycle_id"] != target.get("conversion_cycle_id")
+                    or target.get("uc_table_id", identity["uc_table_id"]) != identity["uc_table_id"]):
+                raise opt.FinalizeInspection(f"{fn}: rollback cycle or table changed")
+        return proofs
+
     try:
-        _fn_list = [d["full_name"] for d in _ok_rows]
-        _by_fn = {d["full_name"]: d for d in _ok_rows}
-        # Evidence: 08c finalize audit rows for these tables (durable proof of what 08c applied).
-        # SUCCESS rows prove a change; for auto-liquid, FAILED rows also count when a failed pair
-        # left keys behind, and `from_state` is the layout 08c saw before acting (M1).
+        _rc_proofs = _reversal_proofs(list(_rc_targets))
         _audit_ev = [r.asDict() for r in (
             spark.table(audit_fqn)
             .where(F.col("action").isin(
-                audit.ACTION_ENABLE_PREDICTIVE_OPTIMIZATION, audit.ACTION_ENABLE_AUTO_LIQUID))
-            .where(F.col("phase").isin(audit.PHASE_SUCCESS, audit.PHASE_FAILED))
-            .where(F.col("full_name").isin(_fn_list))
-            .select("full_name", "action", "phase", "from_state", "to_state", "created_at").collect())]
-        _po_final = opt.finalized_full_names(
-            [r for r in _audit_ev if r["phase"] == audit.PHASE_SUCCESS],
-            action=audit.ACTION_ENABLE_PREDICTIVE_OPTIMIZATION)
-        # Only this convert cycle: rows before the table's latest successful convert are stale.
-        _convert_at = {r["full_name"]: r["at"] for r in (
-            spark.table(audit_fqn)
-            .where(F.col("action") == audit.ACTION_CONVERT)
-            .where(F.col("phase") == audit.PHASE_SUCCESS)
-            .where(F.col("full_name").isin(_fn_list))
-            .groupBy("full_name").agg(F.max("created_at").alias("at")).collect())}
-        _al_facts = opt.auto_liquid_rollback_facts(_audit_ev, since=_convert_at)
-        # Manifest pre-migration layout for the auto-liquid guard.
-        _layout = {r["full_name"]: r.asDict() for r in (
-            spark.table(manifest_fqn)
-            .where(F.col("full_name").isin(_fn_list))
-            .select("full_name", "partition_columns", "clustering_columns", "cluster_by_auto")
-            .collect())}
+                audit.ACTION_ENABLE_PREDICTIVE_OPTIMIZATION, audit.ACTION_ENABLE_AUTO_LIQUID, audit.ACTION_ROLLBACK))
+            .where(F.col("full_name").isin(list(_rc_targets)))
+            .select("full_name", "action", "phase", "operation_id", "conversion_cycle_id", "uc_table_id",
+                    "from_state", "to_state", "sql_command", "error_class", "error_message").collect())]
+        _rc_facts = opt.finalize_facts(_audit_ev, _rc_proofs)
+        _rc_workspace = ex.workspace_client() if _rc_facts else None
         _rc_scope = []
-        for fn in _fn_list:
-            d = _by_fn[fn]
-            md = _layout.get(fn, {})
-            _f = _al_facts.get(fn) or {}
-            _live = ex.read_layout_for_table(spark, fn) if _f else None
-            _rc_scope.append({
-                "full_name": fn, "catalog": d.get("catalog"), "schema": d.get("schema"),
-                "plan_run_id": None, "wave_id": None,
-                "finalized_po": fn in _po_final,
-                "po_live": ex.read_po_enabled_for_table(spark, fn) if fn in _po_final else None,
-                "finalized_auto_liquid": bool(_f.get("finalized")),
-                "residue_auto_liquid": bool(_f.get("residue")),
-                "recorded_pre_layout": _f.get("recorded_pre"),
-                "cluster_by_auto_live": (_live or {}).get("cluster_by_auto"),
-                "clustering_columns_live": (_live or {}).get("clustering_columns"),
-                "partition_columns": md.get("partition_columns"),
-                "clustering_columns": md.get("clustering_columns"),
-                "cluster_by_auto": md.get("cluster_by_auto"),
-            })
+        for fn, facts in _rc_facts.items():
+            cycles.require_live(_rc_workspace, fn, _rc_proofs[fn], "EXTERNAL")
+            row = dict(facts, full_name=fn, catalog=_successful[fn][0], schema=_successful[fn][1])
+            if opt.REVERSE_PO in facts:
+                row["po_live"] = opt.read_table_po(_rc_workspace, fn, _rc_proofs[fn])
+            if opt.REVERSE_AUTO_LIQUID in facts:
+                row["layout_live"] = ex.read_layout_for_table(spark, fn)
+            _rc_scope.append(row)
         po_ops, po_manual, _ = opt.plan_reverse_po(_rc_scope, reconcile=True)
         al_ops, al_manual, _ = opt.plan_reverse_auto_liquid(_rc_scope, reconcile=True)
-        print(f"finalize-reconcile: {len(po_ops)} PO-disable + {len(al_ops)} clustering restore "
-              f"(CLUSTER BY NONE / prior keys) executable; {len(po_manual) + len(al_manual)} manual/surfaced.")
-        for _m in [*po_manual, *al_manual]:
-            print(f"[FINALIZE/MANUAL:{_m['reason']}] {_m['full_name']} :: {_m['statement']}")
+        if po_manual or al_manual:
+            raise opt.FinalizeInspection("; ".join(
+                f"{m['full_name']} {m['kind']}: {m['reason']}" for m in [*po_manual, *al_manual]))
+    except lc.ClaimConflict:
+        raise
+    except Exception as exc:
+        _verify_rollback_scope()
+        audit.append_audit_rows(*_rc_control, [
+            _rollback_audit(full_name=fn, phase=audit.PHASE_SKIPPED, end_time=_now(),
+                            conversion_cycle_id=d.get("conversion_cycle_id"), uc_table_id=d.get("uc_table_id"),
+                            error_class=opt.INSPECTION_REQUIRED, error_message=str(exc),
+                            detail="finalize-reconcile: inspect 08c history and live state before recovery")
+            for fn, d in _rc_targets.items()])
+        raise opt.FinalizeInspection(f"UNSET succeeded; inspect finalize evidence: {exc}") from exc
 
-        def _reverse_apply(op):
-            res = {"op": op, "acted": False, "verified": False, "error": None, "evidence": None}
-            try:
-                spark.sql(op["statement"])
-                if op["kind"] == opt.REVERSE_PO:
-                    live = ex.read_po_enabled_for_table(spark, op["full_name"])
-                    res["verified"] = opt.po_reversal_verified(live)
-                    res["evidence"] = f"predictive_optimization_enabled={live!r}"
-                else:
-                    _post = ex.read_layout_for_table(spark, op["full_name"])
-                    res["verified"] = opt.auto_liquid_reversal_verified_layout(op, _post)
-                    res["evidence"] = (f"cluster_by_auto={_post.get('cluster_by_auto')!r} "
-                                       f"clustering_columns={_post.get('clustering_columns')!r}")
-                res["acted"] = True
-            except Exception as e:  # noqa: BLE001
-                res["error"] = str(e)[:800]
-            return res
+    # Undo clustering before PO, its dependency. Validate every target and statement
+    # against the source evidence before recording any intent or consuming a permit.
+    reverse_ops = [*al_ops, *po_ops]
+    _planned_reversals = {}
+    for op in reverse_ops:
+        fn, kind = op["full_name"], op["kind"]
+        fact = _rc_facts.get(fn, {}).get(kind)
+        if (_successful.get(fn) != (op["catalog"], op["schema"]) or not fact or (kind, fn) in _planned_reversals
+                or op["statement"] != opt.reversal_statement(fn, kind, fact["before"])
+                or (kind == opt.REVERSE_AUTO_LIQUID and tuple(fact["before"]["clustering_columns"]) != op["expected_keys"])):
+            raise lc.ClaimConflict("Reversal does not match a successful rollback")
+        _planned_reversals[kind, fn] = dict(op)
 
-        rc_results = [_reverse_apply(op) for op in [*po_ops, *al_ops]]
-        rc_audit_rows = []
-        obsolete_keys = []
-        for res in rc_results:
-            op = res["op"]
-            phase = (audit.PHASE_FAILED if res["error"]
-                     else audit.PHASE_SUCCESS if res["acted"]
-                     else audit.PHASE_SKIPPED)
-            rc_audit_rows.append(audit.build_audit_row(
-                full_name=op["full_name"], action=audit.ACTION_ROLLBACK, phase=phase,
-                operator=OPERATOR, runtime_version=RAW_VERSION, sql_command=op["statement"],
-                error_message=res["error"],
-                detail=(f"finalize-reconcile {op['kind']} ({op['reason']}) acted={res['acted']} "
-                        f"verified={res['verified']} :: {res.get('evidence') or ''}"),
-                created_at=_now()))
-            # Verified reversal -> the finalize recommendation no longer applies (EXTERNAL table).
-            if res["verified"]:
-                if op["kind"] == opt.REVERSE_PO:
-                    obsolete_keys.append(ax.build_enable_po_action(
-                        full_name=op["full_name"], catalog=op["catalog"], schema=op["schema"],
-                        table_name=None)["action_key"])
-                else:
-                    obsolete_keys.append(ax.build_enable_auto_liquid_action(
-                        full_name=op["full_name"], catalog=op["catalog"], schema=op["schema"],
-                        table_name=None)["action_key"])
+    def _reverse_apply(op):
+        kind, fn = op["kind"], op["full_name"]
+        key = (kind, fn)
+        if claim.operation_id != _rollback_operation or _reverse_plan.get(key) != op:
+            raise lc.ClaimConflict("Reversal differs from audited intent")
+        op = _reverse_plan[key]
+        proof, fact = _rc_proofs[fn], _rc_facts[fn][kind]
+        claim.consume_effect([fn], ("reverse", *key))
+        # Per-op intent: after an interruption untouched siblings must remain
+        # distinguishable from statements that may already have dispatched.
+        audit.append_audit_rows(*_rc_control, [_rollback_audit(
+            full_name=fn, **opt.cycle_identity(proof), phase=audit.PHASE_STARTED, start_time=_now(),
+            sql_command=op["statement"], detail=f"finalize-reconcile {kind} reason='{REASON}'")])
+        try:
+            if _reversal_proofs([fn])[fn] != proof:
+                raise opt.FinalizeInspection("Conversion proof changed after reversal intent")
+            cycles.require_live(_rc_workspace, fn, proof, "EXTERNAL")
+            if kind == opt.REVERSE_PO:
+                current = {"po_live": opt.read_table_po(_rc_workspace, fn, proof), kind: fact}
+                decision = opt.reverse_po_decision(current)
+            else:
+                current = {"layout_live": ex.read_layout_for_table(spark, fn), kind: fact}
+                decision = opt.reverse_auto_liquid_decision(current)
+            if decision != (opt.REVERT, op["reason"]):
+                raise opt.FinalizeInspection(f"Live state changed after reversal intent: {decision[1]}")
+            claim.verify_targets([fn])
+            spark.sql(op["statement"])
+            if kind == opt.REVERSE_PO:
+                post = opt.read_table_po(_rc_workspace, fn, proof)
+                verified = post == fact["before"] and opt.po_reversal_verified(post["po_enabled"])
+            else:
+                post = ex.read_layout_for_table(spark, fn)
+                verified = opt.auto_liquid_reversal_verified_layout(op, post)
+            cycles.require_live(_rc_workspace, fn, proof, "EXTERNAL")
+            if not verified:
+                raise opt.FinalizeInspection(f"Unverified reversal readback: {post!r}")
+        except lc.ClaimConflict:
+            raise
+        except Exception as exc:
+            claim.verify_targets([fn])
+            audit.append_audit_rows(*_rc_control, [_rollback_audit(
+                full_name=fn, **opt.cycle_identity(proof), phase=audit.PHASE_FAILED, end_time=_now(),
+                sql_command=op["statement"], error_class=opt.INSPECTION_REQUIRED, error_message=str(exc),
+                detail=f"finalize-reconcile {kind} verified=False; inspect before recovery")])
+            raise opt.FinalizeInspection(f"UNSET succeeded; inspect {fn} {kind}: {exc}") from exc
+        claim.verify_targets([fn])
+        audit.append_audit_rows(*_rc_control, [_rollback_audit(
+            full_name=fn, **opt.cycle_identity(proof), phase=audit.PHASE_SUCCESS, end_time=_now(),
+            sql_command=op["statement"], detail=f"finalize-reconcile {kind} verified=True :: {post!r}")])
+        build = ax.build_enable_po_action if kind == opt.REVERSE_PO else ax.build_enable_auto_liquid_action
+        return build(full_name=fn, catalog=op["catalog"], schema=op["schema"], table_name=None)["action_key"]
 
-        if rc_audit_rows:
-            audit.append_audit_rows(spark, MANIFEST_CATALOG, MANIFEST_SCHEMA, rc_audit_rows)
-        if obsolete_keys:
-            ax.mark_obsolete(spark, MANIFEST_CATALOG, MANIFEST_SCHEMA, obsolete_keys, updated_at=_now())
-        _rcfail = sum(1 for r in rc_results if r["error"])
-        print(f"finalize-reconcile: acted+verified where possible; {_rcfail} op(s) errored "
-              f"(rollback already succeeded; see audit_log); obsoleted "
-              f"{len(obsolete_keys)} finalize action(s).")
-    except Exception as _reconcile_err:  # noqa: BLE001
-        print("finalize-reconcile pass skipped due to infra error: "
-              f"{str(_reconcile_err)[:300]} — rollback already succeeded; "
-              "terminal bookkeeping continues.")
+    if reverse_ops:
+        _verify_rollback_scope()
+        _reverse_plan = _planned_reversals
+        obsolete_keys = [_reverse_apply(op) for op in reverse_ops]
+        claim.consume_effect({op["full_name"] for op in reverse_ops}, ("reverse_actions",))
+        ax.mark_obsolete(*_rc_control, obsolete_keys, updated_at=_now())
+    print(f"finalize-reconcile: verified {len(reverse_ops)} reversal(s).")
 
 # COMMAND ----------
 
@@ -585,53 +687,30 @@ if RECONCILE_FINALIZE and _ok_rows:
 
 # COMMAND ----------
 
-ok_states, fail_states, final_audit, checklists = [], [], [], {}
+if _ok_rows:
+    _verify_rollback_scope()
+    for _name in _successful:
+        _rollback_guard.external(_name)
+    if _mode is None:  # recovery rechecks in finish, after the drain and live-type checks
+        _receipts.verify_many(_successful, claim.operation_id, "terminal")
+    claim.finish([
+        {"full_name": d["full_name"], "state": audit.STATE_ROLLED_BACK,
+         "optimize_run_at": None, "optimize_po_declined": None, "updated_at": _now()}
+        for d in _ok_rows
+    ], ["state", "optimize_run_at", "optimize_po_declined", "updated_at"])
 
-for res in results:
-    d = res["row"]
+rolled = len(_ok_rows)
+failed = sum(not res["ok"] for res in results)
+print(f"ROLLED_BACK: {rolled}   FAILED (inspection required): {failed}   REFUSED: {len(refused)}")
+
+for d in _ok_rows:
     full_name = d["full_name"]
-    bt = mf.make_full_name(d["catalog"], d["schema"], d["table_name"])
-    if res["ok"]:
-        ok_states.append({"full_name": full_name, "state": audit.STATE_ROLLED_BACK, "optimize_run_at": None, "optimize_po_declined": None, "updated_at": _now()})
-        final_audit.append(audit.build_audit_row(
-            full_name=full_name, action=audit.ACTION_ROLLBACK, phase=audit.PHASE_SUCCESS,
-            from_state=audit.STATE_ROLLING_BACK, to_state=audit.STATE_ROLLED_BACK, operator=OPERATOR,
-            runtime_version=RAW_VERSION, sql_command=cv.build_unset_command(bt),
-            detail=f"reason='{REASON}'", start_time=res["start"], end_time=res["end"], created_at=_now(),
-        ))
-        checklists[full_name] = cv.post_rollback_checklist(
-            full_name=full_name,
-            is_delta_shared=bool(d.get("is_delta_shared")),
-            streaming_rows=plan_by_table.get(full_name, []),
-            restored_stream_targets=restored_targets_by_table.get(full_name, set()),
-        )
-    else:
-        fail_states.append({
-            "full_name": full_name, "state": elig.BLOCKED,
-            "blockers": ew.merge_notes(d.get("blockers"), ["rollback_failed"]), "updated_at": _now(),
-        })
-        final_audit.append(audit.build_audit_row(
-            full_name=full_name, action=audit.ACTION_ROLLBACK, phase=audit.PHASE_FAILED,
-            from_state=audit.STATE_ROLLING_BACK, to_state=elig.BLOCKED, operator=OPERATOR,
-            runtime_version=RAW_VERSION, sql_command=cv.build_unset_command(bt),
-            error_class="ROLLBACK_FAILED", error_message=res["message"],
-            detail=f"reason='{REASON}'", start_time=res["start"], end_time=res["end"], created_at=_now(),
-        ))
-
-# Terminal audit rows are written before the terminal manifest state, so a rolled-back table
-# always has its SUCCESS row even if the manifest MERGE fails.
-audit.append_audit_rows(spark, MANIFEST_CATALOG, MANIFEST_SCHEMA, final_audit)
-if ok_states:
-    mf.merge_manifest_columns(spark, MANIFEST_CATALOG, MANIFEST_SCHEMA, ok_states, ["state", "optimize_run_at", "optimize_po_declined", "updated_at"])
-if fail_states:
-    mf.merge_manifest_columns(spark, MANIFEST_CATALOG, MANIFEST_SCHEMA, fail_states,
-                              ["state", "blockers", "updated_at"])
-
-rolled = sum(1 for r in results if r["ok"])
-failed = len(results) - rolled
-print(f"ROLLED_BACK: {rolled}   FAILED->BLOCKED: {failed}   REFUSED: {len(refused)}")
-
-for full_name, items in checklists.items():
+    items = cv.post_rollback_checklist(
+        full_name=full_name,
+        is_delta_shared=bool(d.get("is_delta_shared")),
+        streaming_rows=plan_by_table.get(full_name, []),
+        restored_stream_targets=restored_targets_by_table.get(full_name, set()),
+    )
     print(f"\n=== {full_name} (post-rollback) ===")
     for it in items:
         print(" - " + it)
@@ -645,7 +724,7 @@ for full_name, items in checklists.items():
 
 display(
     spark.table(audit_fqn)
-    .where(F.col("action") == audit.ACTION_ROLLBACK)
+    .where(F.col("operation_id") == claim.operation_id)
     .orderBy(F.desc("created_at"))
     .limit(200)
 )
@@ -662,7 +741,7 @@ display(
 # green. (A wave selection resolving to zero can be a legitimate idempotent no-op.)
 TM.finish(  # usage telemetry (opt-out: telemetry_enabled=false) — before the fail-loud raises
     (tm.OUTCOME_FAILED if failed else tm.OUTCOME_REFUSED if (FULL_NAME and not targets)
-     else tm.OUTCOME_OK if rolled else tm.OUTCOME_NOOP),
+     else tm.OUTCOME_OK if rolled or _mode == recovery_ops.RECONCILE_CONVERT else tm.OUTCOME_NOOP),
     mode=tm.MODE_EXECUTE,
     selector="table" if FULL_NAME else ("wave" if WAVE_ID else "none"),
     counts={"targets": tm.size(targets), "rolled_back": rolled, "failed": failed,
@@ -676,6 +755,6 @@ if FULL_NAME and not targets:
     )
 if failed:
     raise RuntimeError(
-        f"{failed} table(s) FAILED UNSET MANAGED (now BLOCKED, see audit_log). "
-        f"Rolled back {rolled}. Investigate before retrying."
+        f"{failed} table(s) FAILED UNSET MANAGED (still ROLLING_BACK). Rolled back {rolled}. "
+        f"Inspect live state and audit_log for operation {claim.operation_id} before recovery."
     )

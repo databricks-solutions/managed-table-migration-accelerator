@@ -8,9 +8,12 @@ without a cluster.
 from __future__ import annotations
 
 import time
+import uuid
 from typing import Optional
 
 from . import concurrency as _cc
+from . import path_access as pa
+from . import producer_evidence as pe
 
 # --------------------------------------------------------------------------- #
 # Column definition — single source of truth for DDL + DataFrame schema.
@@ -166,6 +169,13 @@ MANIFEST_COLUMNS: tuple[tuple[str, str], ...] = (
     ("state", "STRING"),
     ("assessed_at", "TIMESTAMP"),
     ("updated_at", "TIMESTAMP"),
+    ("state_revision", "BIGINT"),
+    ("operation_id", "STRING"),
+    ("last_operation_id", "STRING"),
+    ("conversion_cycle_id", "STRING"),
+    ("dry_run_operation_id", "STRING"),
+    ("validation_operation_id", "STRING"),
+    *((column, "STRING") for column in pe.COLUMNS),
 )
 
 MANIFEST_COLUMN_NAMES: tuple[str, ...] = tuple(c for c, _ in MANIFEST_COLUMNS)
@@ -183,6 +193,13 @@ INSERT_ONLY_COLUMNS: tuple[str, ...] = ("first_seen_at",)
 # (external-writer/compat in Prompt 2, streaming in Prompt 3, lineage in Prompt 10).
 # The discovery MERGE preserves these on UPDATE so re-running never clobbers them.
 _DEFERRED_DEFAULTS = {
+    "state_revision": 0,
+    "operation_id": None,
+    "last_operation_id": None,
+    "conversion_cycle_id": None,
+    "dry_run_operation_id": None,
+    "validation_operation_id": None,
+    **dict.fromkeys(pe.COLUMNS),
     # Default new rows to real provenance; the profiler preserves this on UPDATE, so a
     # later synthetic-size PATCH (e2e) that stamps "SYNTHETIC" survives a re-profile.
     "size_source": "DESCRIBE_DETAIL",
@@ -463,24 +480,32 @@ def merge_manifest_columns(
     """
     if not rows or not update_cols:
         return 0
+    if set(update_cols) & {"state", "state_revision", "operation_id", "last_operation_id", "blockers", "eligibility",
+                           "validation_failed", "dry_run_operation_id", "validation_operation_id",
+                           "optimize_run_at", "optimize_po_declined", *pe.COLUMNS}:
+        raise ValueError("Use a lifecycle claim to publish a guarded manifest update")
     fqn = manifest_fqn(manifest_catalog, manifest_schema)
     cols = ["full_name", *[c for c in update_cols if c != "full_name"]]
     struct = _subset_struct_type(cols)
     df = spark.createDataFrame([{c: r.get(c) for c in cols} for r in rows], schema=struct)
-    view = "_manifest_col_src"
+    view = f"_manifest_col_src_{uuid.uuid4().hex}"
     df.createOrReplaceTempView(view)
     set_clause = ",\n    ".join(f"t.{c} = s.{c}" for c in cols if c != "full_name")
     merge_sql = (
         f"MERGE INTO {fqn} AS t\n"
         f"USING {view} AS s\n"
         f"ON t.full_name = s.full_name\n"
-        f"WHEN MATCHED THEN UPDATE SET\n    {set_clause}\n"
+        f"WHEN MATCHED AND t.operation_id IS NULL THEN UPDATE SET\n    {set_clause}\n"
     )
     def _do():
         spark.sql(merge_sql)
         return len(rows)
 
-    return _cc.run_with_conflict_retry(_do, max_attempts=max_attempts, sleep=sleep)
+    try:
+        return _cc.run_with_conflict_retry(_do, max_attempts=max_attempts, sleep=sleep)
+    finally:
+        if hasattr(spark, "catalog"):
+            spark.catalog.dropTempView(view)
 
 
 def _subset_struct_type(cols: list[str]):
@@ -492,7 +517,7 @@ def _subset_struct_type(cols: list[str]):
 
 
 def manifest_update_columns() -> list[str]:
-    """Columns overwritten on a discovery MERGE UPDATE (pure; testable without Spark).
+    """Discovery columns refreshed under the profiler's lifecycle claim.
 
     Everything except the MERGE key (``full_name``), deferred/later-owned columns
     (``_DEFERRED_DEFAULTS``), the lifecycle ``state``, and write-once provenance
@@ -505,35 +530,82 @@ def manifest_update_columns() -> list[str]:
     return [c for c in MANIFEST_COLUMN_NAMES if c not in preserve and c != "full_name"]
 
 
-def merge_manifest_rows(spark, manifest_catalog: str, manifest_schema: str, rows: list[dict]) -> int:
-    """Idempotently MERGE rows into the manifest on ``full_name``.
+# The discovery SELECT and the decision must use the same pre-scan evidence.
+# These are inputs only; the notebook projects writes by source availability.
+PROFILE_ACCESS_INPUTS = (
+    "has_external_non_databricks_writer", "has_path_based_access", "needs_compatibility_mode",
+    "access_notes", "path_access_clean_at", "path_access_last_seen_at",
+    "path_redirect_verdict", "path_redirect_consumers", *pa.OPTIN_MANIFEST_COLUMNS,
+)
 
-    Discovery-owned columns are always overwritten; columns owned by later jobs
-    are left untouched on update so re-running the profiler never clobbers
-    downstream enrichment.
+
+def profile_assessment(
+    discovery: dict, prior: Optional[dict], *, lineage_available: bool, native_path_available: bool,
+) -> Optional[dict]:
+    """Compose discovery with the original decision inputs, never a later manifest read.
+
+    Access reconciliation runs on this result before publication. Losing lineage must
+    not momentarily lift a hold or erase a different stage's reason for refusal.
+    """
+    from . import eligibility as elig, external_writes as ew, locations
+
+    if prior is None:
+        return dict(discovery)
+    if prior["operation_id"] is not None or not elig.dry_run_may_restate(prior["state"]):
+        return None
+    row = dict(discovery)
+    owned = {elig.BLOCKER_CORRUPTED, elig.BLOCKER_CANNOT_READ, "non_delta_format"}
+    active = [s.strip() for s in (row["blockers"] or "").split(",")]
+    # A legacy discovery-only write may have reset the blockers without clearing
+    # the evidence. Reassert positives only for sources we could not refresh.
+    if not lineage_available:
+        if prior["has_external_non_databricks_writer"]:
+            active.append(ew.BLOCKER_EXTERNAL_WRITER)
+        if prior["has_path_based_access"]:
+            active.append(ew.BLOCKER_PATH_ACCESS)
+        # With either read available the access pass evaluates the combined view.
+        if not native_path_available and pa.native_hold(prior):
+            active.append(ew.BLOCKER_PATH_REDIRECT_HOLD)
+    row["blockers"] = locations.replace_owned_blockers(prior["blockers"], owned, active)
+    if not lineage_available and row["eligibility"] == elig.ELIGIBLE:
+        access_holds = {ew.BLOCKER_EXTERNAL_WRITER, ew.BLOCKER_PATH_ACCESS, ew.BLOCKER_PATH_REDIRECT_HOLD}
+        retained = {s.strip() for s in (row["blockers"] or "").split(",")}
+        if prior["eligibility"] == elig.NEEDS_REVIEW or retained & access_holds:
+            row["eligibility"] = elig.NEEDS_REVIEW
+    for key in PROFILE_ACCESS_INPUTS:
+        row[key] = prior[key]
+    return row
+
+
+def merge_manifest_rows(spark, manifest_catalog: str, manifest_schema: str, rows: list[dict]) -> int:
+    """Insert previously unseen keys only. A racing insert must never become an update.
+
+    Existing rows are refreshed separately by the profiler with the state/revision
+    from before discovery, including access evidence in the same conditional write.
     """
     if not rows:
         return 0
+    names = {r["full_name"] for r in rows}
+    if len(names) != len(rows) or any(not n or not n.strip() for n in names):
+        raise ValueError("Missing or duplicate discovery key")
 
     fqn = manifest_fqn(manifest_catalog, manifest_schema)
     df = spark.createDataFrame(rows, schema=manifest_struct_type())
-    src_view = "_manifest_src"
+    src_view = f"_manifest_src_{uuid.uuid4().hex}"
     df.createOrReplaceTempView(src_view)
 
-    update_cols = manifest_update_columns()
-    set_clause = ",\n    ".join(f"t.{c} = s.{c}" for c in update_cols)
     insert_cols = ", ".join(MANIFEST_COLUMN_NAMES)
     insert_vals = ", ".join(f"s.{c}" for c in MANIFEST_COLUMN_NAMES)
 
-    spark.sql(
-        f"""
+    sql = f"""
         MERGE INTO {fqn} AS t
         USING {src_view} AS s
         ON t.full_name = s.full_name
-        WHEN MATCHED THEN UPDATE SET
-            {set_clause}
         WHEN NOT MATCHED THEN INSERT ({insert_cols})
             VALUES ({insert_vals})
         """
-    )
-    return len(rows)
+    try:
+        result = _cc.run_with_conflict_retry(lambda: spark.sql(sql).collect())
+        return int(result[0]["num_inserted_rows"])
+    finally:
+        spark.catalog.dropTempView(src_view)

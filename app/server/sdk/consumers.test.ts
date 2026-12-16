@@ -354,7 +354,7 @@ describe('statements', () => {
 
   it('OBO SQL runs as the signed-in user and returns rows', async () => {
     const user = fakeWorkspace({
-      executeStatement: () => Promise.resolve(outcome({ columns: ['u'], rows: [['me@example.invalid']] })),
+      executeStatement: () => Promise.resolve(outcome({ truncated: false, columns: ['u'], rows: [['me@example.invalid']] })),
     });
     use(fakeWorkspace(), { user });
     const sql = oboSql('tok', process.env);

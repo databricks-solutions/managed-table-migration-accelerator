@@ -34,13 +34,12 @@ from .audit import (
     PHASE_SKIPPED,
     PHASE_SUCCESS,
     STATE_ASSESSED,
-    STATE_CLEANED,
     STATE_CONVERTED,
     STATE_CONVERTED_EXTERNAL,
-    STATE_CONVERTING,
     STATE_DROPPED,
     STATE_VALIDATED,
 )
+from .eligibility import DRY_RUN_RESTATE_STATES
 
 # --- ownership classifications --------------------------------------------- #
 OWNERSHIP_OWN = "own"
@@ -211,14 +210,9 @@ RECONCILE_ROLLED_BACK_EXTERNAL = "rolled_back_external"  # -> STATE_ASSESSED (ou
 RECONCILE_DROPPED = "dropped"                            # -> STATE_DROPPED (proven NOT_FOUND only)
 RECONCILE_NONE = "none"                                  # no change (normal / unproven / terminal)
 
-# Manifest states the reconcile pass never touches: CLEANED is terminal; CONVERTING is owned by
-# job_04_convert (its ALREADY_MANAGED path), so reconciling it here would race + mislabel a
-# mid-flight app conversion as external; CONVERTED_EXTERNAL/DROPPED are idempotent (self-heal).
-_RECONCILE_INERT_STATES = frozenset(
-    {STATE_CLEANED, STATE_CONVERTING, STATE_CONVERTED_EXTERNAL, STATE_DROPPED}
-)
 # States whose data is already ours-and-managed — a live MANAGED reading is HEALTHY, not external.
 _ALREADY_MANAGED_STATES = frozenset({STATE_CONVERTED, STATE_VALIDATED})
+_RECONCILABLE = DRY_RUN_RESTATE_STATES | _ALREADY_MANAGED_STATES
 
 # Disposition -> the manifest state to write (RECONCILE_NONE has no target).
 RECONCILE_TARGET_STATE = {
@@ -233,17 +227,23 @@ def _norm_type(live_type) -> str:
     return "" if live_type is None else str(live_type).strip().upper()
 
 
+def may_reconcile(state, operation_id) -> bool:
+    """Even a legacy CONVERTING/ROLLING_BACK row without an owner needs inspection."""
+    return operation_id is None and _norm_type(state) in _RECONCILABLE
+
+
 def classify_live_type(
     *,
     manifest_state,
     live_type,
     found,
     not_found_proven: bool = False,
+    operation_id=None,
 ) -> str:
     """Pure verdict: (manifest_state, live_type, found, proven-not-found) -> disposition.
 
     Rules (see the plan's Part-D matrix):
-      * CLEANED / CONVERTING / CONVERTED_EXTERNAL / DROPPED -> RECONCILE_NONE (inert).
+      * Claimed, interrupted, terminal or unknown state -> RECONCILE_NONE (inert).
       * found live MANAGED:
           - CONVERTED/VALIDATED -> RECONCILE_NONE (healthy; never re-flip a legit conversion).
           - any other EXTERNAL-side state -> RECONCILE_CONVERTED_EXTERNAL.
@@ -256,7 +256,7 @@ def classify_live_type(
       * found but live_type is neither MANAGED nor EXTERNAL (e.g. VIEW) -> RECONCILE_NONE.
     """
     state = "" if manifest_state is None else str(manifest_state).strip().upper()
-    if state in _RECONCILE_INERT_STATES:
+    if not may_reconcile(state, operation_id):
         return RECONCILE_NONE
 
     if found:
@@ -295,13 +295,13 @@ def plan_reconcile(
 
     No Spark, no SDK, no uuid — the thin notebook edge turns these intents into actual
     audit rows / MERGEs. Each ``diff_row`` is a dict:
-      ``full_name, manifest_state, manifest_type, live_type, found (bool),
+      ``full_name, manifest_state, operation_id, manifest_type, live_type, found (bool),
         not_found_proven (bool), discovered_in_workspace_id, has_streaming_writer``.
 
     Ownership is fail-closed (D4): a row this workspace may not convert (FOREIGN/UNKNOWN) is
     NEVER flipped — it is collected in ``skipped_foreign`` for logging. Returns:
       * ``manifest_updates`` — UPDATE-only rows {full_name, state, table_type, last_seen_at}
-        for a merge_manifest_columns(update_cols=['state','table_type','last_seen_at']) call,
+        for finalization under the reconcile claim,
       * ``audit_intents`` — kwargs for build_audit_row (written BEFORE the state flip),
         1:1 and index-aligned with ``manifest_updates``,
       * ``restart_full_names`` — CONVERTED_EXTERNAL streaming tables owed an advisory restart,
@@ -326,6 +326,7 @@ def plan_reconcile(
 
         disposition = classify_live_type(
             manifest_state=r.get("manifest_state"),
+            operation_id=r.get("operation_id"),
             live_type=r.get("live_type"),
             found=r.get("found"),
             not_found_proven=bool(r.get("not_found_proven")),

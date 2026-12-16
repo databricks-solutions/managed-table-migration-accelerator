@@ -32,7 +32,7 @@ All reads and writes to a managed table must use its **name** (`catalog_name.sch
 1. **Initial data copy — no downtime.** The data and the Delta transaction log are copied from the external location to the managed location. Readers and writers keep running.
 2. **Switch to the managed location — brief downtime.** Commits made to the external location during step 1 are moved over and the metadata is updated to the new location. Writes are blocked briefly. Readers on DBR **16.4 LTS+** see no downtime; readers on **15.4 LTS and below** might.
 
-The command handles concurrent writes during the conversion, **resumes if interrupted** (re-running it continues the conversion), and allows rolling back to external within 14 days (see [Rollback and cleanup](rollback_and_cleanup.md)). The identity running it needs `USE CATALOG`, `USE SCHEMA`, ownership or `MANAGE`, and `SELECT` + `MODIFY` unless it owns the table; how the tooling checks and grants this without changing ownership is in [Stages and gates](stages_and_gates.md).
+The platform supports continuing an interrupted copy. That does **not** authorize another migration job to take over; inspect the owner, live state and audit evidence first. Rollback to external is possible within 14 days (see [Rollback and cleanup](rollback_and_cleanup.md)). The identity running it needs `USE CATALOG`, `USE SCHEMA`, ownership or `MANAGE`, and `SELECT` + `MODIFY` unless it owns the table; how the tooling checks and grants this without changing ownership is in [Stages and gates](stages_and_gates.md).
 
 ### Size → cluster → downtime
 
@@ -92,7 +92,7 @@ Do **not** use `DESCRIBE EXTENDED` to verify a *foreign* conversion: federation 
 | Path-based redirect | reads **18.1+**, writes **18.2+** (streaming reads 18.1+, streaming writes 18.2+) |
 | Cross-engine ABAC for row filters / column masks (catalog commits) | **DBR 18.0+** |
 
-**The convert floor in practice.** The tooling encodes exactly 17.3 (`eligibility.MIN_DBR_SET_MANAGED` / `MIN_DBR_TRUNCATE_UNIFORM` = `(17, 3)`); an earlier internal 17.0 / 17.2 bound is gone. Every job in this bundle runs on **Serverless**, which satisfies every floor, so on the normal path — an operator running the deployed jobs — the runtime never blocks you. The number matters only for a stray manual run on classic compute, which must be on DBR 17.3 LTS+. The dry run's runtime check (Check 1) fails a UniForm table only when the runtime cannot provide `TRUNCATE UNIFORM HISTORY`.
+**The convert floor in practice.** Both `SET MANAGED` and `TRUNCATE UNIFORM HISTORY` require **DBR 17.3 LTS+ or Serverless**. The bundle jobs use Serverless. Do not confuse this gate with the separate consumer runtime recommendations.
 
 **Below the consumer floor** (DBR 15.3 and below, for example 14.3 LTS), consumers still work, with caveats:
 
@@ -104,9 +104,9 @@ These are consumer-side concerns and never stop the convert itself. The tooling 
 ## Known failure modes
 
 - **Corrupted source table.** A table already in an invalid state can fail with `DELTA_TRUNCATED_TRANSACTION_LOG`, `DELTA_TXN_LOG_FAILED_INTEGRITY` or `DELTA_STATE_RECOVER_ERRORS`. Before converting, confirm basic operations such as `DESCRIBE DETAIL` succeed (the dry run checks this).
-- **Cluster shutdown mid-conversion** can fail with `DELTA_ALTER_TABLE_SET_MANAGED_INTERNAL_ERROR`. **Retry**; the command resumes.
-- **File validation failure.** `SET MANAGED` validates that every file in the latest snapshot was copied; missing files fail it with `DELTA_ALTER_TABLE_SET_MANAGED_FAILED.FILE_VALIDATION_FAILED`. Check the Spark driver logs for the files that could not be migrated, confirm they exist and are readable at the source, then retry; if it persists, contact Databricks support. A concurrent VACUUM deleting files is a known cause, which is why the convert blocks a recent VACUUM (see [Freeze, streams and writers](freeze_streams_and_writers.md)).
-- **Retry on the same runtime.** Metadata can serialize differently across runtime versions, so a retry on a *different* runtime can fail with `VERSIONED_CLONE_INTERNAL_ERROR.EXISTING_FILE_VALIDATION_FAILED`. Always retry on the same version.
+- **Cluster shutdown mid-conversion** can fail with `DELTA_ALTER_TABLE_SET_MANAGED_INTERNAL_ERROR`. Check for an unresolved operation; do not replay the launch.
+- **File validation failure.** `SET MANAGED` validates that every file in the latest snapshot was copied; missing files fail it with `DELTA_ALTER_TABLE_SET_MANAGED_FAILED.FILE_VALIDATION_FAILED`. Check driver logs and confirm the files exist and are readable at the source. If the problem persists, contact Databricks support. A concurrent VACUUM deleting files is a known cause (see [Freeze, streams and writers](freeze_streams_and_writers.md)).
+- **Runtime consistency during recovery.** Metadata can serialize differently across runtime versions. Continuing a copy on a *different* runtime can fail with `VERSIONED_CLONE_INTERNAL_ERROR.EXISTING_FILE_VALIDATION_FAILED`.
 - **No concurrent SET MANAGED on one table.** Multiple concurrent conversions of the same table can leave it inconsistent. Separately, cancel OPTIMIZE / liquid-clustering / compaction / ZORDER jobs on the table before converting and schedule none during it ("do not schedule any jobs while you convert").
 - **The columnMapping combination no longer applies.** The page once warned that `minReaderVersion=2` + `minWriterVersion=7` + `columnMapping` fails `SET MANAGED` with `DELTA_TRUNCATED_TRANSACTION_LOG`. Databricks product confirmed this is no longer a limitation (the public doc is being updated); it is not a prerequisite and the migration does not check for it.
 

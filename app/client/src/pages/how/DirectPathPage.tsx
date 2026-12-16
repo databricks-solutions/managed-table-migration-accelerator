@@ -2,10 +2,10 @@ import { AppWindow, ShieldCheck, TerminalSquare, NotebookPen } from 'lucide-reac
 import { ModuleShell } from './components/ModuleShell';
 import { CommandBuilder } from './components/CommandBuilder';
 import { StepGuides } from './components/StepGuides';
-import { CommandBlock } from './components/CommandBlock';
+import { ReviewLinks } from './components/ReviewLinks';
 import { NextLinks } from './components/NextLinks';
 import { useInView } from '../../hooks/useInView';
-import { ESTATE_NOTE } from './directPath.pure';
+import { HOW_HELP, HOW_LABELS, HOW_LINKS, HOW_SECTIONS } from './howCopy';
 import { ModuleHeading } from './components/ModuleHeading';
 import { SECTION_COPY } from '../../lib/sectionCopy';
 
@@ -19,28 +19,22 @@ export function DirectPathPage() {
   return (
     <ModuleShell
       eyebrow="Module · 4 of 4"
-      copy={SECTION_COPY.how.directModule}
+      copy={HOW_SECTIONS.directModule}
       backTo="/how-it-works"
       backLabel="How it works"
     >
       <ThreeModes />
+      <ReviewRoutes />
 
       <section className="rounded-xl border border-border bg-card p-5">
-        <ModuleHeading copy={SECTION_COPY.how.commandBuilder} className="mb-4" />
+        <ModuleHeading copy={HOW_SECTIONS.commandBuilder} className="mb-4" />
         <CommandBuilder />
       </section>
 
-      <Recipes />
       <StepGuides />
       <SafetyInHeadless />
 
-      <NextLinks
-        links={[
-          { to: '/runbook', label: 'Do by hand', description: 'The exact manual statements for open work.' },
-          { to: '/runs', label: 'Runs & history', description: 'Watch launched runs and the audit feed.' },
-          { to: '/overview', label: 'Overview', description: 'The guided next step, if you switch back.' },
-        ]}
-      />
+      <NextLinks links={[HOW_LINKS.manual, HOW_LINKS.runs, HOW_LINKS.overview]} />
     </ModuleShell>
   );
 }
@@ -50,23 +44,23 @@ function ThreeModes() {
   const modes = [
     {
       icon: AppWindow,
-      title: 'App (guided)',
-      body: 'Approve the recommended step. The app starts the job and shows the result. This is the default.',
+      title: HOW_LABELS.app,
+      body: 'Start on Migration. Review the current recommendation and its impact before deciding.',
     },
     {
       icon: TerminalSquare,
-      title: 'CLI (headless)',
-      body: 'databricks bundle run job_… -t <target> --params … — scriptable, per stage, no app needed.',
+      title: HOW_LABELS.cli,
+      body: 'Prepare a schema or preview a change. The examples can update migration records.',
     },
     {
       icon: NotebookPen,
-      title: 'Notebooks (cockpit)',
-      body: '09_cockpit.py or the individual stage notebooks — run inside a Databricks workspace.',
+      title: HOW_LABELS.cockpit,
+      body: 'Read the briefing for one group or a complete batch. Approval is a separate step.',
     },
   ];
   return (
     <section ref={ref} className="how-reveal flex flex-col gap-3" data-inview={inView}>
-      <ModuleHeading copy={SECTION_COPY.how.threeWays} />
+      <ModuleHeading copy={HOW_SECTIONS.threeWays} />
       <div className="grid gap-3 sm:grid-cols-3">
         {modes.map(({ icon: Icon, title, body }) => (
           <div key={title} className="flex flex-col gap-2 rounded-xl border border-border bg-card p-4">
@@ -79,35 +73,31 @@ function ThreeModes() {
         ))}
       </div>
       <p className="text-[11px] text-muted-foreground">
-        Whichever you use, the safety is in the jobs, not the surface — the convert gate re-checks
-        coverage and fails closed regardless of how it was launched.
+        {HOW_HELP.deployment} If a review is missing or incompatible, stop. Do not substitute a command.
       </p>
     </section>
   );
 }
 
-function Recipes() {
+function ReviewRoutes() {
   const { ref, inView } = useInView<HTMLDivElement>();
   return (
     <section ref={ref} className="how-reveal rounded-xl border border-border bg-card p-5" data-inview={inView}>
-      <ModuleHeading copy={SECTION_COPY.how.adhocVsEstate} className="mb-3" />
-
-      <div className="grid gap-4 lg:grid-cols-2">
-        <div className="flex flex-col gap-2">
-          <span className="text-[11px] font-semibold text-foreground">Adhoc — one table (rollback within 14 days)</span>
-          <CommandBlock command={'databricks bundle run job_06_rollback -t dev \\\n  --params full_name=main.sales.orders,reason="bad convert"'} />
-        </div>
-        <div className="flex flex-col gap-2">
-          <span className="text-[11px] font-semibold text-foreground">Whole schema — convert (streaming excluded)</span>
-          <CommandBlock command={'databricks bundle run job_04_convert -t dev \\\n  --params target_schema=main.sales,confirm_compaction_paused=true'} />
-        </div>
+      <ModuleHeading copy={HOW_SECTIONS.reviews} className="mb-3" />
+      <div className="grid gap-3 sm:grid-cols-2">
+        {(['convert', 'bulk', 'workloads', 'results', 'rollback', 'recovery', 'cleanup'] as const).map((review) => (
+          <div key={review} className="rounded-lg border border-border p-3">
+            <ReviewLinks review={review} />
+          </div>
+        ))}
       </div>
-
-      <div className="mt-4 flex flex-col gap-2">
-        <span className="text-[11px] font-semibold text-foreground">Whole estate — the safe loop</span>
-        <CommandBlock command={'databricks bundle run job_02_wave_planner -t dev\ndatabricks bundle run job_03_dry_run     -t dev\n# then, per schema:\ndatabricks bundle run job_04_convert     -t dev --params target_schema=<catalog.schema>,confirm_compaction_paused=true\n# and a separate streaming pass:\ndatabricks bundle run job_04_convert     -t dev --params bucket=streaming,confirm_compaction_paused=true'} />
-        <p className="text-[11px] text-muted-foreground">{ESTATE_NOTE}</p>
-      </div>
+      <p className="mt-3 text-xs text-muted-foreground">{HOW_HELP.review} On compatible deployments, open Advanced → Bulk convert.</p>
+      <p className="mt-2 text-xs text-muted-foreground"><strong>{HOW_LABELS.rollback}.</strong> {HOW_HELP.history}</p>
+      <p className="mt-2 text-xs text-muted-foreground"><strong>{HOW_LABELS.recovery}.</strong> {HOW_HELP.uncertain}</p>
+      <details className="mt-2 text-xs text-muted-foreground">
+        <summary className="cursor-pointer font-medium">{HOW_LABELS.approval}</summary>
+        <p className="mt-1">{HOW_HELP.recovery}</p>
+      </details>
     </section>
   );
 }
@@ -115,11 +105,10 @@ function Recipes() {
 function SafetyInHeadless() {
   const { ref, inView } = useInView<HTMLDivElement>();
   const items = [
-    'No implicit convert-all — a selector (target_schema, bucket, or wave_ids) is always required.',
-    'Convert fails closed: it re-verifies compaction/stream coverage at mutation time, headless or not.',
-    'Execute stages are dry-run by default — 03c / 03d / 05b / 08 re-share / 08b compat / 08c optimize need confirm_execute=true.',
-    'Rollback is 14 days only; VACUUM (cleanup) is irreversible and only runs after the window.',
-    'manifest_catalog / manifest_schema are deploy-fixed — a run-now command cannot redirect the control plane.',
+    HOW_HELP.maintenance,
+    HOW_HELP.outcome,
+    HOW_HELP.deadlines,
+    `${HOW_HELP.cleanup} ${HOW_HELP.grants}`,
   ];
   return (
     <section ref={ref} className="how-reveal rounded-xl border border-border bg-card p-5" data-inview={inView}>

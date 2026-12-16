@@ -8,25 +8,25 @@ Safety facts honored here:
 - SET MANAGED resumes from where it left off if interrupted: retry by re-running the
   SAME command on the SAME DBR version. NEVER switch DBR versions between retries
   (causes VERSIONED_CLONE_INTERNAL_ERROR / metadata serialization mismatch).
-- Never VACUUM, never UNSET here.
+- Never retry a mutation automatically; rollback is a separate operator launch.
 """
 
 from __future__ import annotations
 
+import json
+import re
 from datetime import datetime, timezone
 from typing import Iterable, Optional
 
 from . import eligibility as _elig
 from . import locations as _loc
 from . import path_access as _pa
+from .recency_evidence import VacuumHistory
+from .recovery import ROLLBACK_WINDOW_DAYS, point_age_status
 
 # Re-export so the notebook has one import for command building.
-build_convert_command = _elig.build_convert_command
 build_unset_command = _elig.build_unset_command
 
-# Rollback is only valid within 14 days of conversion (external data may be
-# auto-deleted by Predictive Optimization / VACUUM after that).
-ROLLBACK_WINDOW_DAYS = 14
 # Days after rollback before Databricks auto-deletes the abandoned managed location.
 ROLLBACK_ABANDONED_CLEANUP_DAYS = 7
 
@@ -41,13 +41,22 @@ DISPOSITION_READY = "READY"                      # gates pass; safe to SET MANAG
 DISPOSITION_ALREADY_MANAGED = "ALREADY_MANAGED"  # already Type==MANAGED; reconcile, do NOT convert
 DISPOSITION_BLOCKED = "BLOCKED"                  # a hard gate failed; do NOT convert
 BLOCKER_UNEXPECTED_TABLE_TYPE = "unexpected_table_type"
+CONVERT_EVIDENCE_BLOCKERS = frozenset({
+    BLOCKER_UNEXPECTED_TABLE_TYPE, "table_type_unavailable", "uniform_evidence_unavailable",
+    "access_evidence_unavailable", "conversion_evidence_unavailable",
+    "recent_compaction_activity", "recent_write_activity", "recent_vacuum_activity",
+    "compaction_history_unavailable", "write_history_unavailable", "vacuum_history_unavailable",
+    "vacuum_window_unconfirmed", "maintenance_suspension_unverified",
+    "convert_authority_denied", "convert_authority_unknown", "already_managed_at_dispatch",
+    "uniform_changed_at_dispatch",
+})
 
 
 def classify_convert_error(message: Optional[str]) -> dict:
     """Map a SET MANAGED exception to {error_class, guidance, disposition}.
 
-    All dispositions ultimately route the table to BLOCKED for review, but the
-    guidance + disposition tell the operator whether a plain retry is safe.
+    These dispositions are diagnostic. An attempted mutation with uncertain
+    outcome retains its owner until inspection, regardless of error class.
     """
     msg = message or ""
     u = msg.upper()
@@ -91,30 +100,73 @@ def classify_convert_error(message: Optional[str]) -> dict:
         }
     return {
         "error_class": "UNKNOWN",
-        "guidance": "Unrecognized error during SET MANAGED. Mark BLOCKED and review driver logs.",
+        "guidance": "Unrecognized error during SET MANAGED. Inspect live state, audit and driver logs.",
         "disposition": DISPOSITION_UNKNOWN,
     }
 
 
+def _normalized_type(value) -> Optional[str]:
+    return value.strip().upper() if isinstance(value, str) and value.strip() else None
+
+
+def _invalid_json_constant(token):
+    # Python's default decoder accepts non-JSON NaN and infinities.
+    raise ValueError(token)
+
+
+def _json_table_type(rows) -> Optional[str]:
+    """Read the single top-level ``type``. Never search nested column metadata."""
+    if not isinstance(rows, (list, tuple)) or len(rows) != 1:
+        return None
+    row = rows[0]
+    if not isinstance(row, (tuple, list)) or len(row) != 1 or not isinstance(row[0], str):
+        return None
+    try:
+        # Preserve duplicate keys (a dict would silently trust the last type).
+        # JSON objects become tuples of pairs; arrays remain lists.
+        pairs = json.loads(row[0], object_pairs_hook=tuple, parse_constant=_invalid_json_constant)
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(pairs, tuple):
+        return None
+    fields = [(k, v) for k, v in pairs if k.strip().lower() in ("type", "table_type", "table type")]
+    if len(fields) != 1 or fields[0][0] != "type":
+        return None
+    return _normalized_type(fields[0][1])
+
+
 def extract_describe_extended_type(rows) -> Optional[str]:
-    """Pull the table Type from DESCRIBE EXTENDED rows (col_name/data_type pairs)."""
-    for r in rows or []:
-        d = r.asDict() if hasattr(r, "asDict") else None
-        if d is not None:
-            key = d.get("col_name") or d.get("info_name")
-            val = d.get("data_type") or d.get("info_value")
-        elif isinstance(r, (list, tuple)) and len(r) >= 2:
-            key, val = r[0], r[1]
+    """Legacy text report: accept exactly one Type in the detailed table section."""
+    seen_header = in_details = False
+    table_type = None
+    for row in rows or []:
+        row = row.asDict() if hasattr(row, "asDict") else row
+        if isinstance(row, dict) and "data_type" in row:
+            key, value = row.get("col_name"), row["data_type"]
+        elif isinstance(row, (list, tuple)) and len(row) >= 2:
+            key, value = row[:2]
         else:
-            continue
-        if key and str(key).strip().lower() in ("type", "table type"):
-            return None if val is None else str(val).strip()
-    return None
+            return None
+        if not isinstance(key, str):
+            return None
+        key = key.strip().lower()
+        if key == "# detailed table information":
+            if seen_header or value not in ("", None):
+                return None
+            seen_header = in_details = True
+        elif key.startswith("#"):
+            in_details = False
+        elif in_details and key in ("type", "table type"):
+            if table_type is not None:
+                return None
+            table_type = _normalized_type(value)
+            if table_type is None:
+                return None
+    return table_type
 
 
 def is_type_managed(rows) -> bool:
-    t = extract_describe_extended_type(rows)
-    return bool(t) and t.strip().upper() == "MANAGED"
+    return extract_describe_extended_type(rows) == "MANAGED"
 
 
 def post_conversion_checklist(
@@ -169,60 +221,25 @@ def post_conversion_checklist(
 # Rollback (Prompt 7)
 # --------------------------------------------------------------------------- #
 
-def _as_aware_utc(dt):
-    """Coerce a datetime to tz-aware UTC; treat naive datetimes as UTC.
-
-    Spark TIMESTAMP columns collected to Python are tz-naive (serverless session tz is
-    UTC), while ``datetime.now(timezone.utc)`` is tz-aware. Normalizing both sides here
-    keeps ``rollback_window_status`` robust to either kind of input.
-    """
-    if dt is None:
-        return None
-    if dt.tzinfo is None:
-        return dt.replace(tzinfo=timezone.utc)
-    return dt.astimezone(timezone.utc)
+_USE_CLOCK = object()
 
 
 def rollback_window_status(
     conversion_end,
-    now=None,
+    now=_USE_CLOCK,
     window_days: int = ROLLBACK_WINDOW_DAYS,
 ) -> dict:
-    """Whether a converted table is still within the safe rollback window.
+    """Check one proven conversion instant; use recovery.age_permissions for bounds.
 
     Returns {allowed: bool, days_elapsed: Optional[float], reason: str}.
     """
-    if conversion_end is None:
-        return {
-            "allowed": False,
-            "days_elapsed": None,
-            "reason": "No conversion end_time in audit log; cannot confirm the 14-day window.",
-        }
-    now = _as_aware_utc(now) or datetime.now(timezone.utc)
-    conversion_end = _as_aware_utc(conversion_end)
-    elapsed = (now - conversion_end).total_seconds() / 86400.0
-    if elapsed < 0:
-        elapsed = 0.0
-    if elapsed <= window_days:
-        return {
-            "allowed": True,
-            "days_elapsed": round(elapsed, 2),
-            "reason": f"{elapsed:.1f} day(s) since conversion (<= {window_days}).",
-        }
-    return {
-        "allowed": False,
-        "days_elapsed": round(elapsed, 2),
-        "reason": (
-            f"{elapsed:.1f} day(s) since conversion (> {window_days}). The external-location "
-            "data may already be auto-deleted by Predictive Optimization or VACUUM — rollback "
-            "is no longer safe."
-        ),
-    }
+    if now is _USE_CLOCK:
+        now = datetime.now(timezone.utc)
+    return point_age_status(conversion_end, now, rollback=True, days=window_days)
 
 
 def is_type_external(rows) -> bool:
-    t = extract_describe_extended_type(rows)
-    return bool(t) and t.strip().upper() == "EXTERNAL"
+    return extract_describe_extended_type(rows) == "EXTERNAL"
 
 
 def post_rollback_checklist(
@@ -234,16 +251,18 @@ def post_rollback_checklist(
 ) -> list[str]:
     """Actions required after UNSET MANAGED (mirror of the post-conversion steps).
 
-    ``restored_stream_targets`` are the stream ``job_or_pipeline_id``s that the rollback
-    restore pass already restarted from checkpoint and verified (RB-M1) — those are reported
-    as done, not as advisory TODOs. Streams with no ledger coverage stay advisory.
+    ``restored_stream_targets`` contains physical keys verified by this rollback.
+    A bare id cannot suppress a required restart.
     """
+    from .actions import stream_resource_key
+
     items: list[str] = []
 
-    streaming_rows = list(streaming_rows or [])
-    restored = {str(t) for t in (restored_stream_targets or [])}
-    handled = [s for s in streaming_rows if str(s.get("job_or_pipeline_id")) in restored]
-    advisory = [s for s in streaming_rows if str(s.get("job_or_pipeline_id")) not in restored]
+    restored = set(restored_stream_targets or [])
+    handled, advisory = [], []
+    for stream in streaming_rows or []:
+        key = stream_resource_key(stream) if stream.get("full_name") == full_name else None
+        (handled if key and key in restored else advisory).append(stream)
 
     if handled:
         items.append(
@@ -259,7 +278,7 @@ def post_rollback_checklist(
         for s in advisory:
             items.append(
                 f"  - {s.get('type')} {s.get('role')} id={s.get('job_or_pipeline_id')} "
-                f"owner={s.get('owner')}"
+                f"owner={s.get('owner')} workspace={s.get('actor_workspace_id')} actor={s.get('entity_type')}"
             )
 
     if is_delta_shared:
@@ -276,53 +295,205 @@ def post_rollback_checklist(
     return items
 
 
-def resolve_uniform(snapshot_uniform, live_properties: Optional[dict]) -> tuple[bool, Optional[str]]:
+def _live_uniform(properties: Optional[dict]) -> Optional[bool]:
+    """Only a valid string map can prove the formats property is unset."""
+    if not isinstance(properties, dict):
+        return None
+    formats = None
+    for key, value in properties.items():
+        if not isinstance(key, str) or not key.strip() or not isinstance(value, str):
+            return None
+        if key.strip().lower() != "delta.universalformat.enabledformats":
+            continue
+        if formats is not None or key != key.strip():
+            return None
+        formats = [part.strip().lower() for part in value.split(",")]
+        if len(set(formats)) != len(formats) or not set(formats) <= {"iceberg", "hudi", "compatibility"}:
+            return None
+    return formats is not None and "iceberg" in formats
+
+
+def resolve_uniform(snapshot_uniform, live_properties: Optional[dict]) -> tuple[Optional[bool], Optional[str]]:
     """Whether the convert needs ``TRUNCATE UNIFORM HISTORY``, from a live property read. Pure.
 
-    Reader teams may turn on Iceberg reads (UniForm) after profiling, ahead of the convert window,
-    so the live table properties win when readable; ``None`` (unreadable) falls back to the
-    profiler snapshot. Returns ``(uniform, note)``; ``note`` is set only when the two disagree.
+    The snapshot explains changes only. Missing, malformed or ambiguous live properties
+    return ``(None, note)`` and cannot authorize either command.
     """
-    snap = bool(snapshot_uniform)
-    if live_properties is None:
-        return snap, None
-    live = _elig.is_uniform_iceberg_enabled(live_properties)
-    if live == snap:
+    live = _live_uniform(live_properties)
+    if live is None:
+        return None, "Live UniForm evidence unavailable: check DESCRIBE DETAIL table properties"
+    if not isinstance(snapshot_uniform, bool) or live == snapshot_uniform:
         return live, None
     if live:
         return True, "Iceberg reads were enabled after profiling: converting with TRUNCATE UNIFORM HISTORY"
     return False, "Iceberg reads were turned off after profiling: converting with plain SET MANAGED"
 
 
+def build_convert_command(full_name: str, uniform_iceberg_enabled: bool) -> str:
+    """Never let an unavailable live verdict select the plain command by truthiness."""
+    if not isinstance(uniform_iceberg_enabled, bool):
+        raise ValueError("uniform_evidence_unavailable")
+    return _elig.build_convert_command(full_name, uniform_iceberg_enabled)
+
+
+def _unsupported_describe_json(exc: Exception) -> bool:
+    """Require a Spark parser error specifically at the added AS JSON clause."""
+    if isinstance(exc, OSError):  # including PermissionError, TimeoutError and ConnectionError
+        return False
+    try:
+        get_class = getattr(exc, "getCondition", None) or getattr(exc, "getErrorClass", None)
+        condition = get_class() if get_class else getattr(exc, "error_code", None)
+        message = str(exc).lstrip()
+        if condition is None:
+            # Older runtimes expose only the formatted Spark diagnostic.
+            if not message.startswith("[PARSE_SYNTAX_ERROR]"):
+                return False
+        elif condition != "PARSE_SYNTAX_ERROR":
+            return False
+        params = getattr(exc, "getMessageParameters", lambda: None)() or {}
+        if "error" in params:
+            return params["error"].strip("'").upper() in ("AS", "JSON")
+        message = message.removeprefix("[PARSE_SYNTAX_ERROR]").lstrip()
+        return bool(re.match(r"Syntax error at or near '(?:AS|JSON)'", message, re.I))
+    except Exception:
+        return False  # a broken diagnostic accessor must not replace the original error
+
+
+def _metadata_blockers(
+    *,
+    table_type: Optional[str],
+    detail_failure: Optional[dict],
+    live_uniform: Optional[bool],
+    uniform_iceberg_enabled: Optional[bool],
+    supports_truncate_uniform: Optional[bool],
+    has_path_based_access: Optional[bool],
+    path_redirect_held: Optional[bool],
+    managed_location_status: Optional[str],
+) -> list[str]:
+    """Collect independent failures, including known hazards alongside unknown evidence."""
+    blockers = []
+    if table_type is None:
+        blockers.append("table_type_unavailable")
+    elif table_type != "EXTERNAL":
+        blockers.append(BLOCKER_UNEXPECTED_TABLE_TYPE)
+
+    if uniform_iceberg_enabled is True and supports_truncate_uniform is False:
+        # Historical blocker name; the actual runtime floor is 17.3 LTS or Serverless.
+        blockers.append("runtime_below_17_2_uniform")
+    if detail_failure:
+        blockers.append(detail_failure["blocker"])
+    if (not isinstance(uniform_iceberg_enabled, bool) or not isinstance(supports_truncate_uniform, bool)
+            or (table_type == "EXTERNAL" and live_uniform is not uniform_iceberg_enabled)):
+        blockers.append("uniform_evidence_unavailable")
+
+    if not isinstance(has_path_based_access, bool) or not isinstance(path_redirect_held, bool):
+        blockers.append("access_evidence_unavailable")
+    if has_path_based_access is True:
+        blockers.append("path_based_access_must_be_fixed_first")
+    if path_redirect_held is True:
+        blockers.append(_pa.BLOCKER_REDIRECT_CHECK)
+    if managed_location_status == _loc.ML_NOT_CONFIGURED:
+        blockers.append(_loc.NOTE_NO_MANAGED_LOCATION)
+    elif managed_location_status != _loc.ML_CONFIGURED:
+        blockers.append(_loc.NOTE_MANAGED_LOCATION_UNRESOLVED)
+    return blockers
+
+
+def apply_activity(gate: dict, *, compaction: Optional[bool], write: Optional[bool],
+                   vacuum: Optional[bool] | VacuumHistory, window_minutes: Optional[int] = None,
+                   vacuum_confirmed: bool = False, maintenance_verified: bool = False) -> dict:
+    """Apply the final history read without refreshing metadata or clearing an earlier refusal."""
+    if gate["disposition"] not in (DISPOSITION_READY, DISPOSITION_BLOCKED):
+        return gate
+    blockers = list(gate["blockers"])
+    for recent, active, unavailable in (
+        (compaction, "recent_compaction_activity", "compaction_history_unavailable"),
+        (write, "recent_write_activity", "write_history_unavailable"),
+    ):
+        if recent is True:
+            blockers.append(active)
+        elif recent is not False:
+            blockers.append(unavailable)
+    if vacuum is True:
+        blockers.append("recent_vacuum_activity")
+        history = "RECENT_ACTIVITY"
+    elif vacuum is VacuumHistory.NO_RECORDED_ACTIVITY and type(window_minutes) is int and window_minutes > 0:
+        history = vacuum.value
+    elif vacuum is False and (window_minutes is None or (type(window_minutes) is int and window_minutes == 0)):
+        history = "DISABLED"
+    else:
+        blockers.append("vacuum_history_unavailable")
+        history = "UNAVAILABLE"
+
+    # Only the final history read supplies the window. A successful scan with
+    # no logged event can never by itself establish a pause or human consent.
+    if window_minutes is not None:
+        if vacuum_confirmed is not True:
+            blockers.append("vacuum_window_unconfirmed")
+        if history != "DISABLED" and maintenance_verified is not True:
+            blockers.append("maintenance_suspension_unverified")
+        gate = {**gate, "vacuum_window": {
+            "window_minutes": window_minutes,
+            "history": history,
+            "client_logging": "UNVERIFIED",
+            "operator_confirmed": vacuum_confirmed is True,
+            "maintenance_verified": None if history == "DISABLED" else maintenance_verified is True,
+        }}
+    return {**gate, "disposition": DISPOSITION_BLOCKED, "blockers": blockers} if blockers else gate
+
+
 # --------------------------------------------------------------------------- #
 # Spark edges (thin) — the only place that mutates a table.
 # --------------------------------------------------------------------------- #
 
-def read_live_properties(spark, full_name_bt: str) -> Optional[dict]:
-    """Live table properties from ``DESCRIBE DETAIL`` (``None`` when unreadable). Read-only."""
+def _read_table_type(spark, full_name_bt: str) -> Optional[str]:
+    """Use the DBR 16.2+ JSON contract. Never retry a denied, failed or malformed read."""
+    try:
+        rows = spark.sql(f"DESCRIBE TABLE EXTENDED {full_name_bt} AS JSON").collect()
+    except Exception as exc:
+        if not _unsupported_describe_json(exc):
+            raise
+        return extract_describe_extended_type(spark.sql(f"DESCRIBE EXTENDED {full_name_bt}").collect())
+    return _json_table_type(rows)
+
+
+def _read_detail(spark, full_name_bt: str) -> tuple[Optional[dict], Optional[dict]]:
+    """Return live properties and any independent detail-check failure."""
     try:
         rows = spark.sql(f"DESCRIBE DETAIL {full_name_bt}").collect()
-    except Exception:
-        return None
-    if not rows:
-        return None
-    props = rows[0].asDict().get("properties")
-    return dict(props) if props is not None else {}
+        if not isinstance(rows, (list, tuple)) or len(rows) != 1:
+            return None, _elig.describe_detail_check(False)
+        row = rows[0].asDict() if hasattr(rows[0], "asDict") else rows[0]
+        return row.get("properties"), None
+    except Exception as exc:
+        return None, _elig.describe_detail_check(False, str(exc))
+
+
+def read_live_properties(spark, full_name_bt: str) -> Optional[dict]:
+    """An explicit empty map is valid; missing or malformed properties are unknown."""
+    props, _ = _read_detail(spark, full_name_bt)
+    return props if _live_uniform(props) is not None else None
+
+
+def snapshot_version(spark, full_name_bt: str) -> int:
+    row, = spark.sql(f"DESCRIBE HISTORY {full_name_bt} LIMIT 1").collect()
+    version = row["version"]
+    if type(version) is not int or version < 0:
+        raise ValueError("Unverifiable Delta version")
+    return version
 
 
 def snapshot_pre_convert(spark, full_name_bt: str) -> dict:
     """Capture pre-convert version/numFiles/sizeInBytes for later validation."""
     out = {"version": None, "num_files": None, "size_bytes": None}
     try:
+        before = snapshot_version(spark, full_name_bt)
         d = spark.sql(f"DESCRIBE DETAIL {full_name_bt}").collect()[0].asDict()
+        if before != snapshot_version(spark, full_name_bt):
+            return out
+        out["version"] = before
         out["num_files"] = d.get("numFiles")
         out["size_bytes"] = d.get("sizeInBytes")
-    except Exception:
-        pass
-    try:
-        v = spark.sql(f"DESCRIBE HISTORY {full_name_bt} LIMIT 1").collect()
-        if v:
-            out["version"] = v[0]["version"]
     except Exception:
         pass
     return out
@@ -332,116 +503,38 @@ def reassert_gating(
     spark,
     *,
     full_name_bt: str,
-    uniform_iceberg_enabled: bool,
-    has_path_based_access: bool,
-    supports_truncate_uniform: bool,
+    uniform_iceberg_enabled: Optional[bool],
+    has_path_based_access: Optional[bool],
+    supports_truncate_uniform: Optional[bool],
     managed_location_status: Optional[str] = None,
-    recent_compaction: bool = False,
-    recent_write: bool = False,
-    recent_vacuum: bool = False,
-    path_redirect_held: bool = False,
+    recent_compaction: Optional[bool] = False,
+    recent_write: Optional[bool] = False,
+    recent_vacuum: Optional[bool] = False,
+    path_redirect_held: Optional[bool] = False,
 ) -> dict:
-    """Re-run the gating pre-flight checks immediately before converting.
+    """Return READY, ALREADY_MANAGED (do not convert), or BLOCKED with blocker tokens.
 
-    Reuses eligibility's check primitives. Returns
-    ``{"disposition": READY|ALREADY_MANAGED|BLOCKED, "blockers": [...]}``.
-
-    - ``ALREADY_MANAGED`` when the table is already ``Type==MANAGED`` (reconcile state;
-      never re-run SET MANAGED).
-    - ``BLOCKED`` with ``unexpected_table_type`` when the table is neither EXTERNAL nor
-      MANAGED, or when any hard gate fails.
-    - ``READY`` otherwise.
-
-    ``managed_location_status`` is the effective managed-location status
-    (:func:`locations.effective_managed_location`): ``NOT_CONFIGURED`` hard-blocks with
-    ``no_managed_location``; ``UNRESOLVED`` hard-blocks with ``managed_location_unresolved``
-    (fail-closed — we could not prove a location exists); ``CONFIGURED``/``None`` do not
-    block. ``recent_compaction`` hard-blocks when a recent OPTIMIZE/compaction commit was
-    detected (concurrent compaction must be paused before SET MANAGED). ``recent_write``
-    hard-blocks when a recent data-write commit was detected — the symmetric fail-safe for
-    opportunistic (predicted-idle) converts: if a writer is active, wait for a real idle
-    window rather than trusting the prediction. ``recent_vacuum`` hard-blocks when a recent
-    VACUUM commit was detected — a concurrent VACUUM deletes files while SET MANAGED
-    validates/copies the latest snapshot and can trip FILE_VALIDATION_FAILED. All three
-    default off (0-minute window). ``path_redirect_held`` (``path_access.native_hold``,
-    re-evaluated from the manifest immediately before this call) hard-blocks when a Databricks
-    job reads/writes the table by path and no valid redirect opt-in covers it — including an
-    opt-in whose consumer fingerprint changed since the dry run.
+    Require EXTERNAL, healthy detail consistent with the selected UniForm command,
+    CONFIGURED storage, and verified access (including ``path_access.native_hold``).
+    Each activity flag is True for recent activity, False for clear or explicitly
+    disabled, and None when history cannot establish the answer. Only False passes.
     """
-    # Table-type disposition first: supports already-managed reconciliation + the
-    # unexpected-type guard before any gating work.
     try:
-        tbl_type = extract_describe_extended_type(
-            spark.sql(f"DESCRIBE EXTENDED {full_name_bt}").collect()
-        )
+        tbl_type = _read_table_type(spark, full_name_bt)
     except Exception:
         tbl_type = None
-    norm_type = (tbl_type or "").strip().upper()
-    if norm_type == "MANAGED":
+    if tbl_type == "MANAGED":
         return {"disposition": DISPOSITION_ALREADY_MANAGED, "blockers": []}
-    if norm_type and norm_type != "EXTERNAL":
-        return {"disposition": DISPOSITION_BLOCKED, "blockers": [BLOCKER_UNEXPECTED_TABLE_TYPE]}
-
-    results = []
-    if uniform_iceberg_enabled and not supports_truncate_uniform:
-        results.append(_elig.check_result(
-            1, "runtime_truncate_uniform", _elig.CHECK_FAIL,
-            f"UniForm table needs DBR {_elig.MIN_DBR_TRUNCATE_UNIFORM[0]}."
-            f"{_elig.MIN_DBR_TRUNCATE_UNIFORM[1]}+/Serverless",
-            blocker="runtime_below_17_2_uniform",
-        ))
-    try:
-        ok, err = bool(spark.sql(f"DESCRIBE DETAIL {full_name_bt}").collect()), None
-    except Exception as exc:  # noqa: BLE001
-        ok, err = False, str(exc)
-    if not ok:
-        results.append(_elig.describe_detail_check(ok, err))
-    if has_path_based_access:
-        results.append(_elig.check_result(
-            3, "name_based_access", _elig.CHECK_FAIL, "path-based access",
-            blocker="path_based_access_must_be_fixed_first",
-        ))
-    if path_redirect_held:
-        results.append(_elig.check_result(
-            3, "path_redirect_opt_in", _elig.CHECK_FAIL,
-            "Databricks path consumer without a valid redirect opt-in",
-            blocker=_pa.BLOCKER_REDIRECT_CHECK,
-        ))
-    if managed_location_status == _loc.ML_NOT_CONFIGURED:
-        results.append(_elig.check_result(
-            12, "managed_location_configured", _elig.CHECK_FAIL,
-            "no managed location on the schema, catalog, or metastore",
-            blocker=_loc.NOTE_NO_MANAGED_LOCATION,
-        ))
-    elif managed_location_status == _loc.ML_UNRESOLVED:
-        results.append(_elig.check_result(
-            12, "managed_location_configured", _elig.CHECK_FAIL,
-            "could not prove a managed location exists (permission/availability) — "
-            "fail-closed before SET MANAGED", blocker=_loc.NOTE_MANAGED_LOCATION_UNRESOLVED,
-        ))
-    if recent_compaction:
-        results.append(_elig.check_result(
-            5, "compaction_activity", _elig.CHECK_FAIL,
-            "recent OPTIMIZE/compaction detected — pause it for the conversion window",
-            blocker="recent_compaction_activity",
-        ))
-    if recent_write:
-        results.append(_elig.check_result(
-            6, "write_activity", _elig.CHECK_FAIL,
-            "recent write commit detected — a writer is active; wait for an idle window "
-            "(opportunistic-convert prediction lost the race)",
-            blocker="recent_write_activity",
-        ))
-    if recent_vacuum:
-        results.append(_elig.check_result(
-            7, "vacuum_activity", _elig.CHECK_FAIL,
-            "recent VACUUM detected — a concurrent VACUUM deletes files during SET MANAGED; "
-            "pause it for the conversion window",
-            blocker="recent_vacuum_activity",
-        ))
-    state, blockers = _elig.finalize_dry_run_state(results)
-    disposition = DISPOSITION_READY if state == _elig.STATE_DRY_RUN_OK else DISPOSITION_BLOCKED
-    return {"disposition": disposition, "blockers": blockers}
+    props, detail_failure = _read_detail(spark, full_name_bt) if tbl_type == "EXTERNAL" else (None, None)
+    blockers = _metadata_blockers(
+        table_type=tbl_type, detail_failure=detail_failure, live_uniform=_live_uniform(props),
+        uniform_iceberg_enabled=uniform_iceberg_enabled, supports_truncate_uniform=supports_truncate_uniform,
+        has_path_based_access=has_path_based_access, path_redirect_held=path_redirect_held,
+        managed_location_status=managed_location_status,
+    )
+    disposition = DISPOSITION_BLOCKED if blockers else DISPOSITION_READY
+    return apply_activity({"disposition": disposition, "blockers": blockers},
+                          compaction=recent_compaction, write=recent_write, vacuum=recent_vacuum)
 
 
 def execute_set_managed(spark, command: str) -> None:
@@ -454,8 +547,7 @@ def execute_set_managed(spark, command: str) -> None:
 
 def verify_managed(spark, full_name_bt: str) -> bool:
     """DESCRIBE EXTENDED -> Type == MANAGED."""
-    rows = spark.sql(f"DESCRIBE EXTENDED {full_name_bt}").collect()
-    return is_type_managed(rows)
+    return _read_table_type(spark, full_name_bt) == "MANAGED"
 
 
 def execute_unset_managed(spark, full_name_bt: str) -> None:
@@ -465,5 +557,4 @@ def execute_unset_managed(spark, full_name_bt: str) -> None:
 
 def verify_external(spark, full_name_bt: str) -> bool:
     """DESCRIBE EXTENDED -> Type == EXTERNAL."""
-    rows = spark.sql(f"DESCRIBE EXTENDED {full_name_bt}").collect()
-    return is_type_external(rows)
+    return _read_table_type(spark, full_name_bt) == "EXTERNAL"

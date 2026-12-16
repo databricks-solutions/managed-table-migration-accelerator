@@ -14,7 +14,8 @@ Design invariants (mirroring ``actions.py`` / ``compaction.py``):
   StructType, and the row builder.
 - **Deterministic identity.** ``ledger_key = op_kind|scope_ref|target`` so re-running the
   freeze stage MERGEs onto the same ledger row (idempotent; pausing a paused job is a no-op).
-- **Never hard-delete.** A completed freeze flips ``FROZEN -> UNFROZEN`` (audit trail kept).
+- **Intent before effect.** Pending work retains its original snapshot until verified
+  restoration. A preview never replaces a real operation.
 - **Never touch the checkpoint.** ``checkpoint_location`` is captured only as EVIDENCE that
   it was left untouched; streams are restarted from their own checkpoint and pipelines are
   restarted with ``full_refresh=False`` (a full refresh reprocesses from scratch).
@@ -29,6 +30,7 @@ from __future__ import annotations
 
 import time
 from typing import Iterable, Optional
+from uuid import uuid4
 
 from . import actions as _ac
 from . import concurrency as _cc
@@ -68,7 +70,9 @@ PAUSE_UNPAUSED = "UNPAUSED"
 
 # Ledger lifecycle status (executor-owned end to end).
 LEDGER_PLANNED = "PLANNED"    # dry-run: op planned + prior state captured, no API call made
-LEDGER_FROZEN = "FROZEN"      # freeze applied and (best-effort) verified
+LEDGER_FREEZE_PENDING = "FREEZE_PENDING"
+LEDGER_FROZEN = "FROZEN"      # verification required; legacy rows may lack proof
+LEDGER_RESTORE_PENDING = "RESTORE_PENDING"
 LEDGER_UNFROZEN = "UNFROZEN"  # restored after conversion
 LEDGER_FAILED = "FAILED"      # the op errored (state persisted; stage fails loud)
 LEDGER_ROLLED_BACK = "ROLLED_BACK"  # 06_rollback stamped a verified exact-restore (RB-M4)
@@ -191,12 +195,10 @@ def po_effective_from_api_flag(flag) -> Optional[bool]:
     val = flag.get("value") if isinstance(flag, dict) else getattr(flag, "value", None)
     if val is None:
         return None
-    s = str(getattr(val, "value", val)).strip().upper()
-    if "ENABLE" in s:
-        return True
-    if "DISABLE" in s:
-        return False
-    return None
+    value = getattr(val, "value", val)
+    if not isinstance(value, str):
+        return None
+    return {"ENABLE": True, "DISABLE": False}.get(value.strip().upper())
 
 
 def read_effective_po_for_table(w, full_name: str) -> Optional[bool]:
@@ -268,7 +270,7 @@ LEDGER_COLUMNS: tuple[tuple[str, str], ...] = (
     ("plan_run_id", "STRING"),
     ("wave_id", "STRING"),
     ("dry_run", "BOOLEAN"),
-    ("status", "STRING"),              # PLANNED | FROZEN | UNFROZEN | FAILED
+    ("status", "STRING"),
     ("frozen_at", "TIMESTAMP"),
     ("frozen_by", "STRING"),
     ("unfrozen_at", "TIMESTAMP"),
@@ -276,11 +278,19 @@ LEDGER_COLUMNS: tuple[tuple[str, str], ...] = (
     ("evidence", "STRING"),
     ("notes", "STRING"),
     ("updated_at", "TIMESTAMP"),
+    ("resource_key", "STRING"),        # physical resource shared by one or more ledger keys
+    ("operation_id", "STRING"),        # immutable freeze owner for this cycle
+    ("original_json", "STRING"),       # first real snapshot of the whole resource
+    ("verified_at", "TIMESTAMP"),
+    ("restore_operation_id", "STRING"),
+    ("restore_started_at", "TIMESTAMP"),
+    ("restart_id", "STRING"),
+    ("restore_verified_at", "TIMESTAMP"),
 )
 LEDGER_COLUMN_NAMES: tuple[str, ...] = tuple(c for c, _ in LEDGER_COLUMNS)
 
 # Two-way partition (must cover LEDGER_COLUMN_NAMES exactly once): IDENTITY is set on the
-# first INSERT and preserved; MUTABLE is refreshed on every MERGE (prior-state + lifecycle).
+# first INSERT and preserved. MUTABLE includes fields set only when starting a new cycle.
 LEDGER_IDENTITY_COLUMNS = frozenset({
     "ledger_key", "action_key", "action_id", "op_kind", "scope", "catalog", "schema",
     "table_name", "full_name", "target_kind", "target_id",
@@ -289,6 +299,8 @@ LEDGER_MUTABLE_COLUMNS = frozenset({
     "prior_pause_status", "prior_po_enabled", "prior_run_id", "trigger_type",
     "checkpoint_location", "freeze_run_id", "plan_run_id", "wave_id", "dry_run", "status",
     "frozen_at", "frozen_by", "unfrozen_at", "unfrozen_by", "evidence", "notes", "updated_at",
+    "resource_key", "operation_id", "original_json", "verified_at",
+    "restore_operation_id", "restore_started_at", "restart_id", "restore_verified_at",
 })
 
 
@@ -537,67 +549,129 @@ def required_freeze_unit(source_row: dict) -> Optional[dict]:
     return None
 
 
-def _frozen_units(ledger_rows: Iterable[dict]) -> set:
-    """Set of ``(op_kind, target_id)`` that are FROZEN for real (``dry_run=false``).
+_RESTORE_OBLIGATIONS = (LEDGER_FREEZE_PENDING, LEDGER_FROZEN, LEDGER_RESTORE_PENDING, LEDGER_FAILED)
+_LEDGER_STATUSES = (*_RESTORE_OBLIGATIONS, LEDGER_PLANNED, LEDGER_UNFROZEN, LEDGER_ROLLED_BACK)
 
-    A PLANNED (dry-run) row does NOT count — nothing was actually paused. A row that has
-    been UNFROZEN also does not count (the pause has been lifted).
-    """
-    out: set = set()
-    for lr in ledger_rows or []:
-        if (lr.get("status") or "").strip().upper() != LEDGER_FROZEN:
-            continue
-        if lr.get("dry_run"):
-            continue
-        tid = lr.get("target_id")
-        out.add(((lr.get("op_kind") or "").strip().upper(),
-                 str(tid) if tid is not None else None))
-    return out
+
+def _ledger_text(value) -> bool:
+    return isinstance(value, str) and bool(value) and value == value.strip()
+
+
+def _resource_matches(row: dict, workspace_id) -> bool:
+    """Rebuild the canonical key from the operation, never from a claimed namespace."""
+    import json
+    from . import resource_claims
+
+    kind = row["op_kind"]
+    target_kind = {OP_DISABLE_PO: _ac.TARGET_NONE, OP_STOP_PIPELINE: _ac.TARGET_PIPELINE}.get(
+        kind, _ac.TARGET_JOB)
+    if row.get("target_kind") not in (None, target_kind):
+        return False
+    key = row.get("resource_key")
+    if key is None:
+        return True  # A legacy row is readable, but verified_freeze requires a key.
+    if not _ledger_text(key):
+        return False
+    try:
+        if workspace_id is None and kind != OP_DISABLE_PO:
+            parts = json.loads(key)
+            if not isinstance(parts, list) or len(parts) != 3:
+                return False
+            workspace_id = parts[0]
+        return key == resource_claims.resource_key(dict(row, target_kind=target_kind), workspace_id)
+    except (TypeError, ValueError, RecursionError):
+        return False
+
+
+def _valid_coverage_row(row: dict, workspace_id=None) -> bool:
+    """Validate the ledger's logical identity and any evidence present, including on legacy rows."""
+    import json
+    from datetime import datetime
+
+    if (not isinstance(row, dict) or row.get("op_kind") not in ALL_OPS
+            or row.get("status") not in _LEDGER_STATUSES
+            or row.get("dry_run") is not (row["status"] == LEDGER_PLANNED)):
+        return False
+    kind, target = row["op_kind"], row.get("target_id")
+    cat, sch, name = row.get("catalog"), row.get("schema"), row.get("full_name")
+    if not all(_ledger_text(part) and "." not in part for part in (cat, sch)):
+        return False
+    if kind == OP_DISABLE_PO:
+        if row.get("scope") != _ac.SCOPE_SCHEMA or target is not None or name is not None:
+            return False
+        ref = f"{cat}.{sch}"
+    else:
+        if (row.get("scope") != _ac.SCOPE_TABLE or not _ledger_text(target)
+                or not _ledger_text(name) or name.rpartition(".")[0] != f"{cat}.{sch}"
+                or not name.rpartition(".")[2]):
+            return False
+        ref = name
+    if row.get("ledger_key") != ledger_key(kind, ref, target):
+        return False
+    plan, wave = row.get("plan_run_id"), row.get("wave_id")
+    if (plan is not None or wave is not None) and not (_ledger_text(plan) and _ledger_text(wave)):
+        return False
+    if row.get("operation_id") is not None and not _ledger_text(row["operation_id"]):
+        return False
+    if row.get("verified_at") is not None and not isinstance(row["verified_at"], datetime):
+        return False
+    snapshot = row.get("original_json")
+    if snapshot is not None:
+        try:
+            if not _ledger_text(snapshot) or not isinstance(json.loads(snapshot), (dict, list)):
+                return False
+        except (ValueError, RecursionError):
+            return False
+    return _resource_matches(row, workspace_id)
+
+
+def verified_freeze(row: dict, workspace_id=None) -> bool:
+    """Stored proof only. Convert must also confirm current ownership and live suspension."""
+    return (isinstance(row, dict) and row.get("status") == LEDGER_FROZEN
+            and row.get("dry_run") is False and row.get("operation_id") is not None
+            and row.get("verified_at") is not None and row.get("resource_key") is not None
+            and _valid_coverage_row(row, workspace_id))
+
+
+def valid_coverage_ledger(rows: Iterable[dict]) -> bool:
+    """Reject duplicate obligations or conflicting active publications for one resource."""
+    seen = set()
+    active = {}
+    for row in rows:
+        if not _valid_coverage_row(row) or row["ledger_key"] in seen:
+            return False
+        seen.add(row["ledger_key"])
+        key = row.get("resource_key")
+        if key and row["status"] in _RESTORE_OBLIGATIONS:
+            publication = (row["status"], row.get("operation_id"), row.get("original_json"))
+            if active.setdefault(key, publication) != publication:
+                return False
+    return True
+
+
+def _frozen_units(ledger_rows: Iterable[dict], *, workspace_id=None) -> set:
+    """One proof per obligation, not one per physical resource."""
+    rows = list(ledger_rows or [])
+    if not valid_coverage_ledger(rows):
+        return set()
+    frozen = set()
+    for row in rows:
+        if verified_freeze(row, workspace_id):
+            kind = row["op_kind"]
+            target = (row["catalog"], row["schema"]) if kind == OP_DISABLE_PO else row["target_id"]
+            frozen.add((kind, row.get("full_name"), target))
+    return frozen
 
 
 def frozen_target_ids(ledger_rows: Iterable[dict]) -> set:
-    """Target ids that are FROZEN for real (``dry_run=false``), as non-empty strings.
+    """Target ids to protect from orphan cleanup, not proof for a coverage gate.
 
-    The pure-string adapter feeding ``actions.bracket_keys_to_obsolete``: a bracket whose
-    ``target_id`` appears here was genuinely frozen and awaits an ``05b_unfreeze`` restore, so
-    it must NOT be obsoleted as a "skipped" bracket. Reuses ``_frozen_units`` (FROZEN filter).
+    An ambiguous legacy dry_run bit cannot clear a gate, but must not discard
+    a possible restore obligation either. Exclude only explicit dry-runs.
     """
-    out: set = set()
-    for _op_kind, tid in _frozen_units(ledger_rows):
-        if tid is not None and str(tid) != "":
-            out.add(str(tid))
-    return out
-
-
-# Job-pause brackets that FREEZE a whole job's schedule/trigger. A Databricks job has a single
-# trigger, so pausing it under ANY of these stops ALL its runs.
-_JOB_SCHEDULE_PAUSE_OPS = (OP_PAUSE_JOB, OP_PAUSE_WRITER_JOB)
-
-
-def _frozen_job_ids(ledger_rows: Iterable[dict]) -> set:
-    """Job ids whose whole schedule is FROZEN-for-real under ANY job-pause bracket (``PAUSE_JOB`` or
-    ``PAUSE_WRITER_JOB``), as strings.
-
-    Used ONE-WAY by the compaction gate: a maintenance OPTIMIZE/VACUUM job is commonly attributed as
-    BOTH a compaction actor AND a writer (feature F), so the freeze may record it under
-    ``PAUSE_WRITER_JOB`` while the compaction gate looks for ``PAUSE_JOB`` (or one bracket's ledger
-    row lags after a partial/resumed freeze). The writer bracket pauses the schedule AND cancels the
-    active run, so a WRITER-frozen job is safely "compaction frozen". The reverse is deliberately NOT
-    applied — a compaction ``PAUSE_JOB`` only pauses the schedule, so it does not prove an in-flight
-    writer run was stopped (see ``writer_stop_coverage_gap``). Cross-cover is by job id ONLY — a
-    DIFFERENT job id still gaps, so no real concurrent-writer risk is masked.
-    """
-    out: set = set()
-    for lr in ledger_rows or []:
-        if (lr.get("status") or "").strip().upper() != LEDGER_FROZEN:
-            continue
-        if lr.get("dry_run"):
-            continue
-        if (lr.get("op_kind") or "").strip().upper() in _JOB_SCHEDULE_PAUSE_OPS:
-            tid = lr.get("target_id")
-            if tid is not None:
-                out.add(str(tid))
-    return out
+    return {str(r["target_id"]) for r in ledger_rows or []
+            if str(r.get("status") or "").strip().upper() in _RESTORE_OBLIGATIONS
+            and r.get("dry_run") is not True and r.get("target_id") not in (None, "")}
 
 
 def compaction_coverage_gap(
@@ -605,6 +679,7 @@ def compaction_coverage_gap(
     ledger_rows: Iterable[dict],
     *,
     absent_target_ids: Optional[Iterable] = None,
+    workspace_id=None,
 ) -> list[dict]:
     """Discovered schedulable compaction NOT covered by a real FROZEN ledger row (pure).
 
@@ -627,21 +702,20 @@ def compaction_coverage_gap(
     The caller MUST only pass ids DEFINITIVELY absent (a Jobs-API 404); a permission/transient
     error must leave the id OUT so the gate stays fail-closed.
     """
-    frozen = _frozen_units(ledger_rows)
-    frozen_jobs = _frozen_job_ids(ledger_rows)
+    frozen = _frozen_units(ledger_rows, workspace_id=workspace_id)
     absent = {str(t) for t in (absent_target_ids or []) if t is not None}
     gaps: dict = {}
     for s in compaction_source_rows or []:
         unit = required_freeze_unit(s)
         if unit is None:
             continue
-        key = (unit["op_kind"], unit["target_id"])
-        if key in frozen:
+        target = (s.get("catalog"), s.get("schema")) if unit["op_kind"] == OP_DISABLE_PO else unit["target_id"]
+        key = (unit["op_kind"], target)
+        member = None if unit["op_kind"] == OP_DISABLE_PO else s.get("full_name")
+        if (unit["op_kind"], member, target) in frozen:
             continue
-        # Cross-bracket: a PAUSE_JOB compaction actor is covered if the SAME job id is frozen under
-        # the writer bracket (a maintenance job attributed as BOTH compaction + writer, common with
-        # feature F). Freezing the job's schedule under either bracket stops its compaction runs.
-        if unit["op_kind"] == OP_PAUSE_JOB and unit["target_id"] in frozen_jobs:
+        # A writer stop also pauses maintenance, but only for the same table obligation.
+        if unit["op_kind"] == OP_PAUSE_JOB and (OP_PAUSE_WRITER_JOB, member, target) in frozen:
             continue
         if unit["target_id"] in absent:
             continue
@@ -658,6 +732,13 @@ def compaction_coverage_gap(
 # --------------------------------------------------------------------------- #
 # Stream-stop coverage — machine-verified "streams stopped" (parity with compaction)
 # --------------------------------------------------------------------------- #
+
+def _pipeline_stop_unit(target_id: str) -> dict:
+    return {"op_kind": OP_STOP_PIPELINE, "target_id": target_id, "unit": f"PIPELINE id={target_id}",
+            "remediation_sql": None,
+            "remediation_api": (f"Stop pipeline id={target_id} before converting — job_03c_freeze "
+                                f"(confirm_execute=true) does this and records prior state.")}
+
 
 def required_stream_stop_unit(plan_row: dict) -> Optional[dict]:
     """The concrete stop unit a ``streaming_plan`` row demands, or ``None`` if unverifiable.
@@ -676,12 +757,11 @@ def required_stream_stop_unit(plan_row: dict) -> Optional[dict]:
         return None
     jid = str(jid)
     stype = (plan_row.get("type") or "").strip().upper()
-    if stype == _st.TYPE_DLT:
-        return {"op_kind": OP_STOP_PIPELINE, "target_id": jid, "stream_type": stype,
-                "unit": f"PIPELINE id={jid}", "remediation_sql": None,
-                "remediation_api": (f"Stop pipeline id={jid} before converting — job_03c_freeze "
-                                    f"(confirm_execute=true) does this and records prior state.")}
-    if stype == _st.TYPE_STRUCTURED_STREAMING:
+    entity = plan_row.get("entity_type")
+    if stype == _st.TYPE_DLT and (entity is None or isinstance(entity, str) and _st.is_dlt_entity(entity)):
+        return dict(_pipeline_stop_unit(jid), stream_type=stype)
+    # History proves a streaming write, not that the lineage entity is a job.
+    if stype == _st.TYPE_STRUCTURED_STREAMING and _writer_is_job(plan_row):
         return {"op_kind": OP_STOP_STREAM_JOB, "target_id": jid, "stream_type": stype,
                 "unit": f"STREAM JOB id={jid}", "remediation_sql": None,
                 "remediation_api": (f"Stop streaming job id={jid} (pause schedule, cancel active "
@@ -695,6 +775,7 @@ def stream_stop_coverage_gap(
     ledger_rows: Iterable[dict],
     *,
     absent_target_ids: Optional[Iterable] = None,
+    workspace_id=None,
 ) -> list[dict]:
     """Attributed streams NOT covered by a real STOPPED ledger row (pure).
 
@@ -715,7 +796,7 @@ def stream_stop_coverage_gap(
     ``STOP_PIPELINE`` unit's pipeline id is never in this (jobs-only) set and stays required.
     Fail-closed: the caller passes only DEFINITIVELY-absent (404) ids.
     """
-    frozen = _frozen_units(ledger_rows)
+    frozen = _frozen_units(ledger_rows, workspace_id=workspace_id)
     absent = {str(t) for t in (absent_target_ids or []) if t is not None}
     gaps: dict = {}
     for s in streaming_plan_rows or []:
@@ -723,7 +804,7 @@ def stream_stop_coverage_gap(
         if unit is None:
             continue
         key = (unit["op_kind"], unit["target_id"])
-        if key in frozen:
+        if (unit["op_kind"], s.get("full_name"), unit["target_id"]) in frozen:
             continue
         if unit["op_kind"] == OP_STOP_STREAM_JOB and unit["target_id"] in absent:
             continue
@@ -747,6 +828,11 @@ def stream_stop_coverage_gap(
 _WRITER_STOPPABLE_CLASSES = frozenset({"SCHEDULED_JOB", "EVENT_JOB"})
 
 
+def _writer_is_job(row: dict) -> bool:
+    # EVENT_JOB can also be a Lakeflow pipeline. A Jobs lookup cannot waive it.
+    return row.get("entity_type") in ("JOB", "WORKFLOW")
+
+
 def required_writer_stop_unit(writer_row: dict) -> Optional[dict]:
     """The concrete stop unit a ``writer_sources`` row demands, or ``None`` if not stoppable.
 
@@ -760,6 +846,11 @@ def required_writer_stop_unit(writer_row: dict) -> Optional[dict]:
     if wc not in _WRITER_STOPPABLE_CLASSES or not jid:
         return None
     jid = str(jid)
+    entity = writer_row.get("entity_type")
+    if wc == "EVENT_JOB" and isinstance(entity, str) and _st.is_dlt_entity(entity):
+        return dict(_pipeline_stop_unit(jid), writer_class=wc)
+    if not _writer_is_job(writer_row):
+        return None
     return {"op_kind": OP_PAUSE_WRITER_JOB, "target_id": jid, "writer_class": wc,
             "unit": f"WRITER JOB id={jid}", "remediation_sql": None,
             "remediation_api": (f"Stop writer job id={jid} (pause schedule/trigger + cancel active "
@@ -772,12 +863,13 @@ def writer_stop_coverage_gap(
     ledger_rows: Iterable[dict],
     *,
     absent_target_ids: Optional[Iterable] = None,
+    workspace_id=None,
 ) -> list[dict]:
     """Attributed writer jobs NOT covered by a real STOPPED ledger row (pure).
 
     Writer counterpart of :func:`stream_stop_coverage_gap`: cross-checks every stoppable
     ``writer_sources`` row against the freeze ledger and returns units lacking a ``FROZEN``
-    (``dry_run=false``) ``OP_PAUSE_WRITER_JOB`` row. The distinct ``op_kind`` key means a
+    ``OP_PAUSE_WRITER_JOB`` row, or ``OP_STOP_PIPELINE`` for a pipeline writer. A
     compaction freeze on the same job id does NOT satisfy this gate. Deduped across tables.
 
     ``absent_target_ids`` are writer job ids proven to NO LONGER EXIST (deleted). A job that
@@ -787,7 +879,7 @@ def writer_stop_coverage_gap(
     The caller MUST only pass ids DEFINITIVELY absent (a 404 from the Jobs API); a
     permission/transient error must leave the id OUT of this set so the gate stays fail-closed.
     """
-    frozen = _frozen_units(ledger_rows)
+    frozen = _frozen_units(ledger_rows, workspace_id=workspace_id)
     absent = {str(t) for t in (absent_target_ids or []) if t is not None}
     gaps: dict = {}
     for w in writer_rows or []:
@@ -795,14 +887,14 @@ def writer_stop_coverage_gap(
         if unit is None:
             continue
         key = (unit["op_kind"], unit["target_id"])
-        if key in frozen:
+        if (unit["op_kind"], w.get("full_name"), unit["target_id"]) in frozen:
             continue
         # NB: intentionally NOT cross-satisfied by a compaction PAUSE_JOB freeze on the same job id
         # (see test_writer_stop_gap_not_satisfied_by_compaction_freeze_on_same_job). PAUSE_JOB only
         # pauses the SCHEDULE; the writer bracket also CANCELS the active run, so a compaction freeze
         # does not prove an in-flight writer run was stopped. The reverse IS safe (writer-freeze
         # cancels the run + pauses the schedule -> covers compaction) and is applied there.
-        if unit["target_id"] in absent:
+        if unit["op_kind"] == OP_PAUSE_WRITER_JOB and unit["target_id"] in absent:
             continue
         g = gaps.get(key)
         if g is None:
@@ -830,11 +922,10 @@ def freeze_staleness(frozen_at, now=None, max_age_hours: float = 72.0) -> dict:
         return {"stale": False, "age_hours": None, "reason": "no frozen_at recorded"}
     from datetime import datetime, timezone
 
-    def _aware(dt):
-        return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt
-
-    now = _aware(now) if now is not None else datetime.now(timezone.utc)
-    age = (now - _aware(frozen_at)).total_seconds() / 3600.0
+    now = now if now is not None else datetime.now(timezone.utc)
+    if frozen_at.utcoffset() is None or now.utcoffset() is None:
+        return {"stale": False, "age_hours": None, "reason": "ambiguous freeze timestamp"}
+    age = (now.astimezone(timezone.utc) - frozen_at.astimezone(timezone.utc)).total_seconds() / 3600.0
     if age < 0:
         age = 0.0
     if age >= max_age_hours:
@@ -1003,6 +1094,16 @@ def build_ledger_row(
     freeze_run_id: Optional[str] = None,
     frozen_at=None,
     frozen_by: Optional[str] = None,
+    unfrozen_at=None,
+    unfrozen_by: Optional[str] = None,
+    resource_key: Optional[str] = None,
+    operation_id: Optional[str] = None,
+    original_json: Optional[str] = None,
+    verified_at=None,
+    restore_operation_id: Optional[str] = None,
+    restore_started_at=None,
+    restart_id: Optional[str] = None,
+    restore_verified_at=None,
     evidence: Optional[str] = None,
     notes: Optional[str] = None,
     updated_at=None,
@@ -1032,8 +1133,16 @@ def build_ledger_row(
         "status": status,
         "frozen_at": frozen_at,
         "frozen_by": frozen_by,
-        "unfrozen_at": None,
-        "unfrozen_by": None,
+        "unfrozen_at": unfrozen_at,
+        "unfrozen_by": unfrozen_by,
+        "resource_key": resource_key,
+        "operation_id": operation_id,
+        "original_json": original_json,
+        "verified_at": verified_at,
+        "restore_operation_id": restore_operation_id,
+        "restore_started_at": restore_started_at,
+        "restart_id": restart_id,
+        "restore_verified_at": restore_verified_at,
         "evidence": evidence,
         "notes": notes,
         "updated_at": updated_at,
@@ -1063,7 +1172,7 @@ def freeze_ledger_open_view_fqn(manifest_catalog: str, manifest_schema: str) -> 
 
 
 def create_freeze_ledger_open_view_sql(manifest_catalog: str, manifest_schema: str) -> str:
-    """Currently-frozen ledger rows (awaiting restore) + planned dry-run previews."""
+    """Recoverable work, including uncertain effects, plus failures and previews."""
     view = freeze_ledger_open_view_fqn(manifest_catalog, manifest_schema)
     tbl = freeze_ledger_fqn(manifest_catalog, manifest_schema)
     return f"""CREATE OR REPLACE VIEW {view} AS
@@ -1071,11 +1180,14 @@ SELECT
   ledger_key, action_key, op_kind, scope, catalog, schema, table_name, full_name,
   target_kind, target_id, prior_pause_status, prior_po_enabled, prior_run_id,
   trigger_type, checkpoint_location, freeze_run_id, plan_run_id, wave_id, dry_run,
-  status, frozen_at, frozen_by, evidence, notes, updated_at
+  status, frozen_at, frozen_by, evidence, notes, updated_at,
+  resource_key, operation_id, original_json, verified_at,
+  restore_operation_id, restore_started_at, restart_id, restore_verified_at
 FROM {tbl}
-WHERE status IN ('{LEDGER_PLANNED}', '{LEDGER_FROZEN}', '{LEDGER_FAILED}')
+WHERE status IN ('{LEDGER_PLANNED}', '{LEDGER_FROZEN}', '{LEDGER_FAILED}',
+                 '{LEDGER_FREEZE_PENDING}', '{LEDGER_RESTORE_PENDING}')
 ORDER BY
-  CASE status WHEN '{LEDGER_FAILED}' THEN 0 WHEN '{LEDGER_FROZEN}' THEN 1 ELSE 2 END,
+  CASE status WHEN '{LEDGER_FAILED}' THEN 0 WHEN '{LEDGER_PLANNED}' THEN 2 ELSE 1 END,
   catalog, schema, table_name, op_kind"""
 
 
@@ -1084,9 +1196,7 @@ ORDER BY
 # --------------------------------------------------------------------------- #
 
 def freeze_ledger_struct_type():
-    # Returns None when pyspark is unavailable (off-cluster unit imports); the only caller,
-    # merge_ledger_rows, runs exclusively on-cluster where pyspark is present, so None is
-    # unreachable in production — the guard just lets this module import without Spark.
+    # Allow Spark-free unit imports. Writers supply this explicit schema on-cluster.
     try:
         from pyspark.sql.types import (
             BooleanType,
@@ -1129,6 +1239,59 @@ def ensure_freeze_ledger_view(spark, manifest_catalog: str, manifest_schema: str
     spark.sql(create_freeze_ledger_open_view_sql(manifest_catalog, manifest_schema))
 
 
+def _same_ledger_fields(columns):
+    return " AND ".join(f"t.{c} <=> s.{c}" for c in LEDGER_COLUMN_NAMES if c in columns)
+
+
+def _require_ledger_match(result, keys, phase):
+    if len(result) != len(keys) or {r["ledger_key"] for r in result if r["ok"]} != keys:
+        raise RuntimeError(f"Freeze ledger {phase} failed: missing, duplicate or changed obligation")
+
+
+def _merge_ledger(spark, fqn, rows, *, guard, update, insert, check, args=(),
+                  max_attempts=5, sleep=time.sleep):
+    keys = {r.get("ledger_key") for r in rows}
+    if len(keys) != len(rows) or any(not isinstance(k, str) or not k.strip() for k in keys):
+        raise ValueError("Missing or duplicate freeze ledger key")
+    view = f"_freeze_ledger_{uuid4().hex}"
+    on = "t.ledger_key = s.ledger_key"
+    assignments = ", ".join(f"t.{c} = s.{c}" for c in LEDGER_COLUMN_NAMES if c in update)
+    sql = (f"MERGE INTO {fqn} AS t USING {view} AS s ON {on} "
+           f"WHEN MATCHED AND {guard} THEN UPDATE SET {assignments}")
+    if insert:
+        names = ", ".join(LEDGER_COLUMN_NAMES)
+        values = ", ".join(f"s.{c}" for c in LEDGER_COLUMN_NAMES)
+        sql += f" WHEN NOT MATCHED THEN INSERT ({names}) VALUES ({values})"
+
+    def verify(condition, phase, params=()):
+        # Compare in Spark, including nullable timestamps, without a driver timezone round trip.
+        query = (f"SELECT s.ledger_key, ({condition}) AS ok FROM {view} AS s "
+                 f"LEFT JOIN {fqn} AS t ON {on}")
+        _require_ledger_match(spark.sql(query, args=list(params)).collect(), keys, phase)
+
+    source = [{c: row.get(c) for c in LEDGER_COLUMN_NAMES} for row in rows]
+    spark.createDataFrame(source, schema=freeze_ledger_struct_type()).createOrReplaceTempView(view)
+    try:
+        if check:
+            verify(f"t.ledger_key IS NULL OR ({guard})" if insert else guard, "precondition", args)
+        _cc.run_with_conflict_retry(
+            lambda: spark.sql(sql, args=list(args)) if args else spark.sql(sql),
+            max_attempts=max_attempts, sleep=sleep,
+        )
+        if check:
+            verify(_same_ledger_fields(LEDGER_COLUMN_NAMES), "readback")
+    finally:
+        spark.catalog.dropTempView(view)
+
+
+_RESTORE_FIELDS = {"restore_operation_id", "restore_started_at", "restart_id", "restore_verified_at"}
+_PROOF_FIELDS = {"operation_id", "original_json", "verified_at"} | _RESTORE_FIELDS
+_PREVIEW = (f"t.status = '{LEDGER_PLANNED}' AND t.dry_run = true AND "
+            + " AND ".join(f"t.{c} IS NULL" for c in sorted(_PROOF_FIELDS)))
+_LEGACY = "dry_run = false AND " + " AND ".join(
+    f"{c} IS NULL" for c in sorted(_PROOF_FIELDS | {"resource_key"}))
+
+
 def merge_ledger_rows(
     spark,
     manifest_catalog: str,
@@ -1138,78 +1301,226 @@ def merge_ledger_rows(
     max_attempts: int = 5,
     sleep=time.sleep,
 ) -> int:
-    """Idempotently MERGE ledger rows on ``ledger_key`` (refresh MUTABLE columns on match).
+    """Refresh previews only. Unowned legacy fixture rows are insert-only, never proof.
 
-    Retries transient row-level write conflicts (ConcurrentAppend/DeleteRead/DeleteDelete)
-    so parallel bulk-convert waves writing DISJOINT ledger rows never fail spuriously;
-    metadata/protocol conflicts are NOT retried (schema drift must fail loud). Mirrors
-    ``manifest.merge_manifest_columns``.
+    Returns the input count, not confirmation of publication. Real operations must use
+    ``publish_ledger_rows`` under the physical resource claim.
     """
     if not rows:
         return 0
-    fqn = freeze_ledger_fqn(manifest_catalog, manifest_schema)
-    df = spark.createDataFrame(
-        [{name: r.get(name) for name in LEDGER_COLUMN_NAMES} for r in rows],
-        schema=freeze_ledger_struct_type(),
-    )
-    src_view = "_freeze_ledger_src"
-    df.createOrReplaceTempView(src_view)
+    for row in rows:
+        preview = row.get("status") == LEDGER_PLANNED and row.get("dry_run") is True
+        legacy = (row.get("status") in (LEDGER_FROZEN, LEDGER_UNFROZEN, LEDGER_FAILED)
+                  and row.get("dry_run") is False and row.get("resource_key") is None)
+        if not (preview or legacy) or any(row.get(c) is not None for c in _PROOF_FIELDS):
+            raise ValueError("Use publish_ledger_rows for real freeze and restore operations")
+    guard = (f"{_PREVIEW} AND s.status = '{LEDGER_PLANNED}' AND s.dry_run = true "
+             f"AND {_same_ledger_fields(LEDGER_IDENTITY_COLUMNS)}")
+    _merge_ledger(spark, freeze_ledger_fqn(manifest_catalog, manifest_schema), rows,
+                  guard=guard, update=LEDGER_MUTABLE_COLUMNS, insert=True, check=False,
+                  max_attempts=max_attempts, sleep=sleep)
+    return len(rows)
 
-    update_cols = [c for c in LEDGER_COLUMN_NAMES if c in LEDGER_MUTABLE_COLUMNS]
-    set_clause = ",\n    ".join(f"t.{c} = s.{c}" for c in update_cols)
-    insert_cols = ", ".join(LEDGER_COLUMN_NAMES)
-    insert_vals = ", ".join(f"s.{c}" for c in LEDGER_COLUMN_NAMES)
 
-    merge_sql = (
-        f"""
-        MERGE INTO {fqn} AS t
-        USING {src_view} AS s
-        ON t.ledger_key = s.ledger_key
-        WHEN MATCHED THEN UPDATE SET
-            {set_clause}
-        WHEN NOT MATCHED THEN INSERT ({insert_cols})
-            VALUES ({insert_vals})
-        """
-    )
+def _validate_ledger_group(rows):
+    """One physical effect has one original snapshot, owner and restart receipt."""
+    from datetime import datetime
 
-    def _do():
-        spark.sql(merge_sql)
-        return len(rows)
+    first = rows[0]
+    status = first["status"]
+    shared = ("resource_key", "operation_id", "original_json", "status", "restore_operation_id",
+              "restore_started_at", "restart_id")
+    if not all(_ledger_text(first.get(c)) for c in ("resource_key", "operation_id", "original_json")):
+        raise ValueError("Missing resource, freeze owner or original snapshot")
+    for row in rows:
+        if (not _valid_coverage_row(row) or row["dry_run"] is not False
+                or any(row.get(c) != first.get(c) for c in shared)):
+            raise ValueError("A publication must represent one real resource operation")
+        kind, tid = row["op_kind"], row.get("target_id")
+        ref = _row_scope_ref(row.get("scope"), full_name=row.get("full_name"),
+                             catalog=row.get("catalog"), schema=row.get("schema"))
+        if row.get("action_key") != _ac.action_key(_OP_FREEZE_ACTION_KIND[kind], ref, tid):
+            raise ValueError("Ledger identity does not match the freeze action")
+        if status == LEDGER_FREEZE_PENDING:
+            if row.get("verified_at") is not None or row.get("frozen_at") is not None:
+                raise ValueError("Pending freeze cannot carry completion evidence")
+        elif row.get("verified_at") is None:
+            raise ValueError("Only a verified freeze may progress")
+        if status in (LEDGER_FREEZE_PENDING, LEDGER_FROZEN):
+            if any(row.get(c) is not None for c in _RESTORE_FIELDS | {"unfrozen_at", "unfrozen_by"}):
+                raise ValueError("Freeze publication contains restore evidence")
+        else:
+            if (not _ledger_text(row.get("restore_operation_id"))
+                    or row["restore_operation_id"] == row["operation_id"]
+                    or not isinstance(row.get("restore_started_at"), datetime)):
+                raise ValueError("Restore requires a distinct owner and start time")
+            if row.get("restart_id") is not None and not _ledger_text(row["restart_id"]):
+                raise ValueError("Invalid restart receipt")
+            verified = row.get("restore_verified_at")
+            if status == LEDGER_RESTORE_PENDING and verified is not None:
+                raise ValueError("Pending restore cannot carry completion evidence")
+            if status in (LEDGER_UNFROZEN, LEDGER_ROLLED_BACK) and not isinstance(verified, datetime):
+                raise ValueError("Only a verified restore may complete")
 
-    return _cc.run_with_conflict_retry(_do, max_attempts=max_attempts, sleep=sleep)
+
+def _ledger_transition(first, previous, owner, restore_owner):
+    """Return the CAS guard, writable fields and bound parameters for this transition."""
+    status = first["status"]
+    if previous is None:
+        if owner is not None or restore_owner is not None or status != LEDGER_FREEZE_PENDING:
+            raise ValueError("A new operation must begin with FREEZE_PENDING")
+        terminal = (f"t.status IN ('{LEDGER_UNFROZEN}', '{LEDGER_ROLLED_BACK}') AND t.dry_run = false "
+                    "AND NOT (t.operation_id <=> s.operation_id) "
+                    "AND NOT (t.restore_operation_id <=> s.operation_id)")
+        guard = (f"(({_PREVIEW}) OR ({terminal})) AND {_same_ledger_fields(LEDGER_IDENTITY_COLUMNS)} "
+                 "AND (t.resource_key IS NULL OR t.resource_key <=> s.resource_key)")
+        return guard, LEDGER_MUTABLE_COLUMNS, ()
+
+    if first["operation_id"] != owner:
+        raise ValueError("Cannot change freeze owner within an operation")
+    update = {"status", "evidence", "notes", "updated_at"}
+    guard = "t.status = ? AND t.restore_operation_id <=> ?"
+    if previous == LEDGER_FREEZE_PENDING and status in (LEDGER_FREEZE_PENDING, LEDGER_FROZEN):
+        if status == LEDGER_FROZEN:
+            update |= {"verified_at", "frozen_at", "frozen_by"}
+            guard += " AND t.verified_at IS NULL"
+    elif previous in (LEDGER_FROZEN, LEDGER_UNFROZEN) and status == LEDGER_RESTORE_PENDING:
+        if first["restore_operation_id"] == restore_owner or first.get("restart_id") is not None:
+            raise ValueError("Restore requires fresh intent before restart")
+        if previous == LEDGER_FROZEN:
+            guard += " AND " + " AND ".join(f"t.{c} IS NULL" for c in sorted(_RESTORE_FIELDS))
+        else:
+            guard += " AND t.restore_operation_id IS NOT NULL AND t.restore_verified_at IS NOT NULL"
+        update |= _RESTORE_FIELDS
+    elif previous == LEDGER_RESTORE_PENDING and status in (
+        LEDGER_RESTORE_PENDING, LEDGER_UNFROZEN, LEDGER_ROLLED_BACK,
+    ):
+        if first["restore_operation_id"] != restore_owner:
+            raise ValueError("Cannot change pending restore owner")
+        update.add("restart_id")
+        guard += " AND (t.restart_id IS NULL OR t.restart_id <=> s.restart_id) AND t.restore_verified_at IS NULL"
+        if status != LEDGER_RESTORE_PENDING:
+            update |= {"restore_verified_at", "unfrozen_at", "unfrozen_by"}
+    else:
+        raise ValueError(f"Illegal freeze ledger transition: {previous} -> {status}")
+    # All non-writable fields, including the original snapshot, freeze owner and
+    # existing freeze verification, must still match the caller's input at MERGE.
+    guard += " AND " + _same_ledger_fields(set(LEDGER_COLUMN_NAMES) - update)
+    return guard, update, (previous, restore_owner)
+
+
+def publish_ledger_rows(spark, catalog, schema, rows, *, expected_status, expected_operation_id,
+                        expected_restore_operation_id=None) -> None:
+    """Publish one claimed resource group. A successful return confirms the entire readback.
+
+    The caller must hold the physical resource claim across publication and dispatch:
+    MERGE alone does not serialize competing inserts. On any failure, retain the claim
+    and reconcile before dispatching; a subset of the keys may already be durable.
+    """
+    if not rows:
+        raise ValueError("Cannot publish an empty freeze operation")
+    _validate_ledger_group(rows)
+    guard, update, args = _ledger_transition(
+        rows[0], expected_status, expected_operation_id, expected_restore_operation_id)
+    _merge_ledger(spark, freeze_ledger_fqn(catalog, schema), rows, guard=guard, update=update,
+                  insert=expected_status is None, check=True, args=args)
+
+
+_LEDGER_TIMESTAMPS = frozenset(name for name, dtype in LEDGER_COLUMNS if dtype == "TIMESTAMP")
+
+
+def ledger_projection(columns=LEDGER_COLUMN_NAMES):
+    """Shared Spark and warehouse expressions; never collect driver-local timestamps."""
+    if not columns or not set(columns) <= set(LEDGER_COLUMN_NAMES):
+        raise ValueError("Invalid freeze ledger projection")
+    return [f"unix_micros({name}) AS {name}_us" if name in _LEDGER_TIMESTAMPS else name for name in columns]
+
+
+def decode_ledger_row(row, columns=LEDGER_COLUMN_NAMES):
+    """Decode a projected ledger record with typed epoch microseconds into UTC."""
+    from .cycles import instant
+
+    row = dict(row)
+    expected = set(columns)
+    for name in expected & _LEDGER_TIMESTAMPS:
+        micros = row.pop(f"{name}_us")
+        row[name] = instant(micros)
+        if micros is not None and row[name] is None:
+            raise ValueError(f"Invalid ledger timestamp: {name}")
+    if row.keys() != expected:
+        raise ValueError("Unexpected freeze ledger projection")
+    return row
+
+
+def _collect_ledger(frame, columns):
+    records = frame.collect()
+    if not isinstance(records, list):
+        raise ValueError("Malformed freeze ledger result")
+    return [decode_ledger_row(record.asDict(), columns) for record in records]
+
+
+def collect_ledger_rows(frame, columns=LEDGER_COLUMN_NAMES):
+    """Preserve the caller's DataFrame scope and project timestamps before collection."""
+    return _collect_ledger(frame.selectExpr(*ledger_projection(columns)), columns)
+
+
+def select_ledger_rows(spark, fqn, predicate, args=()):
+    """Read Delta instants as epoch micros, never via the Spark driver's local wall clock."""
+    projection = ", ".join(ledger_projection())
+    query = f"SELECT {projection} FROM {fqn} WHERE {predicate}"
+    result = spark.sql(query, args=list(args)) if args else spark.sql(query)
+    return _collect_ledger(result, LEDGER_COLUMN_NAMES)
 
 
 def read_frozen_ledger_rows(
     spark, manifest_catalog: str, manifest_schema: str, *, where_predicate: Optional[str] = None
 ) -> list[dict]:
-    """FROZEN ledger rows awaiting restore (optionally scoped by a WHERE predicate)."""
+    """Protect live and uncertain obligations, including legacy rows. Not coverage proof."""
     fqn = freeze_ledger_fqn(manifest_catalog, manifest_schema)
+    statuses = ", ".join(f"'{s}'" for s in _RESTORE_OBLIGATIONS)
     pred = f" AND ({where_predicate})" if where_predicate else ""
-    rows = spark.sql(
-        f"SELECT * FROM {fqn} WHERE status = '{LEDGER_FROZEN}'{pred}"
-    ).collect()
-    return [r.asDict() for r in rows]
+    return select_ledger_rows(spark, fqn, f"status IN ({statuses}) AND coalesce(dry_run, false) = false{pred}")
 
 
 def read_restorable_ledger_rows(
     spark, manifest_catalog: str, manifest_schema: str, *, where_predicate: Optional[str] = None
 ) -> list[dict]:
-    """Ledger rows representing a REAL applied freeze (FROZEN or already UNFROZEN), for
-    rollback's exact-restore pass.
-
-    Unlike :func:`read_frozen_ledger_rows` (FROZEN work-to-do only), rollback runs AFTER
-    unfreeze has usually flipped the rows to UNFROZEN. ``freeze_ledger`` is never deleted and
-    the prior-state columns are retained, so the pre-migration steady state is still available
-    on UNFROZEN rows. ``dry_run = false`` excludes PLANNED dry-run rows that never paused
-    anything. Optionally scoped by a WHERE predicate (see ``scoping.wave_member_predicate``).
-    """
+    """Rollback needs both completed forward restores and interrupted, non-preview work."""
     fqn = freeze_ledger_fqn(manifest_catalog, manifest_schema)
     pred = f" AND ({where_predicate})" if where_predicate else ""
-    rows = spark.sql(
-        f"SELECT * FROM {fqn} "
-        f"WHERE status IN ('{LEDGER_FROZEN}', '{LEDGER_UNFROZEN}') AND dry_run = false{pred}"
-    ).collect()
-    return [r.asDict() for r in rows]
+    return select_ledger_rows(
+        spark, fqn, f"(status IN ('{LEDGER_FROZEN}', '{LEDGER_UNFROZEN}') "
+        f"OR status IN ('{LEDGER_FREEZE_PENDING}', '{LEDGER_RESTORE_PENDING}')) AND dry_run = false{pred}"
+    )
+
+
+def _mark_legacy(spark, fqn, keys, status, when, actor, evidence, max_attempts, sleep):
+    """Compatibility path only: never let a key-only caller close an owned operation."""
+    from datetime import datetime, timezone
+
+    if not keys:
+        return 0
+    if not all(_ledger_text(k) for k in keys) or len(set(keys)) != len(keys):
+        raise ValueError("Missing or duplicate legacy ledger key")
+    scope = "ledger_key IN (" + ", ".join("?" for _ in keys) + ")"
+    changes = {"updated_at": when or datetime.now(timezone.utc)}
+    if status == LEDGER_UNFROZEN:
+        previous = f"status = '{LEDGER_FROZEN}'"
+        changes.update(unfrozen_at=changes["updated_at"], unfrozen_by=actor)
+    else:
+        previous = f"status IN ('{LEDGER_FROZEN}', '{LEDGER_UNFROZEN}')"
+    if evidence is not None:
+        changes["evidence"] = evidence
+    args = [*changes.values(), *keys]
+    assignments = ", ".join(f"{c} = ?" for c in changes)
+    sql = (f"UPDATE {fqn} SET status = '{status}', {assignments} "
+           f"WHERE {scope} AND {previous} AND {_LEGACY}")
+    _cc.run_with_conflict_retry(lambda: spark.sql(sql, args=args), max_attempts=max_attempts, sleep=sleep)
+    matches = " AND ".join(f"{c} <=> ?" for c in changes)
+    query = (f"SELECT ledger_key, ({_LEGACY} AND status = '{status}' AND {matches}) AS ok "
+             f"FROM {fqn} WHERE {scope}")
+    _require_ledger_match(spark.sql(query, args=args).collect(), set(keys), "legacy readback")
+    return len(keys)
 
 
 def mark_unfrozen(
@@ -1217,39 +1528,9 @@ def mark_unfrozen(
     *, unfrozen_by: Optional[str] = None, unfrozen_at=None, evidence: Optional[str] = None,
     max_attempts: int = 5, sleep=time.sleep,
 ) -> int:
-    """Flip FROZEN ledger rows to UNFROZEN (never delete).
-
-    Retries transient row-level write conflicts (ConcurrentAppend/DeleteRead/DeleteDelete)
-    so parallel waves updating DISJOINT ledger rows never fail spuriously; metadata/protocol
-    conflicts are NOT retried (schema drift must fail loud). Mirrors ``merge_ledger_rows``.
-    """
-    keys = [k for k in (ledger_keys or []) if k]
-    if not keys:
-        return 0
-    from datetime import datetime, timezone
-
-    fqn = freeze_ledger_fqn(manifest_catalog, manifest_schema)
-    ts = unfrozen_at or datetime.now(timezone.utc)
-    ts_lit = ts.strftime("%Y-%m-%d %H:%M:%S")
-    quoted = ", ".join("'" + k.replace("'", "''") + "'" for k in keys)
-    by_lit = "NULL" if not unfrozen_by else "'" + unfrozen_by.replace("'", "''") + "'"
-    ev_set = ""
-    if evidence is not None:
-        ev_set = f", evidence = '{evidence.replace(chr(39), chr(39) * 2)}'"
-    update_sql = (
-        f"""
-        UPDATE {fqn}
-        SET status = '{LEDGER_UNFROZEN}', unfrozen_at = TIMESTAMP '{ts_lit}',
-            unfrozen_by = {by_lit}, updated_at = TIMESTAMP '{ts_lit}'{ev_set}
-        WHERE ledger_key IN ({quoted}) AND status = '{LEDGER_FROZEN}'
-        """
-    )
-
-    def _do():
-        spark.sql(update_sql)
-        return len(keys)
-
-    return _cc.run_with_conflict_retry(_do, max_attempts=max_attempts, sleep=sleep)
+    """Flip only unowned legacy FROZEN rows to UNFROZEN (never delete)."""
+    return _mark_legacy(spark, freeze_ledger_fqn(manifest_catalog, manifest_schema), ledger_keys,
+                        LEDGER_UNFROZEN, unfrozen_at, unfrozen_by, evidence, max_attempts, sleep)
 
 
 def mark_rolled_back(
@@ -1257,38 +1538,9 @@ def mark_rolled_back(
     *, rolled_back_at=None, evidence: Optional[str] = None,
     max_attempts: int = 5, sleep=time.sleep,
 ) -> int:
-    """Flip FROZEN|UNFROZEN ledger rows to ROLLED_BACK after a verified exact-restore (never delete).
-
-    RB-M4: a rolled-back table is EXTERNAL again, so its freeze op no longer applies. Stamping
-    ROLLED_BACK drops the row out of the runbook / freeze work-queue / staleness reads and makes a
-    later ``05b_unfreeze`` skip it. Retries transient row-level write conflicts like ``mark_unfrozen``;
-    metadata/protocol conflicts are NOT retried (schema drift must fail loud).
-    """
-    keys = [k for k in (ledger_keys or []) if k]
-    if not keys:
-        return 0
-    from datetime import datetime, timezone
-
-    fqn = freeze_ledger_fqn(manifest_catalog, manifest_schema)
-    ts = rolled_back_at or datetime.now(timezone.utc)
-    ts_lit = ts.strftime("%Y-%m-%d %H:%M:%S")
-    quoted = ", ".join("'" + k.replace("'", "''") + "'" for k in keys)
-    ev_set = ""
-    if evidence is not None:
-        ev_set = f", evidence = '{evidence.replace(chr(39), chr(39) * 2)}'"
-    update_sql = (
-        f"""
-        UPDATE {fqn}
-        SET status = '{LEDGER_ROLLED_BACK}', updated_at = TIMESTAMP '{ts_lit}'{ev_set}
-        WHERE ledger_key IN ({quoted}) AND status IN ('{LEDGER_FROZEN}', '{LEDGER_UNFROZEN}')
-        """
-    )
-
-    def _do():
-        spark.sql(update_sql)
-        return len(keys)
-
-    return _cc.run_with_conflict_retry(_do, max_attempts=max_attempts, sleep=sleep)
+    """Flip only unowned legacy FROZEN|UNFROZEN rows after verified exact-restore."""
+    return _mark_legacy(spark, freeze_ledger_fqn(manifest_catalog, manifest_schema), ledger_keys,
+                        LEDGER_ROLLED_BACK, rolled_back_at, None, evidence, max_attempts, sleep)
 
 
 # --------------------------------------------------------------------------- #
@@ -1499,27 +1751,13 @@ def retire_verified(state: Optional[str]) -> bool:
     return state in RETIRE_SATISFIED_STATES
 
 
-def _is_not_found_error(exc: Exception) -> bool:
-    """True iff ``exc`` is a definitive resource-not-found (404), not a transient/permission error.
-
-    Detected by the Databricks SDK error class name (``ResourceDoesNotExist`` / ``NotFound``) or
-    an unambiguous message, so callers can distinguish "the job is gone" from "we could not tell".
-    """
-    name = type(exc).__name__.lower()
-    if "doesnotexist" in name or "notfound" in name:
-        return True
-    msg = str(exc).lower()
-    return "does not exist" in msg or "not found" in msg or "resource_does_not_exist" in msg
-
-
 _NOT_FOUND_CLASS_NAMES = frozenset({"NotFound", "ResourceDoesNotExist"})
 _NOT_FOUND_ERROR_CODES = frozenset({"NOT_FOUND", "RESOURCE_DOES_NOT_EXIST"})
 
 
 def _is_definitive_not_found(exc: Exception) -> bool:
     """The SDK's typed not-found only: ``NotFound`` / ``ResourceDoesNotExist`` (or a subclass), or an
-    ``error_code`` of ``NOT_FOUND`` / ``RESOURCE_DOES_NOT_EXIST``. Unlike :func:`_is_not_found_error`
-    a message match is not enough — this one closes a recommendation, so a guess must stay UNKNOWN.
+    ``error_code`` of ``NOT_FOUND`` / ``RESOURCE_DOES_NOT_EXIST``. A message match is not proof.
     """
     if any(c.__name__ in _NOT_FOUND_CLASS_NAMES for c in type(exc).__mro__):
         return True
@@ -1527,35 +1765,11 @@ def _is_definitive_not_found(exc: Exception) -> bool:
 
 
 def absent_job_ids(w, job_ids: Iterable) -> set:
-    """Subset of ``job_ids`` (as strings) that DEFINITIVELY no longer exist (best-effort I/O).
-
-    Probes ``w.jobs.get`` for each id (deduped). Only ids the Jobs API reports as not-found (404)
-    are returned; a permission/transient error leaves the id OUT of the set so every caller stays
-    fail-closed. Used by ``03c_freeze`` (drop PAUSE_JOB / PAUSE_WRITER_JOB / STOP_STREAM_JOB ops for
-    deleted jobs before they 404) and ``04_convert`` (feed the compaction/stream/writer coverage
-    gates' ``absent_target_ids=...``) so a stale ``DESCRIBE HISTORY`` / lineage edge to a job deleted
-    with a prior estate never deadlocks the convert or fails the freeze.
-    """
-    ids: set = set()
-    seen: set = set()
-    for jid in job_ids or []:
-        if jid is None:
-            continue
-        jid = str(jid)
-        if jid in seen:
-            continue
-        seen.add(jid)
-        try:
-            w.jobs.get(job_id=int(jid))
-        except Exception as exc:  # noqa: BLE001 — best-effort existence probe
-            if _is_not_found_error(exc):
-                ids.add(jid)
-    return ids
+    """Gate exemptions require the same bounded, typed proof as bracket closure."""
+    return deleted_job_ids(probe_job_existence(w, job_ids))
 
 
-# Strict job existence (stale-lineage writers / brackets whose job was deleted). Unlike
-# ``absent_job_ids`` (a gate-tolerance probe that also accepts a not-found MESSAGE), this one
-# REMOVES attribution and CLOSES actions, so only the SDK's typed not-found proves a job is gone.
+# Only the SDK's typed not-found can remove attribution, skip coverage or close actions.
 JOB_PRESENT = "PRESENT"
 JOB_DELETED = "DELETED"
 JOB_UNKNOWN = "UNKNOWN"
@@ -1609,7 +1823,7 @@ def absent_writer_job_ids(w, writer_rows: Iterable[dict]) -> set:
     target_ids = []
     for wrow in writer_rows or []:
         unit = required_writer_stop_unit(wrow)
-        if unit is not None:
+        if unit is not None and _writer_is_job(wrow):
             target_ids.append(unit["target_id"])
     return absent_job_ids(w, target_ids)
 

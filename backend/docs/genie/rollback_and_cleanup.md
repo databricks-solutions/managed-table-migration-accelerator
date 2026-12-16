@@ -12,11 +12,11 @@ deployed jobs.
 
 ## The 14-day window
 
-For 14 days after a table becomes MANAGED, its old external-location data is still present, and
-that is what makes a rollback possible. The window is counted from the table's successful
-conversion (its convert audit row). Once the old data is gone there is nothing to roll back to.
-Everything in this document follows from that window: rollback only inside it, cleanup only after
-it, and nothing that deletes the old data while it is open.
+Use the current manifest cycle's unique conversion intent and success for the
+same UC table ID and original Delta snapshot. Rollback requires UTC time **before**
+intent start + 336 hours. VACUUM requires **after** verified success end + 336
+hours. Neither is allowed at equality, in the gap or with ambiguous evidence.
+Verify the `mtm_recovery: cycle-v1` deployment before previewing either job.
 
 ## Rolling back a table or a wave
 
@@ -26,23 +26,25 @@ Rollback (`job_06_rollback`) reverses a conversion by issuing:
 ALTER TABLE <catalog>.<schema>.<table> UNSET MANAGED;
 ```
 
-- **Manual and human-only.** There is no schedule and no trigger behind it, and it **requires a
-  reason**, recorded in the audit trail so the estate always shows why a table was reverted.
-- **Selector.** One table (`full_name`) or one wave (`plan_run_id` + `wave_id`); `full_name` wins
-  if both are given. A wave rollback derives its targets from the recorded **conversion history**
+- **Manual only.** A blank `expected_recovery_digest` previews only. Review every
+  member, then supply the proposed digest and a reason with the same selector.
+- **Selector.** One table (`full_name`) or one wave (`plan_run_id` + `wave_id`), never both.
+  A wave rollback derives its targets from the recorded **conversion history**
   — the audit rows of tables that actually converted under that pin — not from the current plan,
   so a re-plan cannot misdirect it.
-- **Preconditions.** The table is `CONVERTED` or `VALIDATED`, its successful conversion is at most
-  14 days old, and the job runs on Serverless or DBR 17.3 LTS+ (see
+- **Preconditions.** Fresh rollback requires an unclaimed `CONVERTED` or `VALIDATED`
+  table, matching live identity and authority, stopped streams, an open rollback
+  window and Serverless or DBR 17.3 LTS+ (see
   [Platform reference](platform_reference.md)). By default it refuses, before any `UNSET MANAGED`,
   to act on a table whose catalog another workspace owns (`require_owning_workspace=true`;
   `owning_workspace` asserts this workspace owns it), because an `UNSET MANAGED` from a non-owning
   workspace is as dangerous as the convert.
-- **Per table, fail loud.** Tables roll back independently, so a wave can partly roll back. A
-  failure becomes `BLOCKED`, its audit row is written, and the job raises. The terminal `ROLLBACK`
-  audit row is written before the terminal manifest state. A crash between `UNSET MANAGED` and those
-  writes can leave a table in `ROLLING_BACK`; a re-run selects only `CONVERTED`/`VALIDATED` tables,
-  so such a table needs inspection by hand.
+- **Partial outcomes.** The job reads back unique receipts and compares claims and
+  prior history in one audit snapshot at each check. A wave can partly roll back.
+  If a claim remains, inspect the worker and live object. Never replay blindly.
+  Explicit recovery requires one table and the interrupted `recover_operation_id`
+  on both runs. A verified EXTERNAL rollback can finish without another `UNSET`;
+  retry on MANAGED requires fresh consent and all gates.
 - **After it.** The table is `ROLLED_BACK` (EXTERNAL again). Rollback clears the table's
   clustering-step stamp (`optimize_run_at`, `optimize_po_declined`), so a re-conversion is offered
   that step again. Converting it again is not an automatic inverse: it goes through a new dry run
@@ -71,8 +73,7 @@ trail proves the step applied it and the live table still shows it:
   OPTIMIZATION`. PO that was on only by *inheritance* (nothing changed per table) needs no undo, and
   it never hides the clustering reversal.
 - **Liquid clustering.** Rollback restores the layout the step **recorded before acting**: the
-  `ENABLE_AUTO_LIQUID` audit row's `from_state`, counting only rows after the table's latest
-  successful convert.
+  `ENABLE_AUTO_LIQUID` audit row's `from_state` for the proven current cycle.
   - No clustering before (a ZORDERed table included, since ZORDER is not clustering) →
     `ALTER TABLE … CLUSTER BY NONE`.
   - Manual clustering keys before (switched to AUTO by the step) → `ALTER TABLE … CLUSTER BY
@@ -80,16 +81,15 @@ trail proves the step applied it and the live table still shows it:
   - A failed ZORDER pair whose keys were left behind → those keys are removed too.
   - Partitioned or already on AUTO before, or a live layout that cannot be read → **manual**, left
     for a human (fail-closed).
-  - Audit rows written before the step recorded `from_state` fall back to the profiler's
-    pre-migration layout: a clean table gets `CLUSTER BY NONE`, anything else stays manual, and a
-    table whose AUTO is already off is a no-op.
+  - Missing or conflicting cycle evidence requires inspection. A profiler snapshot
+    alone cannot authorize reversal.
 
   A clustering reversal is **verified by a live re-read**: AUTO off and exactly the expected keys.
   `CLUSTER BY NONE` does not remove the `clustering`, `domainMetadata` and `rowTracking` table
   features clustering added.
 
 Both reversals are metadata-only (no data rewrite or delete). Verified reversals mark the paired
-`ENABLE_*` items obsolete; errors are audited and never fail the rollback. Set
+`ENABLE_*` items obsolete; unresolved work can leave the table `ROLLING_BACK`. Set
 `reconcile_finalize=false` to leave those changes in place. How the step chose each table's
 clustering is in [Finish steps](finish_steps.md).
 
@@ -104,15 +104,14 @@ Optimization:
 - **Predictive Optimization is off.** There is no automatic delete, so the cleanup stage
   (`job_07_post_convert_cleanup`) runs a VACUUM to remove the old data once the window has closed.
 
-The cleanup stage is scheduled daily (09:00 America/Chicago) but **paused by default**; an operator
-unpauses it deliberately. It acts only on `VALIDATED` tables whose known conversion time is at least
-14 days old, capped by `max_tables` (default 50) per run. It reads the freeze records when deciding
-whether PO was really on, so a schema that was mid-freeze (its PO temporarily disabled for the
-conversion) is treated as PO-on and is **not** VACUUMed prematurely. A table PO still maintains is
-skipped; the deploy-fixed `force_vacuum_po_tables` (default `false`) is the only way to VACUUM one,
-so a run-now click can never blanket-VACUUM PO-managed tables. A per-table VACUUM failure leaves the
-table `VALIDATED` for a retry and does not fail the run. A cleaned table is `CLEANED`, which is
-terminal, and the removal is irreversible: it ends rollback.
+Run now requires one exact `full_name`. Estate scope requires a blank name,
+`allow_estate_cleanup=true` and a verified scheduled run, not a repair. The
+daily 09:00 America/Chicago schedule is paused by default. `max_tables` (default
+50) covers all work. `confirm_vacuum=true` is required even on a schedule.
+VACUUM needs an unclaimed `VALIDATED` table past the later deadline, the same
+MANAGED object and live PO off with no unresolved freeze. There is no force
+option. Verified cleanup publishes `CLEANED`. An uncertain outcome fails the run
+and can retain the claim; inspect it instead of retrying.
 
 ## Revoking the convert grants at cleanup
 
@@ -126,18 +125,15 @@ never changes, so there is no owner to restore.
 - The revoke has its own `confirm_execute` (default `false`, a dry run that prints the exact
   `REVOKE`s), independent of the VACUUM.
 - It revokes **only** what Authorize added; a privilege the identity held before is never revoked.
-- A schema or catalog grant recorded for several tables is revoked once, only after every one of
-  them is `CLEANED` or `ROLLED_BACK`; until then it prints as `[HELD]`.
+- Every covered table must be unclaimed, `CLEANED` or `ROLLED_BACK` and within
+  scope and budget, including tables without their own grant rows.
 - Each revoke is audited first (`REVOKE_PRIVILEGE`), verified with `SHOW GRANTS`, and only then flips
-  the ledger `GRANTED → REVOKED` and closes the table's `RESTORE_OWNERSHIP` item. An unverified or
-  failed revoke stays `GRANTED` and the run raises after both sections; revoking again is a no-op.
-- Residuals: a table PO still maintains (VACUUM skipped) also waits for its revoke, and a dropped
-  table's recorded schema or catalog grant is never revoked automatically; revoke either from the
-  runbook's exact statements.
-
-Tables changed under the older ownership model (legacy `LEASED` rows) are still restored to their
-captured `prior_owner` at cleanup, and a table whose prior owner was never captured stays manual
-rather than being handed to an invented owner.
+  the ledger `GRANTED → REVOKED`. An unverified revoke stays `GRANTED` and fails the run.
+- The installer separately revokes installer `MANAGE` and records it in the ledger.
+  A later `07` reconciles the matching reminder within scope, even with both approvals off.
+- Legacy `LEASED` rows lack immutable UC table IDs. The name and recorded owners
+  cannot prove which object was leased. `07` leaves these leases and their
+  `RESTORE_OWNERSHIP` actions open for manual review; it never transfers ownership.
 
 ## The one rule: never VACUUM inside the 14-day window
 

@@ -82,7 +82,11 @@ def require_submitted_review(snapshot, run, claim, *, job_id, run_id, workspace_
         _match(params.get(key), value=value)
     effective = {k: v.get("value", v.get("default")) for k, v in params.items()}
     _match(effective, allow_unreviewed="false", target_schema="", bucket="")
-    _require(all(k in submitted or effective[k] == v.get("default") for k, v in params.items()),
+    # `operator` is server-injected attribution on an app/MCP launch (jobs.md). It may only name the
+    # identity Jobs recorded as this run's creator; any other value is an override.
+    creator = run.get("creator_user_name")
+    stamped = {"operator"} if creator and effective.get("operator") == creator else set()
+    _require(all(k in submitted or k in stamped or effective[k] == v.get("default") for k, v in params.items()),
              "unexpected pilot parameter override")
     _match(claim, action="LIFECYCLE_CLAIM", phase="STARTED", from_state=member["state"],
            full_name=member["full_name"], job_id=str(job_id), job_run_id=str(run_id),

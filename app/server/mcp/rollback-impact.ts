@@ -21,6 +21,18 @@ function timestampMicros(value: string): string | null {
   return Number.isFinite(ms) ? String(BigInt(ms) * 1000n + BigInt(fraction.padEnd(6, '0'))) : null;
 }
 
+// The warehouse JSON result renders TIMESTAMP to milliseconds while *_us keeps the exact
+// microseconds the digest binds. A display must equal those microseconds truncated to the
+// fractional digits it carries: never rounded, and exact when it shows all six.
+function displayMatches(display: string | null, us: string | null): boolean {
+  if (display === null || us === null) return false;
+  const shown = timestampMicros(display);
+  const digits = /\.(\d{1,6})/.exec(display)?.[1].length ?? 0;
+  if (shown === null || !/^(?:0|[1-9]\d{0,17})$/.test(us)) return false;
+  const unit = 10n ** BigInt(6 - digits);
+  return BigInt(shown) === BigInt(us) - (BigInt(us) % unit);
+}
+
 // Project only the evidence for display. Never leak a row's digest as a proposal.
 const memberSchema = z.object({
   full_name: recoveryTable, state: text,
@@ -94,8 +106,8 @@ function consistent(m: Member, scope: RollbackScope, row: Record<string, unknown
   }
   if (!m.conversion_cycle_id || !m.uc_table_id || BigInt(m.rollback_deadline_us) > BigInt(m.cleanup_deadline_us)
     || BigInt(m.cleanup_deadline_us) - 1_209_600_000_000n > BigInt(evaluated)
-    || timestampMicros(m.rollback_deadline) !== m.rollback_deadline_us
-    || timestampMicros(m.cleanup_deadline) !== m.cleanup_deadline_us) return false;
+    || !displayMatches(m.rollback_deadline, m.rollback_deadline_us)
+    || !displayMatches(m.cleanup_deadline, m.cleanup_deadline_us)) return false;
   if (m.disposition === 'SUPERSEDED') return !!scope.wave_id && m.reason === 'different_current_cycle';
   if (m.disposition === 'ALREADY_ROLLED_BACK') return m.state === 'ROLLED_BACK' && m.reason === 'already_rolled_back';
   if (m.disposition === 'EXPIRED' || m.disposition === 'ELIGIBLE') {

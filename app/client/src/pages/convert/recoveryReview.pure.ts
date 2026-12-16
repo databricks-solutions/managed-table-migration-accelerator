@@ -48,6 +48,17 @@ function instant(value: string | null) {
   return { us: BigInt(ms) * 1000n + BigInt(digits), iso: new Date(ms).toISOString().replace('.000Z', `.${digits}Z`) };
 }
 
+// The warehouse renders TIMESTAMP to milliseconds while *_us keeps the exact microseconds the
+// digest binds. Accept a display only if it equals those microseconds truncated to the digits it
+// shows (never rounded; exact at six digits), then use the exact microseconds.
+function exactBound(display: string | null, us: string | null): bigint | undefined {
+  const shown = instant(display);
+  if (!shown || us === null || !/^(?:0|[1-9]\d{0,17})$/.test(us)) return undefined;
+  const digits = /\.(\d{1,6})/.exec(display ?? '')?.[1].length ?? 0;
+  const exact = BigInt(us);
+  return shown.us === exact - (exact % 10n ** BigInt(6 - digits)) ? exact : undefined;
+}
+
 export function utcTime(value: string | null): string | null {
   return instant(value)?.iso ?? null;
 }
@@ -104,10 +115,9 @@ export function readRecoveryReview(selected: RollbackSelector, value: unknown): 
       evaluatedUs === null || m.evaluated_at !== members[0].evaluated_at) return null;
     names.add(key);
     counts[m.disposition]++;
-    const rollback = instant(m.rollback_deadline)?.us;
-    const cleanup = instant(m.cleanup_deadline)?.us;
-    if (rollback === undefined || cleanup === undefined || rollback > cleanup ||
-      rollback.toString() !== m.rollback_deadline_us || cleanup.toString() !== m.cleanup_deadline_us) {
+    const rollback = exactBound(m.rollback_deadline, m.rollback_deadline_us);
+    const cleanup = exactBound(m.cleanup_deadline, m.cleanup_deadline_us);
+    if (rollback === undefined || cleanup === undefined || rollback > cleanup) {
       if (m.disposition !== 'UNVERIFIABLE' || [m.rollback_deadline, m.cleanup_deadline,
         m.rollback_deadline_us, m.cleanup_deadline_us].some((v) => v !== null)) return null;
       consistent = false;

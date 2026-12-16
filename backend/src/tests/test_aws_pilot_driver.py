@@ -369,6 +369,26 @@ def test_same_wave_cannot_substitute_another_launch_or_default(executed, key, va
         p.proof(snap, 31)
 
 
+@pytest.mark.parametrize("operator,creator,ok", [
+    ("op@example.invalid", "op@example.invalid", True),   # app/MCP server stamp for the launching user
+    ("other@example.invalid", "op@example.invalid", False),
+    ("op@example.invalid", None, False),
+    ("", "op@example.invalid", True),                      # blank = the job default
+])
+def test_server_injected_operator_must_name_the_run_creator(executed, operator, creator, ok):
+    # A UI or MCP launch adds `operator` server-side (jobs.md). It attributes the run; it may only
+    # name the identity Jobs records as the run creator, never another person.
+    p, snap, run, _ = executed
+    run["job_parameters"].append(dict(name="operator", default="", **({"value": operator} if operator else {})))
+    if creator:
+        run["creator_user_name"] = creator
+    if ok:
+        assert p.proof(snap, 31) == "cycle:1"
+    else:
+        with pytest.raises(ValueError):
+            p.proof(snap, 31)
+
+
 @pytest.mark.parametrize("change", ["duplicate", "missing", "default_only", "revision", "owner", "workspace",
                                     "absent_claim", "two_claims", "other_job", "other_run", "repair", "partial"])
 def test_pilot_requires_both_job_inputs_and_exact_claim(executed, change):

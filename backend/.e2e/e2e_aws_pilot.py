@@ -26,12 +26,18 @@ def require(condition, message):
         raise ValueError(message)
 
 
+# One isolation tag names every pilot resource. Default "uxpilot" keeps the original lock; a fresh
+# rehearsal sets E2E_PILOT_TAG to a never-used [a-z0-9]+ tag so nothing from an earlier pilot is reused.
+TAG = env.optional("E2E_PILOT_TAG") or "uxpilot"
+require(re.fullmatch("[a-z0-9]{3,20}", TAG), "E2E_PILOT_TAG must be 3-20 lowercase letters or digits")
+
+
 def fresh_path(base):
     base = base.rstrip("/")
     require(re.fullmatch(r"s3://[a-z0-9.-]+/[a-zA-Z0-9._/-]+", base)
             and "mtm_e2e" in base.split("/")[3:]
             and not {"", ".", ".."}.intersection(base.split("/")[3:]), "Expected an E2E S3 prefix")
-    return f"{base}/uxpilot/{uuid4().hex}"
+    return f"{base}/{TAG}/{uuid4().hex}"
 
 
 def one(rows, label):
@@ -46,10 +52,10 @@ class Pilot:
         self.schema = env.require("E2E_PILOT_SCHEMA")
         control = env.require("E2E_SCHEMA")
         require(profile == env.require("DATABRICKS_CONFIG_PROFILE")
-                and env.require("E2E_BUNDLE_TARGET") == "uxpilot"
-                and not env.optional("E2E_APP_URL") and self.app_name == "mcp-mtm-uxpilot"
-                and self.schema == "e2e_uxpilot" and control == "mtm_uxpilot_control"
-                and re.fullmatch("[a-z0-9_]+", catalog), "Expected isolated uxpilot environment")
+                and env.require("E2E_BUNDLE_TARGET") == TAG
+                and not env.optional("E2E_APP_URL") and self.app_name == f"mcp-mtm-{TAG}"
+                and self.schema == f"e2e_{TAG}" and control == f"mtm_{TAG}_control"
+                and re.fullmatch("[a-z0-9_]+", catalog), f"Expected isolated {TAG} environment")
         self.w = WorkspaceClient(profile=profile)
         self.workspace = env.require("BUNDLE_VAR_workspace_id")
         require(str(self.w.get_workspace_id()) == self.workspace, "Workspace does not match pilot pin")
@@ -59,7 +65,7 @@ class Pilot:
         self.name = f"{catalog}.{self.schema}.writer_probe"
         self.writer_name = f"{env.deployment()} :: synthetic writer"
         self.root = (f"/Workspace/Users/{self.w.current_user.me().user_name}/.bundle/"
-                     "managed-table-migration/uxpilot/files/backend/notebooks/")
+                     f"managed-table-migration/{TAG}/files/backend/notebooks/")
         resources = self.w.apps.get(self.app_name).resources
         self.ids = {r.name: int(r.job.id) for r in resources if r.job}
         review_capability.require_capability(self.w, self.ids["convert"], conductor_id=self.ids["conductor"],
@@ -228,7 +234,7 @@ class Pilot:
         history = self.j.sql(f"DESCRIBE HISTORY {self.name}")
         require([(r["version"], r["operation"]) for r in history] == [("1", "WRITE"), ("0", "CREATE TABLE AS SELECT")],
                 "Unexpected activity since fixture creation")
-        path = Path(ARTIFACTS, f"uxpilot-{snap['scope_digest']}.json")
+        path = Path(ARTIFACTS, f"{TAG}-{snap['scope_digest']}.json")
         path.parent.mkdir(exist_ok=True)
         if path.exists():
             require(json.loads(path.read_text()) == snap, "Conflicting local review")
@@ -312,7 +318,7 @@ class Pilot:
         from migration.e2e_pilot import require_finish, require_receipt
 
         self.check_conductor()
-        snap = json.loads(Path(ARTIFACTS, f"uxpilot-{digest}.json").read_text())
+        snap = json.loads(Path(ARTIFACTS, f"{TAG}-{digest}.json").read_text())
         current = self.wave("VALIDATED")
         require(snap["scope_digest"] == digest and snap["actionable"] == [self.name]
                 and all(snap[k] == current[k] for k in ("plan_run_id", "wave_id", "bucket")), "Review drift")

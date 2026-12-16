@@ -22,6 +22,11 @@ release may change job parameters or control-table columns; every such change is
   stay in the reviewed membership, and validation is still offered when owed.
   A plan written before the pilot used its real `catalog.schema` group key
   (literal `pilot`) now reads as incomplete; run the wave planner again.
+- Historical rollback review now works against a real SQL warehouse. The
+  warehouse shows deadlines to the millisecond while the review keeps exact
+  microseconds, and both the app and MCP rejected every review as incomplete.
+  A shown deadline must now match the exact value to the digits it displays;
+  the digest still binds the exact microseconds.
 - An existing plan now opens as **Current migration** in setup. Batch cards
   distinguish planned capacity from remaining work and show different warehouse
   sizes by wave. Loading has a status label, and long query errors put recovery

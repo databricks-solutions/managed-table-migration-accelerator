@@ -88,6 +88,24 @@ describe('rollback impact receipt', () => {
     expect(mixed).not.toHaveProperty('expected_recovery_digest');
   });
 
+  it('accepts the warehouse rendering timestamps at millisecond precision, checked at that precision', () => {
+    // Live fevm finding: the Statement API renders TIMESTAMP as ...39.338Z while *_us keeps ...39.338314.
+    // The digest binds the exact microseconds; the display only has to agree to the digits it carries.
+    const ms = { ...eligible, evaluated_at: '2026-01-03T00:00:00.123Z',
+      rollback_deadline: '2026-01-15T00:00:00.123Z', cleanup_deadline: '2026-01-15T00:00:19.123Z' };
+    const ok = reviewRollbackImpact(table, impactRows(table, [ms]));
+    expect(ok).toMatchObject({ complete: true, members: [{ rollback_deadline_us: '1768435200123456' }] });
+    expect(ok.expected_recovery_digest).toMatch(/^[0-9a-f]{64}$/);
+    for (const bad of [
+      { rollback_deadline: '2026-01-15T00:00:00.124Z' },          // rounded up, not truncated
+      { rollback_deadline: '2026-01-15T00:00:00.122Z' },
+      { cleanup_deadline: '2026-01-15T00:00:20.123Z' },
+      { rollback_deadline: '2026-01-15T00:00:00.123457Z' },       // full precision must still be exact
+    ]) {
+      expect(reviewRollbackImpact(table, impactRows(table, [{ ...ms, ...bad }])), JSON.stringify(bad))
+        .toMatchObject({ complete: false, members: [] });
+    }
+  });
   it('never proposes a digest for a partial, ambiguous or malformed receipt, even on a later member', () => {
     const [first, last] = impactRows(wave, [eligible, superseded]);
     for (const bad of [

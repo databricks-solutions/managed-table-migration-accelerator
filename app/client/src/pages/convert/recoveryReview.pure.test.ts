@@ -163,3 +163,16 @@ it('binds exact consent and reason to this historical pair and compares every fa
     expect(sameRecoveryReview(shown, changed!)).toBe(false);
   }
 });
+
+it('accepts the warehouse millisecond rendering, checked at that precision, and keeps exact microseconds', () => {
+  // Live fevm finding: /api/rollback/impact relays TIMESTAMP as ...00.123Z while *_us keeps ...00.123456.
+  const ms = { evaluated_at: '2026-01-03T00:00:00.123Z', rollback_deadline: '2026-01-15T00:00:00.123Z',
+    cleanup_deadline: '2026-01-15T00:00:19.123Z' };
+  const ok = review({}, ms);
+  expect(ok?.counts.ELIGIBLE).toBe(1);
+  expect(ok?.nextBoundaryUs?.toString()).toBe('1768435200123456');
+  for (const bad of [{ rollback_deadline: '2026-01-15T00:00:00.124Z' }, { rollback_deadline: '2026-01-15T00:00:00.122Z' },
+    { cleanup_deadline: '2026-01-15T00:00:20.123Z' }, { rollback_deadline: '2026-01-15T00:00:00.123457Z' }]) {
+    expect(review({}, { ...ms, ...bad }), JSON.stringify(bad)).toBeNull();
+  }
+});

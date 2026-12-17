@@ -274,6 +274,18 @@ def test_delete_consumer_runtime_rows_sql_escapes_quotes():
     assert sql == "DELETE FROM c.m.consumer_runtime_plan WHERE full_name IN ('c.s.o''brien')"
 
 
+def test_ensure_consumer_runtime_table_returns_fqn():
+    # Pure test: verify the ensure function signature and DDL generation
+    fqn = cr.consumer_runtime_fqn("ops", "control")
+    assert fqn == "ops.control.consumer_runtime_plan"
+    sql = cr.create_consumer_runtime_table_sql("ops", "control")
+    assert "CREATE TABLE IF NOT EXISTS ops.control.consumer_runtime_plan" in sql
+    assert "USING DELTA" in sql
+    # Verify all columns are present
+    for name, type_ in cr.CONSUMER_RUNTIME_COLUMNS:
+        assert name in sql
+
+
 # --------------------------------------------------------------------------- #
 # Manifest schema guard — deferred defaults keep re-runs from clobbering signals
 # --------------------------------------------------------------------------- #

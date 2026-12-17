@@ -202,8 +202,9 @@ function matchesWaveStatus(rows: Row[] | null, members: Row[], unverifiedLeases:
   return total > 0 && wave.wave_state === (n('ROLLED_BACK') === total ? 'ROLLED_BACK' : 'PLANNED');
 }
 
-/** Point-in-time advice, never a run receipt. Prefer execution even when a preview
- * is newer. Choose the observation BEFORE interpreting its verdict: UNKNOWN or
+/** Point-in-time advice, never a run receipt. wave_gate_latest.sql chooses one row per
+ * check (a current-cycle execution PASS, else the newest check). If rows still coexist
+ * (malformed input), stay conservative and prefer execution even when a preview is newer. Choose the observation BEFORE interpreting its verdict: UNKNOWN or
  * malformed evidence must not expose an older PASS. */
 function coverageOf(gateRows: Row[], planRunId: string | null, waveId: string | null, kind: string):
   { state: CoverageState; source: string | null } {

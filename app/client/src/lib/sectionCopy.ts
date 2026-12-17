@@ -296,7 +296,7 @@ const ROLLBACK_MESSAGES = {
   timing: RECOVERY_BOUNDS,
   gap: RECOVERY_GAP,
   impact: 'Rollback can return eligible tables to external storage, with partial results across a wave. It attempts to restore settings and reverse verified optimizations.',
-  pause: 'Coordinate with shared workload owners and keep maintenance paused. Stop streams and pause their triggers because rollback does not stop active streams.',
+  pause: 'Stop each writer job and stream on these tables, and keep schedules and maintenance paused. Rollback refuses while they run and never stops them for you.',
 } as const;
 
 const ROLLBACK_GUIDANCE = {

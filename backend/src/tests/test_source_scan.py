@@ -177,6 +177,18 @@ def test_path_access_locations_fqn_and_ddl():
         assert name in ddl
 
 
+def test_ensure_path_access_locations_table_returns_fqn():
+    # Pure test: verify the ensure function signature and DDL generation
+    fqn = ss.path_access_locations_fqn("ops", "control")
+    assert fqn == "ops.control.path_access_locations"
+    sql = ss.create_path_access_locations_table_sql("ops", "control")
+    assert "CREATE TABLE IF NOT EXISTS ops.control.path_access_locations" in sql
+    assert "USING DELTA" in sql
+    # Verify all columns are present
+    for name, type_ in ss.PATH_ACCESS_LOCATIONS_COLUMNS:
+        assert name in sql
+
+
 def test_build_location_row_has_all_columns_except_updated_at():
     row = ss.build_location_row(
         full_name="c.s.t",

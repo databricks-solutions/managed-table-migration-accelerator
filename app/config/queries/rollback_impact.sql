@@ -5,19 +5,27 @@
 -- @param plan_run_id STRING =
 -- @param wave_id STRING =
 -- @param recover_operation_id STRING =
--- Review one name or the entire historical success set. A missing/duplicate join, ambiguous
--- historical pair or overflow returns one incomplete receipt, NO members and NO digest.
+-- Review one name or the entire historical success set. A table re-converted after a rollback
+-- is one member, judged on its current cycle only (the cycle id is in the digest). A missing/
+-- duplicate join, unproven cycle or overflow returns one incomplete receipt, NO members and NO digest.
 -- Consumers must also check returned length = member_count (Statement API truncation).
 WITH requested AS (
   SELECT :full_name AS full_name
   WHERE :full_name <> '' AND :plan_run_id = '' AND :wave_id = ''
     AND (:recover_operation_id = '' OR :recover_operation_id REGEXP r'(?U)^[^\s,;*?{}\p{Cc}\p{Cs}]+\z')
   UNION ALL
-  SELECT full_name FROM IDENTIFIER(:catalog || '.' || :schema || '.audit_log')
-  WHERE :full_name = '' AND :recover_operation_id = '' AND action = 'CONVERT' AND phase = 'SUCCESS'
+  SELECT a.full_name FROM IDENTIFIER(:catalog || '.' || :schema || '.audit_log') a
+  WHERE :full_name = '' AND :recover_operation_id = '' AND a.action = 'CONVERT' AND a.phase = 'SUCCESS'
     AND :plan_run_id REGEXP r'(?U)^[^\s,;*?{}\p{Cc}\p{Cs}]+\z'
     AND :wave_id REGEXP r'(?U)^[^\s,;*?{}\p{Cc}\p{Cs}]+\z'
-    AND plan_run_id = :plan_run_id AND wave_id = :wave_id
+    AND a.plan_run_id = :plan_run_id AND a.wave_id = :wave_id
+    -- A later cycle of the same pair replaces this one. Nulls, ties and two successes in one
+    -- cycle are never replaced, so they stay duplicates and fail the membership check.
+    AND NOT EXISTS (
+      SELECT 1 FROM IDENTIFIER(:catalog || '.' || :schema || '.audit_log') b
+      WHERE b.action = 'CONVERT' AND b.phase = 'SUCCESS' AND b.full_name = a.full_name
+        AND b.plan_run_id = a.plan_run_id AND b.wave_id = a.wave_id
+        AND b.conversion_cycle_id <> a.conversion_cycle_id AND b.end_time > a.end_time)
   LIMIT 10001
 ), manifest AS (
   SELECT full_name, state, state_revision, operation_id, last_operation_id, blockers, conversion_cycle_id,

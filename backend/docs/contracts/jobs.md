@@ -1092,8 +1092,10 @@ executed origin evidence; an audited deletion permits only a fresh deletion prob
   Deletion never discards a real or uncertain restore obligation.
 - `wave_gate_evaluation`: best-effort **advisory** compaction, stream and writer checks
   (`source='03c_freeze'`) for the pinned wave or every wave touching the selected schema,
-  each over its full membership. `PLANNED` is not coverage. A newer preview cannot
-  displace a prior `04_convert` verdict in the app's coverage selection.
+  each over its full membership. `PLANNED` is not coverage. In the app's coverage
+  selection a newer preview cannot displace a `04_convert` PASS from the current cycle;
+  it does replace an older `04_convert` refusal (`FAIL`/`UNKNOWN`), and evidence from
+  before the wave's latest successful `ROLLBACK` is ignored.
 
 **mutates:** **YES when `confirm_execute=true`; NO by default.** Pause supported
 `schedule`, `trigger` or `continuous` blocks; cancel **all** active writer/stream
@@ -1781,7 +1783,10 @@ guidance to narrow to one table, not a digest. A valid historical review covers
 
 - `table_manifest[*]` and `audit_log[*]` for [historical impact](../integration/control-tables.md#recovery-reads).
   The exact historical pair selects names from `CONVERT/SUCCESS`, not today's
-  `wave_plan`. Evaluate each manifest cycle against all plans. Check the complete
+  `wave_plan`. A table converted again in the same pair after a rollback is one member:
+  only its latest cycle's success names it (a tie, a missing cycle or end time, or two
+  successes in one cycle leaves the review incomplete). Evaluate each manifest cycle
+  against all plans. Check the complete
   reviewed snapshot, including inactive siblings, before claiming actionable rows.
 - For fresh or retry dispatch, verify stream quiescence, live run-as authority
   under `04`'s rule, Spark MANAGED type, UC identity, conversion proof and age

@@ -27,7 +27,8 @@ export function historicalGates(rows: readonly Row[], plan: string, wave: string
 
   return checks.map(([kind, label]): Observation => {
     const matches = scoped.filter((row) => row.gate_kind === kind);
-    // SQL already selects one coverage row. If sources coexist, prefer execution
+    // SQL already selects one coverage row (a current-cycle execution PASS, else the
+    // newest check). If sources still coexist, conservatively prefer execution
     // BEFORE validating it. Don't look back through ambiguous rows for a pass.
     const execution = matches.filter((row) => row.source === '04_convert');
     // Only conversion records the live permission check.

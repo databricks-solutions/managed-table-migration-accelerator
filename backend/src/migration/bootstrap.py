@@ -198,6 +198,7 @@ def ensure_control_plane(spark, manifest_catalog: str, manifest_schema: str) -> 
     from . import compaction as cp
     from . import concurrency as cc
     from . import conductor as cd
+    from . import consumer_runtime as cr
     from . import focus as fx
     from . import coverage_report as cvr
     from . import executor as ex
@@ -215,6 +216,7 @@ def ensure_control_plane(spark, manifest_catalog: str, manifest_schema: str) -> 
     from . import resource_claims as rc
     from . import run_ledger as rl
     from . import runbook as rb
+    from . import source_scan as ss
     from . import stage_ledger as sl
     from . import streaming as st
     from . import validate as vd
@@ -256,6 +258,12 @@ def ensure_control_plane(spark, manifest_catalog: str, manifest_schema: str) -> 
     # table (fresh deploy) or a missing column (older estate) and dies with TABLE_OR_VIEW_NOT_FOUND
     # / a resolution error. Mirrors the streaming_plan/compaction_sources ensures above.
     wr.ensure_writer_sources_table(spark, manifest_catalog, manifest_schema)
+    # consumer_runtime_plan is otherwise created lazily by the profiler; ensure it empty here so
+    # app queries reading it never fail on a fresh deploy. Reuses the single source of truth for DDL.
+    cr.ensure_consumer_runtime_table(spark, manifest_catalog, manifest_schema)
+    # path_access_locations is otherwise created lazily by job_01_source_scan; ensure it empty here
+    # so app queries reading it never fail on a fresh deploy. Reuses the single source of truth for DDL.
+    ss.ensure_path_access_locations_table(spark, manifest_catalog, manifest_schema)
     freeze_ledger_fqn = ex.ensure_freeze_ledger_table(spark, manifest_catalog, manifest_schema)
     spark.sql(cc.enable_row_level_concurrency_sql(freeze_ledger_fqn))
     claims_fqn = rc.ensure_resource_claims_table(spark, manifest_catalog, manifest_schema)
@@ -337,6 +345,8 @@ def ensure_control_plane(spark, manifest_catalog: str, manifest_schema: str) -> 
         "focus_pins": fx.pins_fqn(manifest_catalog, manifest_schema),
         "migration_actions": ax.actions_fqn(manifest_catalog, manifest_schema),
         "compaction_sources": cp.compaction_sources_fqn(manifest_catalog, manifest_schema),
+        "consumer_runtime_plan": cr.consumer_runtime_fqn(manifest_catalog, manifest_schema),
+        "path_access_locations": ss.path_access_locations_fqn(manifest_catalog, manifest_schema),
         "freeze_ledger": ex.freeze_ledger_fqn(manifest_catalog, manifest_schema),
         "migration_resource_claims": claims_fqn,
         "ownership_ledger": own.ownership_ledger_fqn(manifest_catalog, manifest_schema),

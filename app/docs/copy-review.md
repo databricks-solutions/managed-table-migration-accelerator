@@ -3995,7 +3995,7 @@ Every page, section, button, and dialog heading in the app. Edit the wording in
 | timing | Start rollback strictly before the proven conversion intent start plus 336 hours. Start cleanup strictly after the proven conversion success end plus 336 hours. |
 | gap | Neither command can start at either deadline, between them or without proven bounds. Starting a job does not reserve time. |
 | impact | Rollback can return eligible tables to external storage, with partial results across a wave. It attempts to restore settings and reverse verified optimizations. |
-| pause | Coordinate with shared workload owners and keep maintenance paused. Stop streams and pause their triggers because rollback does not stop active streams. |
+| pause | Stop each writer job and stream on these tables, and keep schedules and maintenance paused. Rollback refuses while they run and never stops them for you. |
 
 ### `guidance`
 

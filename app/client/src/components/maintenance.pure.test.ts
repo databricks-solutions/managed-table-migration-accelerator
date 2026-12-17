@@ -43,7 +43,9 @@ describe('pickerUtc', () => {
       '2026-01-15T06:30:00.654321+0530']) {
       expect(pickerUtc(ts)).toBe('2026-01-15 01:00:00.654321 UTC');
     }
-    expect(pickerUtc('2026-01-15T00:00:00.1Z')).toBe('2026-01-15 00:00:00.100000 UTC');
+    expect(pickerUtc('2026-01-15T00:00:00.1Z')).toBe('2026-01-15 00:00:00.1 UTC');
+    expect(pickerUtc('2026-01-15T00:00:00.569Z')).toBe('2026-01-15 00:00:00.569 UTC');
+    expect(pickerUtc('2026-01-15T00:00:00Z')).toBe('2026-01-15 00:00:00 UTC');
     for (const ts of [null, undefined, 1234, '', '2026-01-15', '2026-02-30T00:00:00Z',
       '2026-01-15T24:00:00Z', '2026-01-15T00:00:00.0000001Z', '2026-01-15T01:00:00-00:00']) {
       expect(pickerUtc(ts)).toBeNull();

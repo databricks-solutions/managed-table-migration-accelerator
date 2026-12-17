@@ -1,6 +1,6 @@
 import { expect, it } from 'vitest';
 import { approval, fixture, historical, impact, past, table } from './rollback.testutil';
-import { readRecoveryReview, rollbackParams, rollbackSelector, sameRecoveryReview, utcTime } from './recoveryReview.pure';
+import { readRecoveryReview, rollbackParams, rollbackSelector, sameRecoveryReview, utcLabel, utcTime } from './recoveryReview.pure';
 
 function review(patch: object = {}, member: object = {}) {
   return readRecoveryReview(past, { ...historical, members: [{ ...impact.base, ...member }], ...patch });
@@ -175,4 +175,12 @@ it('accepts the warehouse millisecond rendering, checked at that precision, and 
     { cleanup_deadline: '2026-01-15T00:00:20.123Z' }, { rollback_deadline: '2026-01-15T00:00:00.123457Z' }]) {
     expect(review({}, { ...ms, ...bad }), JSON.stringify(bad)).toBeNull();
   }
+});
+
+it('utcLabel shows exactly the digits the warehouse sent, normalised to UTC', () => {
+  expect(utcLabel('2026-12-30 12:34:37.569')).toBe('2026-12-30 12:34:37.569 UTC');
+  expect(utcLabel('2026-01-15T05:30:00.123456+05:30')).toBe('2026-01-15 00:00:00.123456 UTC');
+  expect(utcLabel('2026-01-15T00:00:00Z')).toBe('2026-01-15 00:00:00 UTC');
+  expect(utcLabel('2026-02-30 00:00:00')).toBeNull();
+  expect(utcLabel(null)).toBeNull();
 });

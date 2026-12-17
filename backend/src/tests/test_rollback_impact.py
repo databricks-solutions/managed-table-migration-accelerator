@@ -776,3 +776,42 @@ def test_burndown_counts_first_proven_success_by_utc_completion_not_observation(
     assert control.app("burndown_from_audit_log") == [
         dict(event_date="2026-01-01", converted_tables=1, cumulative_converted=1),
         dict(event_date="2026-01-02", converted_tables=1, cumulative_converted=2)]
+
+
+def _reconverted(control, *, second_start=None):
+    """Cycle a converts in plan-a/w, is rolled back, then cycle b converts in the same pair."""
+    control.table(cycle="b")
+    control.pair()
+    restored = END + timedelta(hours=1)
+    control.insert("audit_log", full_name=NAME, action="ROLLBACK", phase="SUCCESS", conversion_cycle_id="a",
+                   uc_table_id="uc:a", operation_id="rollback:a", plan_run_id="plan-a", wave_id="w",
+                   from_state="ROLLING_BACK", to_state="ROLLED_BACK", created_at=restored, end_time=restored)
+    start = second_start or END + timedelta(hours=2)
+    rows = control.pair(cycle="b", start=start, end=start + timedelta(seconds=30))
+    control.db.execute("UPDATE audit_log SET plan_run_id='plan-a', uc_table_id='uc:a' "
+                       "WHERE conversion_cycle_id='b'")
+    return rows
+
+
+def test_wave_review_after_reconversion_reviews_only_the_current_cycle(control):
+    _reconverted(control)
+    result = control.compare(WAVE)
+    assert result["complete"] and [m["conversion_cycle_id"] for m in result["members"]] == ["b"]
+    assert result["members"][0]["disposition"] == "ELIGIBLE"
+    # The table selector reaches the same member and evidence (selector differs, so the digest does).
+    single = control.compare(TABLE)
+    assert [m["conversion_cycle_id"] for m in single["members"]] == ["b"]
+    assert single["recovery_digest"] != result["recovery_digest"]
+
+
+@pytest.mark.parametrize("damage", ["tie", "null_cycle", "null_end"])
+def test_wave_review_after_reconversion_still_fails_closed_on_ambiguity(control, damage):
+    rows = _reconverted(control)
+    success = rows[1]["audit_id"]
+    if damage == "tie":
+        control.db.execute("UPDATE audit_log SET end_time=? WHERE audit_id=?", [micros(END), success])
+    elif damage == "null_cycle":
+        control.db.execute("UPDATE audit_log SET conversion_cycle_id=NULL WHERE audit_id=?", [success])
+    else:
+        control.db.execute("UPDATE audit_log SET end_time=NULL WHERE audit_id=?", [success])
+    assert not control.compare(WAVE)["complete"]

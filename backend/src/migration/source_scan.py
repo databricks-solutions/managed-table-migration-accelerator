@@ -78,6 +78,17 @@ def create_path_access_locations_table_sql(manifest_catalog: str, manifest_schem
     )
 
 
+def ensure_path_access_locations_table(spark, manifest_catalog: str, manifest_schema: str) -> str:
+    """Idempotent ensure of the path_access_locations detail table (empty on fresh deploy).
+
+    Created here by bootstrap so app queries never fail on a fresh deploy before the
+    source scan runs. Reuses the single source of truth for DDL (PATH_ACCESS_LOCATIONS_COLUMNS).
+    """
+    fqn = path_access_locations_fqn(manifest_catalog, manifest_schema)
+    spark.sql(create_path_access_locations_table_sql(manifest_catalog, manifest_schema))
+    return fqn
+
+
 # --------------------------------------------------------------------------- #
 # Pure scanning
 # --------------------------------------------------------------------------- #

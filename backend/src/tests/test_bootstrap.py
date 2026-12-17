@@ -641,3 +641,24 @@ def test_wave_parallel_groups_fqn_pure():
     from migration import parallelism as par
     assert par.wave_parallel_groups_fqn("main", "migration") == "main.migration.wave_parallel_groups"
     assert "USING DELTA" in par.create_wave_parallel_groups_table_sql("main", "migration")
+
+
+def test_ensure_control_plane_includes_consumer_runtime_and_path_access(monkeypatch):
+    """Verify that detail tables are created empty on fresh deploy so app queries work."""
+    from migration import manifest as mf
+
+    # Mock manifest creation to avoid complex setup
+    monkeypatch.setattr(mf, "ensure_manifest_table", lambda *a, **k: "c.s.table_manifest")
+
+    spark = _RecordingSpark()
+    result = b.ensure_control_plane(spark, "c", "s")
+
+    # Verify the tables are listed in the return dict
+    assert "consumer_runtime_plan" in result
+    assert result["consumer_runtime_plan"] == "c.s.consumer_runtime_plan"
+    assert "path_access_locations" in result
+    assert result["path_access_locations"] == "c.s.path_access_locations"
+
+    # Verify CREATE TABLE statements were executed
+    assert any("consumer_runtime_plan" in s for s in spark.statements)
+    assert any("path_access_locations" in s for s in spark.statements)

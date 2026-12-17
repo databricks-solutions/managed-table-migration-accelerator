@@ -109,17 +109,27 @@ def _member(rows, plan, wave, op, now):
                 proof=proof)
 
 
-# A single statement pins membership and evidence to the same read. A repeated success for the
-# requested pair is ambiguous, not a DISTINCT-able second authorization. Keep the extra member
-# as an overflow sentinel. Bring back at most the two current events per table, never a feed of
+# A single statement pins membership and evidence to the same read. A table converted again
+# after a rollback has one success per cycle for the pair; only the latest cycle's success names
+# the member, which is then reviewed on the manifest's current cycle (the cycle id is in the
+# digest). Two successes in ONE cycle, a tie or a missing cycle/time stay duplicates and fail
+# closed: a repeat is never a DISTINCT-able second authorization. Keep the extra member as an
+# overflow sentinel. Bring back at most the two current events per table, never a feed of
 # historical rows. An invalid sibling end outranks every real instant and invalidates the proof.
 _READ = r"""
 WITH requested AS (
   SELECT :full_name AS full_name WHERE :full_name <> ''
   UNION ALL
-  SELECT full_name FROM IDENTIFIER(:catalog || '.' || :schema || '.audit_log')
-  WHERE :full_name = '' AND action = 'CONVERT' AND phase = 'SUCCESS'
-    AND plan_run_id = :plan_run_id AND wave_id = :wave_id
+  SELECT a.full_name FROM IDENTIFIER(:catalog || '.' || :schema || '.audit_log') a
+  WHERE :full_name = '' AND a.action = 'CONVERT' AND a.phase = 'SUCCESS'
+    AND a.plan_run_id = :plan_run_id AND a.wave_id = :wave_id
+    -- A later cycle of the same pair replaces this one. Nulls, ties and two successes in one
+    -- cycle are never replaced, so they stay duplicates and fail the membership check.
+    AND NOT EXISTS (
+      SELECT 1 FROM IDENTIFIER(:catalog || '.' || :schema || '.audit_log') b
+      WHERE b.action = 'CONVERT' AND b.phase = 'SUCCESS' AND b.full_name = a.full_name
+        AND b.plan_run_id = a.plan_run_id AND b.wave_id = a.wave_id
+        AND b.conversion_cycle_id <> a.conversion_cycle_id AND b.end_time > a.end_time)
   LIMIT 10001
 ), manifest AS (
   SELECT full_name, state, state_revision, operation_id, last_operation_id, blockers, conversion_cycle_id,

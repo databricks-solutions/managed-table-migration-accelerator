@@ -2,7 +2,7 @@
  * Pure logic for the Maintenance surface (post-convert cleanup + rollback). Node-testable,
  * no React: row→option mapping for the searchable pickers and the rollback scope XOR.
  */
-import { utcTime } from '../pages/convert/recoveryReview.pure';
+import { utcLabel } from '../pages/convert/recoveryReview.pure';
 
 export type BadgeTone = 'ready' | 'waiting' | 'expiring' | 'muted';
 
@@ -36,10 +36,10 @@ export interface RollbackRow extends PickerRow {
   within_window: boolean | null;
 }
 
-/** Format the warehouse timestamp at full precision. Neither picker computes a window. */
+/** Format the warehouse timestamp at the precision it carries. Neither picker computes a window. */
 export function pickerUtc(value: unknown): string | null {
   if (typeof value !== 'string') return null;
-  return utcTime(value)?.replace('T', ' ').replace('Z', ' UTC') ?? null;
+  return utcLabel(value);
 }
 
 const unavailable = { label: 'Check unavailable', tone: 'muted' } as const;

@@ -2,6 +2,7 @@ import type { ReactNode } from 'react';
 import { Link, useLocation } from 'react-router';
 import { AlertTriangle, Info } from 'lucide-react';
 import type { WorkloadSnapshot } from '../pages/workstreams/restartEvidence.pure';
+import { UtcTime } from './UtcTime';
 import { WORKLOAD_COPY as copy } from './workloadCopy';
 import { WorkloadContext, useWorkloadNotice } from './WorkloadNoticeState';
 
@@ -58,11 +59,11 @@ function NoticeSummary({ notice, previous, warehouse }: ReturnType<typeof useWor
           {recovery && <Link className="font-semibold underline" to="/runs">{copy.recovery}</Link>}
           {recovery && pendingRestart && ' · '}
           {pendingRestart && <strong>{copy.restart}</strong>}
-          {asOf && <> · Estate as of <time>{asOf}</time></>}
+          {asOf && <> · Estate as of <UtcTime value={asOf} /></>}
         </p>}
         {lead && <p>
           <strong>{copy.status[lead.display]}</strong> · <code>{lead.scope ?? lead.key ?? copy.noIdentity}</code>
-          {lead.observedAt && <> · Updated <time>{lead.observedAt}</time></>}
+          {lead.observedAt && <> · Updated <UtcTime value={lead.observedAt} /></>}
           {lead.run && <> · <WorkerLink run={lead.run} /></>}
           {records.length > 1 && ` · ${records.length} records across all plans`}
           {otherStatuses.size > 0 && ` · Also: ${[...otherStatuses].map((s) => copy.status[s]).join(', ')}`}
@@ -72,7 +73,7 @@ function NoticeSummary({ notice, previous, warehouse }: ReturnType<typeof useWor
           {actions.length} open workload {actions.length === 1 ? 'action' : 'actions'}
           {firstAction.manual && ' · Manual review'}
           {' · '}<code>{firstAction.scope ?? firstAction.key ?? copy.noIdentity}</code>
-          {firstAction.observedAt && <> · Updated <time>{firstAction.observedAt}</time></>}
+          {firstAction.observedAt && <> · Updated <UtcTime value={firstAction.observedAt} /></>}
           {restartRequested && !pendingRestart && <> · <strong>{copy.restart}</strong></>}
         </p>}
         {uncertain && <p>{copy.pendingShort}</p>}

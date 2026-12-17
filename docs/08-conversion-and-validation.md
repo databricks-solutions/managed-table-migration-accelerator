@@ -227,9 +227,11 @@ preview these checks. Only `04_convert` decides whether to proceed.
 
 Both `FAIL` and `UNKNOWN` stop a required check before claim or dispatch. `04` attempts
 to record `CONVERT/SKIPPED` for the targets without changing their state. A failed gate
-write cannot allow conversion. In **Past checks for this wave**, the app prefers the
-current plan and wave's `04_convert` observation over a newer preview. Check the source
-and time. Neither **Passed then** nor a preview establishes current safety or proves
+write cannot allow conversion. In **Past checks for this wave**, the app reads only the
+current conversion cycle: a check from before the wave's latest completed rollback no
+longer counts. Within the cycle, a `04_convert` pass outranks a newer preview; otherwise
+the newest check wins, so a freeze after a refused convert replaces the refusal. Check the
+source and time. Neither **Passed then** nor a preview establishes current safety or proves
 the outcome of a particular run.
 
 ## Inspect an interrupted operation

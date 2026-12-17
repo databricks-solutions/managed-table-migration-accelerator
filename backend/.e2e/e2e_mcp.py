@@ -49,6 +49,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 import time
 
@@ -395,8 +396,11 @@ def call_tool(url: str, name: str, arguments: dict) -> dict:
                                       or str(arguments.get("wave_ids") or "") != _gate["convert"]):
             raise RuntimeError(f"HUMAN GATE: mtm_convert({json.dumps(arguments)}) does not match "
                                f"--confirm-convert {_gate['convert'] or '(unset)'}")
-        if name == "mtm_rollback" and not (arguments.get("plan_run_id") and arguments.get("wave_id")):
-            raise RuntimeError("HUMAN GATE: mtm_rollback needs an exact (plan_run_id, wave_id) pin")
+        if name == "mtm_rollback":
+            if not (arguments.get("plan_run_id") and arguments.get("wave_id")):
+                raise RuntimeError("HUMAN GATE: mtm_rollback needs an exact (plan_run_id, wave_id) pin")
+            if not arguments.get("expected_recovery_digest"):
+                raise RuntimeError("HUMAN GATE: mtm_rollback requires expected_recovery_digest from mtm_get_rollback_impact")
     r = jsonrpc(url, "tools/call", {"name": name, "arguments": arguments}, req_id=next(_rpc_ids))
     if r.status_code != 200:
         raise RuntimeError(f"{name}: HTTP {r.status_code}: {r.text[:300]}")
@@ -501,11 +505,18 @@ def journey(url: str, *, wave_id: str, schema: str, confirm_execute: bool, confi
             warn(f"J{n} gate-relaxing args", f"next_step.args for {tool} carry {relaxing} (a require_* downgrade "
                  "or a recent_* recency window); the driver never relays them. A human decides")
             return
-        if tool == "mtm_convert" and not _truthy(args.get("confirm_compaction_paused")):
-            check(f"J{n} the relayed mtm_convert args are runnable", False,
-                  f"next_step.args {json.dumps(args)} omit confirm_compaction_paused=true, which 04_convert "
-                  "requires at its first gate; the driver will not add an operator acknowledgement itself")
-            return
+        if tool == "mtm_convert":
+            # MCP proposes only the reviewed pins. The human confirmations (compaction paused,
+            # VACUUM window) are never proposed; --confirm-convert <wave> supplies them below.
+            if not (args.get("wave_ids") and args.get("expected_plan_run_id") and args.get("expected_scope_digest")):
+                check(f"J{n} the relayed mtm_convert args carry the reviewed pins", False,
+                      f"next_step.args {json.dumps(args)} lack wave_ids, expected_plan_run_id or "
+                      "expected_scope_digest from mtm_conversion_preflight")
+                return
+            if set(args) & {"confirm_compaction_paused", "confirm_vacuum_window"}:
+                check(f"J{n} MCP proposed no human confirmation", False,
+                      f"next_step.args {json.dumps(args)} pre-fill a confirmation only a human can give")
+                return
         if not confirm_execute:
             hint = " --confirm-convert " + str(args.get("wave_ids") or "<wave_ids>") if tool == "mtm_convert" else ""
             warn(f"J{n} HUMAN GATE", f"next: {tool}({json.dumps(args)}); rerun with --confirm-execute{hint}")
@@ -533,6 +544,9 @@ def journey(url: str, *, wave_id: str, schema: str, confirm_execute: bool, confi
                      f"{blocked[0].get('reason') or blocked[0].get('status')}); send the convert-permissions "
                      "grant script, then re-check")
                 return
+        if tool == "mtm_convert":
+            # --confirm-convert <this wave> is the operator's explicit acknowledgement of both.
+            args = {**args, "confirm_compaction_paused": True, "confirm_vacuum_window": True}
         result, start = _trigger(url, j, tool, args, mutating=mutating,
                                  timeout_s=5400 if tool == "mtm_convert" else 1800)
         rep(f"J{n} {tool} run", jo.run_outcome(result, j.last_failed_tasks))
@@ -718,10 +732,35 @@ def rollback_wave(url: str, *, wave_id: str, reason: str, plan_run_id: str | Non
     rep("R0 rollback window", window)
     if window[0] == jo.FAIL:
         return
-    args = {"plan_run_id": prid, "wave_id": wave_id, "reason": reason}
+
+    # R0.5 — the reviewed impact supplies the only digest the rollback may carry.
+    print("  R0.5 mtm_get_rollback_impact (reviewed wave)…")
+    impact = call_tool(url, "mtm_get_rollback_impact", {"plan_run_id": prid, "wave_id": wave_id})
+    digest = impact.get("expected_recovery_digest")
+    if impact.get("complete") is not True or not (isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest)):
+        check("R0.5 complete impact review with a digest", False,
+              f"complete={impact.get('complete')} digest={digest!r}; stop and review (rollback by full_name "
+              "if the wave was re-converted on an older deployment)")
+        return
+    for m in impact.get("members") or []:
+        print(f"    {m.get('full_name')}: {m.get('disposition')} ({m.get('reason')}) "
+              f"rollback before {m.get('rollback_deadline')}")
+    check("R0.5 complete impact review with a digest", True, digest)
+
+    args = {"plan_run_id": prid, "wave_id": wave_id, "reason": reason, "expected_recovery_digest": digest}
     if not (confirm_execute and plan_run_id):
-        warn("R1 HUMAN GATE — rollback", f"mtm_rollback({json.dumps(args)}); rerun with "
-             f"--plan-run-id {prid} --confirm-execute")
+        warn("R1 HUMAN GATE — rollback", f"mtm_rollback({json.dumps(args)}); stop every writer job and stream "
+             f"on these tables and pause their schedules, then rerun with --plan-run-id {prid} --confirm-execute")
+        return
+
+    # R0.75 — sent past the local guard on purpose: the SERVER must refuse a request without the digest.
+    legacy = {"plan_run_id": prid, "wave_id": wave_id, "reason": reason, "confirm": True}
+    r = jsonrpc(url, "tools/call", {"name": "mtm_rollback", "arguments": legacy}, req_id=next(_rpc_ids))
+    payload = parse_result(r) if r.status_code == 200 else {}
+    refused = r.status_code != 200 or payload.get("isError") is True or "run_id" not in str(payload)
+    check("R0.75 the server refuses mtm_rollback without expected_recovery_digest", refused,
+          f"HTTP {r.status_code} {str(payload)[:200]}")
+    if not refused:
         return
     result, _ = _trigger(url, j, "mtm_rollback", args, mutating=True, timeout_s=5400)
     rep("R1 rollback run", jo.run_outcome(result, j.last_failed_tasks))
@@ -970,7 +1009,8 @@ def main() -> int:
     ap.add_argument("--schema", default=os.environ.get("E2E_JOURNEY_SCHEMA", "e2e_real_silver"),
                     help="--journey: the wave's schema (for the active-wave and multi-wave checks).")
     ap.add_argument("--confirm-execute", action="store_true", help="allow tool calls that start a job (HUMAN GATE).")
-    ap.add_argument("--confirm-convert", help="--journey: must equal mtm_convert's wave_ids (HUMAN GATE).")
+    ap.add_argument("--confirm-convert", help="--journey: must equal mtm_convert's wave_ids (HUMAN GATE). Also your acknowledgement "
+                    "that compaction is paused and no VACUUM runs in the window (sent as both confirmations).")
     ap.add_argument("--inject-fixture", action="store_true", help="--journey: labelled re-share/Compat fixture rows.")
     ap.add_argument("--max-steps", type=int, default=16)
     m5.add_argument("--rollback-wave", metavar="WAVE_ID", help="roll one wave back via mtm_rollback (HUMAN GATE).")

@@ -15,7 +15,7 @@ import { useRollbackImpact } from '../../hooks/useRollbackImpact';
 import { jobRunUrl } from '../../lib/readiness.pure';
 import { SECTION_COPY, tableCount, TRIGGER_COPY } from '../../lib/sectionCopy';
 import {
-  dispositions, rollbackParams, rollbackSelector, rollbackTarget, utcTime,
+  dispositions, rollbackParams, rollbackSelector, rollbackTarget, utcLabel,
   type Approval, type RecoveryReview, type RollbackSelector,
 } from './recoveryReview.pure';
 import { rollbackCopy as copy } from './rollbackCopy';
@@ -23,7 +23,7 @@ import { rollbackCopy as copy } from './rollbackCopy';
 type Candidate = { full_name: string; conversion_cycle_id: string; uc_table_id: string };
 
 function utc(value: string | null) {
-  return utcTime(value)?.replace('T', ' ').replace('Z', ' UTC') ?? 'Unknown';
+  return utcLabel(value) ?? 'Unknown';
 }
 
 export function RollbackCard() {

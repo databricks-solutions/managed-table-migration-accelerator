@@ -79,6 +79,8 @@ export const BULK_CONVERT_REVIEW =
 export const ROLLBACK_REVIEW =
   'First show the human every member, disposition, reason and deadline from mtm_get_rollback_impact. ' +
   'Copy its exact full_name OR historical plan_run_id + wave_id, and expected_recovery_digest. Supply a nonblank reason and confirm=true. ' +
+  'Before submitting, tell the human to stop every writer job and stream on these tables (including any restarted after conversion) and pause their schedules and triggers: ' +
+  'the rollback checks they are stopped and refuses otherwise; it never stops them itself. ' +
   'Only include recover_operation_id for deliberate recovery of that exact operation on one table. ' +
   'If the review is incomplete, changed, unsupported or has no digest, stop. Never widen scope, substitute the current plan or retry automatically.';
 

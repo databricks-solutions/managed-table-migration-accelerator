@@ -1480,12 +1480,12 @@ Writers must preserve codes they do not own.
   `wave_parallel_groups`, `validation_results`, `profiler_run_ledger`, `stage_run_ledger`,
   `coverage_matrix`, `ownership_ledger`, `convert_authority` and `migration_control_config`)
   and control views (including `external_reader_readiness`). It ensures `streaming_plan`,
-  `compaction_sources` and `writer_sources` even before discovery. Their existence
-  does not prove that a scan ran.
-- `consumer_runtime_plan` is created
-  only when `scan_consumer_runtime=true`.
-- `path_access_locations` is lazily created and replaced for scanned names by `job_01_source_scan`;
-  a bootstrap-only deployment legitimately lacks it.
+  `compaction_sources`, `writer_sources`, `consumer_runtime_plan` and
+  `path_access_locations` even before discovery, so app reads return empty instead of
+  failing on a fresh deploy. Their existence does not prove that a scan ran.
+- `consumer_runtime_plan` is populated only when `scan_consumer_runtime=true`.
+- `path_access_locations` is replaced for scanned names by `job_01_source_scan`; on a
+  bootstrap-only deployment it is empty.
 - `wave_parallel_groups` is created **empty** on deploy (so App/dashboard reads never fail)
   and is fully rewritten by `job_02_wave_planner` after each `wave_plan` write.
 - `dry_run_results` is lazily created by `job_03_dry_run`. `validation_results` is created

@@ -66,6 +66,13 @@ describe('reviewed preflight across HTTP and MCP', () => {
         { ...common, wave_id: 'w2', full_name: 'c.s.b', eligibility: 'NEEDS_REVIEW', state: 'BLOCKED',
           blockers: 'recent_vacuum_activity' },
       ],
+      wave_plan_status: [
+        { plan_run_id: 'p1', wave_id: 'w1', group_key: 'c.s', bucket: 'normal', wave_schema: 's',
+          schema_count: '1', membership_complete: 'true', plan_stale: 'false', flags_outranking: '0',
+          fully_migrated: 'false', claimed: '0', rolling_back: '0', converting: '0', dropped: '0', rolled_back: '0',
+          total_tables: '1', dry_run_ok: '1', converted: '0', converted_external: '0', cleaned: '0', validated: '0',
+          blocked: '0', remaining_tables: '1', wave_state: 'READY', open_pre_convert: '0', wave_order: 1 },
+      ],
       wave_gate_latest: [{ plan_run_id: 'p1', wave_id: 'w1', gate_kind: 'COMPACTION_COVERAGE',
         evaluation_id: 'e1', evaluated_at: '2026-12-13T01:00:00Z', source: '04_convert', job_run_id: '123',
         verdict: 'FAIL', passed: 'false', item_count: '1', notes: null }],
@@ -81,6 +88,10 @@ describe('reviewed preflight across HTTP and MCP', () => {
       expect.soft(result).toMatchObject({ wave_id: 'w1', verdict: 'BLOCKED', next_step: null, then: [], blockers: [] });
       expect(result).not.toHaveProperty('scope_digest');
     }
+    // Positive control: without the refused sibling, the same gap does propose the schema freeze.
+    rows.preflight_scope = [{ ...rows.preflight_scope[0], scope_count: '1' }];
+    const alone = await tools.get('mtm_conversion_preflight')!.handler(query, {} as Request);
+    expect(alone).toMatchObject({ verdict: 'NEEDS_FREEZE', next_step: { tool: 'mtm_freeze', args: { target_schema: 'c.s' } } });
     expect(ws.calls).toEqual([]);
   });
 

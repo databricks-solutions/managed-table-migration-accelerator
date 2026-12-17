@@ -32,6 +32,28 @@ release may change job parameters or control-table columns; every such change is
   pause for them, so the second conversion could never pass its writer check.
   `03c` now reopens a bracket that a verified rollback retired, audit row first.
   Any other retired action stays closed.
+- Freeze, stream and writer coverage now reads only the wave's current
+  conversion cycle. Coverage recorded before the wave's latest successful
+  rollback no longer counts, so a rolled-back wave no longer reads "ready,
+  writer stop verified" while its writer runs again. Within a cycle a
+  `04_convert` pass still outranks a newer preview, but an older `04_convert`
+  refusal no longer hides a newer freeze: after a refused convert and a
+  successful `03c_freeze`, the review stops asking for the freeze again.
+  The convert job still re-checks every gate live.
+- A wave converted again after a rollback can now be rolled back by plan and
+  wave. Each table is reviewed on its latest cycle only, and the cycle ID stays
+  in the review digest. A tie, a missing cycle or end time, or two successes in
+  one cycle still leaves the review incomplete.
+- The rollback dialog and MCP rollback instructions now say up front that every
+  writer job and stream on the tables must be stopped, with schedules paused,
+  before you submit. Previously you learned it only when the job refused.
+- Rollback and cleanup deadlines, and the workload notice, now show warehouse
+  times in one UTC form with only the digits the warehouse sent. A
+  millisecond value no longer appears padded to six digits (`.569000`).
+- A fresh install no longer shows query errors before the first profile.
+  Bootstrap now creates `consumer_runtime_plan` and `path_access_locations`
+  empty, so the consumer runtime and path-access reads return no rows instead
+  of failing.
 - An existing plan now opens as **Current migration** in setup. Batch cards
   distinguish planned capacity from remaining work and show different warehouse
   sizes by wave. Loading has a status label, and long query errors put recovery

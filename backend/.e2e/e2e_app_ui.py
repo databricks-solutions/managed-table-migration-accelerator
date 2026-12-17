@@ -2240,33 +2240,36 @@ def assert_rollback_wave(page, app_url, *, wave_id: str, plan_run_id: str, reaso
         return
     print(f"Rollback (UI): plan {plan_run_id}, wave {wave_id} ({len(members)} tables)")
     if not confirm_execute:
-        warn("R1 HUMAN GATE", f"dry mode: would roll back {wave_id} from /convert → 'Roll back…'; "
-             "rerun with --confirm-execute")
+        warn("R1 HUMAN GATE", f"dry mode: would roll back {wave_id} from /convert → 'Review rollback'; stop every writer "
+             "job and stream on these tables and pause their schedules, then rerun with --confirm-execute")
         return
+
     capture_review = _install_trigger_guard(page, app_url=app_url, plan_run_id=plan_run_id, batch_id="",
                                             member_schemas=set(), rollback_wave=wave_id, rollback_reason=reason)
-    if not goto_guarded(page, f"{app_url}/convert", ready_marker="Scope — one table or one wave", label="R1 /convert"):
+    if not goto_guarded(page, f"{app_url}/convert", ready_marker="Review rollback", label="R1 /convert"):
         return
     _dismiss_tour(page)
-    page.locator("#rb-reason").fill(reason)
-    picker = page.get_by_role("combobox").filter(has_text="…or pick a wave").first
-    if not _pick_combobox(page, picker, "Search by label, id, bucket, state, schema…", wave_id, "rollback wave"):
-        return
-    btn = page.get_by_role("button", name="Roll back…", exact=True).first
-    if btn.is_disabled():
-        warn("R1 'Roll back…' is disabled", btn.get_attribute("title") or "")
-        return
-    btn.click()
-    box = page.locator(_CONFIRM_SURFACE).get_by_placeholder(wave_id, exact=True).last
+    page.locator("#rb-plan").wait_for(timeout=120_000)
+    # The historical pair, typed exactly. The dialog shows the server's impact review (members,
+    # dispositions, deadlines); the guard binds the POSTed digest to the fresh review read at submit.
+    page.locator("#rb-plan").fill(plan_run_id)
+    page.locator("#rb-wave").fill(wave_id)
+    page.get_by_role("button", name="Review rollback", exact=True).click()
+    dialog = page.locator(_CONFIRM_SURFACE).last
+    go = dialog.get_by_role("button", name=re.compile(r"^Roll back \d+ tables?$"))
     try:
-        box.wait_for(timeout=15_000)
+        go.wait_for(timeout=120_000)
     except Exception:  # noqa: BLE001
-        check(f"R1 the rollback confirm asks to type {wave_id}", False)
+        check(f"R1 the rollback review for {wave_id} offers a reviewed rollback", False,
+              " ".join(dialog.inner_text().split())[:300] if dialog.count() else "no dialog")
         page.keyboard.press("Escape")
         return
-    box.fill(wave_id)
+    check("R1 the reviewed rollback stays disabled until reason and typed target", go.is_disabled())
+    print("    " + " ".join(dialog.inner_text().split())[:400])
+    dialog.locator("#rb-reason").fill(reason)
+    dialog.locator("#rb-typed").fill(f"{plan_run_id} / {wave_id}")
     with capture_review("rollback"):
-        run_id = _confirm_and_capture(page, "Roll back")
+        run_id = _click_confirm(page, go)
     if not run_id:
         return
     waited = _wait_run(j, run_id, 5400, "R1")

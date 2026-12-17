@@ -296,6 +296,17 @@ def create_consumer_runtime_table_sql(manifest_catalog: str, manifest_schema: st
     )
 
 
+def ensure_consumer_runtime_table(spark, manifest_catalog: str, manifest_schema: str) -> str:
+    """Idempotent ensure of the consumer_runtime_plan detail table (empty on fresh deploy).
+
+    Created here by bootstrap so app queries never fail on a fresh deploy before the
+    profiler runs. Reuses the single source of truth for DDL (CONSUMER_RUNTIME_COLUMNS).
+    """
+    fqn = consumer_runtime_fqn(manifest_catalog, manifest_schema)
+    spark.sql(create_consumer_runtime_table_sql(manifest_catalog, manifest_schema))
+    return fqn
+
+
 def delete_consumer_runtime_rows_sql(
     fqn: str, full_names: Optional[Iterable[str]]
 ) -> Optional[str]:

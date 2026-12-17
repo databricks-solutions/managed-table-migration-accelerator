@@ -80,8 +80,8 @@ it('R02 shows the exact three-second gap at equality without a new command', asy
     rollback_deadline: '2026-01-15T00:00:00Z', rollback_deadline_us: '1768435200000000',
     cleanup_deadline: '2026-01-15T00:00:03Z', cleanup_deadline_us: '1768435203000000' }, 'full_name=c.s.t', 'c.s.t');
   expect(html).toContain('EXPIRED · at_deadline');
-  expect(html).toContain('Rollback before: 2026-01-15 00:00:00.000000 UTC');
-  expect(html).toContain('Cleanup after: 2026-01-15 00:00:03.000000 UTC');
+  expect(html).toContain('Rollback before: 2026-01-15 00:00:00 UTC');
+  expect(html).toContain('Cleanup after: 2026-01-15 00:00:03 UTC');
 });
 
 it('R03 shows a superseded-only historical wave, not a rollback for the newer cycle', async () => {

@@ -10,6 +10,7 @@ import { formatAgo } from '../../lib/relativeTime';
 import { workloadNotice } from '../workstreams/restartEvidence.pure';
 import { actionKindLabel } from './actionCopy.pure';
 import { actionNextMove } from './actionNextMove.pure';
+import { UtcTime } from '../../components/UtcTime';
 import { isUnknownAction } from './freezeCard.pure';
 
 export type WorkloadAction = QueryRegistry['action_queue_open_for_wave']['result'][number];
@@ -97,7 +98,7 @@ export function WorkloadRecords({ records }: { records: WorkloadRecord[] }) {
           {record.priorPo !== null && (record.priorPo ? ' · previously enabled' : ' · previously disabled')}
           {record.plan && <> · plan <code>{record.plan}</code></>}
           {record.wave && <> · wave <code>{record.wave}</code></>}
-          {record.observedAt && <> · recorded <time>{record.observedAt}</time></>}
+          {record.observedAt && <> · recorded <UtcTime value={record.observedAt} /></>}
           {record.frozenAt !== null && record.frozenAt <= now && <> · pause logged {formatAgo(record.frozenAt, now)}</>}
           {record.stale && ' · Stale record — inspect'}
           {record.run && <> · <WorkerLink run={record.run} /></>}

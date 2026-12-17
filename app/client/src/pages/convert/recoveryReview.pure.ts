@@ -63,6 +63,16 @@ export function utcTime(value: string | null): string | null {
   return instant(value)?.iso ?? null;
 }
 
+/** Display a warehouse instant in UTC with exactly the fractional digits it carried. The
+ * warehouse renders TIMESTAMP to milliseconds; padding to six digits would claim precision
+ * the value does not have. Comparisons use utcTime or the exact *_us fields, never this. */
+export function utcLabel(value: string | null): string | null {
+  const iso = utcTime(value);
+  if (!iso) return null;
+  const digits = /\.(\d{1,6})(?:Z|[+-]\d\d:?\d\d)?$/.exec(value ?? '')?.[1] ?? '';
+  return `${iso.slice(0, 10)} ${iso.slice(11, 19)}${digits ? `.${digits}` : ''} UTC`;
+}
+
 export type RecoveryReview = {
   selector: RollbackSelector;
   complete: boolean;
